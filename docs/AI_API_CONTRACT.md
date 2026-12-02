@@ -90,6 +90,17 @@ Specifying a billing month with no matching paid record produces `PAYMENT_NOT_FO
 The room price fields and payment `totalPrice` / `capturedPrice` remain available to legacy consumers.
 FastAPI also accepts the legacy `totalPrice` slot for summary generation and leaves the captured amount unknown.
 
+The payment status summary and room-service stock endpoints use the same structured handlers in both
+legacy modes. A payment status summary returns `metadata.draft_path` for its JSON draft. Stock monitoring
+returns a draft path when stock needs replenishment and `required_orders: 0` when there is no shortage.
+
+Run the smoke suite in both modes from the AI repository to verify the generated files:
+
+```bash
+LEGACY_EXECUTE_ENABLED=true python -m unittest discover -s tests -p 'test_ai_rest_smoke.py'
+LEGACY_EXECUTE_ENABLED=false python -m unittest discover -s tests -p 'test_ai_rest_smoke.py'
+```
+
 ### Retrying purchase order forms
 
 Spring's purchase order suggestion, form generation, and form download routes require an administrator.

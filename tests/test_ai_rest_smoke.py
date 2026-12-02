@@ -1,22 +1,43 @@
+import json
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("AI_ADMIN_API_KEY", "test-admin-key")
-os.environ.setdefault("LEGACY_EXECUTE_ENABLED", "false")
+os.environ.setdefault("LEGACY_EXECUTE_ENABLED", "true")
 
 from app.main import app
 from app.config.settings import settings
-## baby lets test again!!!!!!!!!!!!!!!!!!!!!
+
 
 class AiRestSmokeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.client = TestClient(app)
 
+    def setUp(self) -> None:
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.draft_dir = Path(directory.name) / "drafts"
+        overrides = patch.multiple(
+            settings, document_output_dir=str(self.draft_dir),
+            payment_order_output_dir=str(Path(directory.name) / "workbooks"),
+            action_webhook_url="", spring_base_url="",
+        )
+        overrides.start()
+        self.addCleanup(overrides.stop)
+
     def test_rest_smoke_endpoints(self) -> None:
+        draft_kinds = {
+            "/api/v1/ai/payments/summary-documents": "payment_summary_document",
+            "/api/v1/ai/payments/status-summaries": "payment_status_summary",
+            "/api/v1/ai/payments/order-suggestions": "payment_order_suggestion",
+            "/api/v1/ai/operations/roomservice-stock-monitoring": "roomservice_order_suggestion",
+        }
         tests = [
             ("post", "/api/v1/ai/chat/general-qa", {"userId": "u1", "prompt": "How do I book a tour?"}),
             ("post", "/api/v1/ai/chat/agent-chatbot", {"userId": "u1", "slots": {"prompt": "Tell me move-in process"}}),
@@ -29,7 +50,11 @@ class AiRestSmokeTest(unittest.TestCase):
             ("post", "/api/v1/ai/rooms/availability-searches", {"userId": "u1", "buildingAddr": "Gangnam"}),
             ("post", "/api/v1/ai/common-spaces/recommendations", {"userId": "u1"}),
             ("post", "/api/v1/ai/payments/summary-documents", {"userId": "u1"}),
-            ("post", "/api/v1/ai/payments/status-summaries", {"userId": "u1"}),
+            (
+                "post",
+                "/api/v1/ai/payments/status-summaries",
+                {"userId": "u1", "slots": {"billingMonth": "2026-12", "paymentSt": "paid"}},
+            ),
             (
                 "post",
                 "/api/v1/ai/payments/order-suggestions",
@@ -50,14 +75,16 @@ class AiRestSmokeTest(unittest.TestCase):
             with self.subTest(path=path):
                 response = self._request(method, path, payload)
                 self.assertEqual(200, response.status_code, msg=f"{path} -> {response.status_code} {response.text}")
-                if path == "/api/v1/ai/payments/summary-documents":
-                    self._assert_draft_path(response, path)
-                if path == "/api/v1/ai/payments/status-summaries":
-                    self._assert_draft_path(response, path)
-                if path == "/api/v1/ai/payments/order-suggestions":
-                    self._assert_draft_path(response, path)
-                if path == "/api/v1/ai/operations/roomservice-stock-monitoring":
-                    self._assert_draft_path(response, path)
+                if path in draft_kinds:
+                    self._assert_draft(response, draft_kinds[path])
+
+    def test_healthy_roomservice_stock_has_no_order_draft(self) -> None:
+        response = self.client.post("/api/v1/ai/operations/roomservice-stock-monitoring", json={
+            "userId": "u1", "slots": {"items": [{"prod_nm": "Detergent", "prod_stock": 12}]},
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["metadata"], {"required_orders": 0})
+        self.assertFalse(self.draft_dir.exists())
 
     def test_rag_admin_endpoints(self) -> None:
         endpoints = [
@@ -99,10 +126,20 @@ class AiRestSmokeTest(unittest.TestCase):
             return self.client.get(path, params=payload)
         raise AssertionError(f"Unsupported method: {method}")
 
-    def _assert_draft_path(self, response: object, path: str) -> None:
-        body = response.json()
-        self.assertIn("metadata", body, msg=f"{path} metadata missing")
-        self.assertIn("draft_path", body["metadata"], msg=f"{path} draft_path missing")
+    def _assert_draft(self, response: object, kind: str) -> None:
+        metadata = response.json()["metadata"]
+        self.assertIn("draft_path", metadata)
+        draft = Path(metadata["draft_path"])
+        self.assertEqual(draft.parent, self.draft_dir)
+        payload = json.loads(draft.read_text(encoding="utf-8"))
+        self.assertEqual(payload["kind"], kind)
+        self.assertEqual(payload["user_id"], "u1")
+        if kind == "payment_status_summary":
+            self.assertEqual(payload["payload"]["billing_month"], "2026-12")
+            self.assertEqual(payload["payload"]["payment_status"], "PAID")
+        if kind == "roomservice_order_suggestion":
+            self.assertEqual(payload["payload"]["required_orders"], 1)
+            self.assertEqual(payload["payload"]["items"][0]["prod_stock"], 3)
 
 
 if __name__ == "__main__":

@@ -143,21 +143,11 @@ def complaint_priority(payload: Dict[str, Any] = Body(...)) -> dict:
         return {"importance": "medium", "ai_reason": ""}
 
 
-@router.post("/payments/status-summaries", response_model=AiResponse, responses=ERROR_RESPONSES)
-def payment_status(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    return run_tool_orchestrator(_req(payload, "PAYMENT_STATUS_SUMMARY"))
-
-
 @router.post("/payments/order-suggestions", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     req = _req(payload, "PAYMENT_ORDER_SUGGESTION")
     answer, metadata = suggest_order_from_payment(req)
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
-
-
-@router.post("/operations/roomservice-stock-monitoring", response_model=AiResponse, responses=ERROR_RESPONSES)
-def roomservice_stock(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    return run_tool_orchestrator(_req(payload, "ROOMSERVICE_STOCK_MONITOR"))
 
 
 @router.post("/contracts/renewal-recommendations", response_model=AiResponse, responses=ERROR_RESPONSES)
