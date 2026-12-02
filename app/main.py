@@ -1,8 +1,9 @@
+import asyncio
 import logging
 import os
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,6 +12,7 @@ from fastapi.responses import PlainTextResponse
 from app.api.v1.router import router as api_v1_router
 from app.config.settings import settings
 from app.core.request_trace import REQUEST_ID_HEADER, RequestTraceMiddleware
+from app.services.document.order_form_retention import run_order_form_cleanup
 from app.services.monitor.stock_alert_service import start_stock_alert_daemon
 from app.services.orchestrator.alias_registry import refresh as alias_refresh, start_refresh_daemon
 from app.services.rag.index_pipeline import ensure_rag_runtime
@@ -71,7 +73,13 @@ async def lifespan(app: FastAPI):
         daemon=True,
     ).start()
 
-    yield
+    cleanup = asyncio.create_task(run_order_form_cleanup())
+    try:
+        yield
+    finally:
+        cleanup.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup
 
 
 app = FastAPI(title="Uniplace AI Service", version="0.1.0", lifespan=lifespan)

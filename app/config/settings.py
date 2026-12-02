@@ -1,5 +1,6 @@
 # app/config/settings.py
 from pathlib import Path
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -101,6 +102,7 @@ class Settings(BaseSettings):
     payment_input_dir: str = str(BASE_DIR / "data" / "payments" / "raw")
     payment_order_template_path: str = str(BASE_DIR / "data" / "payments" / "raw" / "purchase_order_form.xlsx")
     payment_order_output_dir: str = "../uploads/ai/order_forms"
+    ai_document_retention_days: PositiveInt = 30
 
     # ── 음성 ──────────────────────────────────────────────────────
     voice_input_dir: str = str(BASE_DIR / "voice_input")

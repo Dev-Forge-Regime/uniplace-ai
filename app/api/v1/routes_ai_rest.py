@@ -3,18 +3,21 @@ AI 라우터 — UNI PLACE FastAPI
 위치: AI/app/api/v1/routes_ai_rest.py
 """
 import logging
+from os import fstat
 from typing import Any, Dict, Optional
 from pathlib import Path
 import tempfile
+from urllib.parse import quote
 
 from fastapi import APIRouter, Body, File, Form, UploadFile, HTTPException, Header
-from fastapi.responses import JSONResponse, Response, FileResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from app.config.settings import resolve_runtime_path, settings
 from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
+from app.services.document.order_form_retention import order_form_expired
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
 from app.services.rag.index_pipeline import get_rag_status, reindex_rag
 
@@ -152,10 +155,13 @@ def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse | J
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
-@router.post("/payments/order-forms", response_model=AiResponse, responses=ERROR_RESPONSES)
+_ORDER_FORM_RESPONSES = {**ERROR_RESPONSES, 410: {"description": "Order form has expired"}}
+
+
+@router.post("/payments/order-forms", response_model=AiResponse, responses=_ORDER_FORM_RESPONSES)
 def payment_order_form(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     from app.services.document.order_form_requests import (
-        OrderFormRequestConflict, OrderFormRequestInvalid, generate_order_form,
+        OrderFormExpired, OrderFormRequestConflict, OrderFormRequestInvalid, generate_order_form,
     )
     parsed = parse_ai_request({**payload, "intent": "PAYMENT_ORDER_FORM_CREATE"})
     if isinstance(parsed, JSONResponse):
@@ -164,15 +170,24 @@ def payment_order_form(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSON
         answer, metadata = generate_order_form(parsed)
     except OrderFormRequestConflict:
         return error_response(409, "AI_ORDER_409", "The order request id already belongs to another form.", {})
+    except OrderFormExpired:
+        response = error_response(410, "FILE_AI_410", "The order form has expired.", {})
+        response.headers["Cache-Control"] = "no-store"
+        return response
     except OrderFormRequestInvalid as exc:
         return error_response(400, "AI_ORDER_REQUEST_INVALID", str(exc), {})
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
-@router.get("/payments/order-forms/downloads/{file_name}", responses=ERROR_RESPONSES)
+def _require_active_order_form(form: Path) -> None:
+    if order_form_expired(form):
+        raise HTTPException(410, "The order form has expired.", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/payments/order-forms/downloads/{file_name}", responses=_ORDER_FORM_RESPONSES)
 def download_payment_order_form(
     file_name: str, x_internal_token: str | None = Header(default=None),
-) -> FileResponse:
+) -> StreamingResponse:
     from hmac import compare_digest
 
     internal_token = (settings.ai_internal_token or "").strip()
@@ -187,7 +202,9 @@ def download_payment_order_form(
 
     # 1. AI output 디렉토리에서 찾기
     base_dir = resolve_runtime_path(settings.payment_order_output_dir)
-    target = (base_dir / safe_name).resolve()
+    form = base_dir / safe_name
+    _require_active_order_form(form)
+    target = form.resolve()
     if target.parent != base_dir.resolve():
         raise HTTPException(404, "File not found")
 
@@ -198,14 +215,28 @@ def download_payment_order_form(
         if target.parent != backend_dir.resolve():
             raise HTTPException(404, "File not found")
 
-    if not target.exists() or not target.is_file():
+    _require_active_order_form(form)
+    if not target.is_file():
         raise HTTPException(404, "File not found")
 
-    return FileResponse(
-        path=target,
-        filename=safe_name,
+    try:
+        stream = target.open("rb")
+    except FileNotFoundError:
+        _require_active_order_form(form)
+        raise HTTPException(404, "File not found")
+
+    def chunks():
+        with stream:
+            yield from iter(lambda: stream.read(65536), b"")
+
+    return StreamingResponse(
+        chunks(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": "attachment; filename*=UTF-8''" + quote(safe_name),
+            "Content-Length": str(fstat(stream.fileno()).st_size),
+        },
     )
 
 # ── admin stock alerts ───────────────────────────────────────────────────────

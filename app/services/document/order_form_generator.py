@@ -12,6 +12,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 from app.config.settings import resolve_runtime_path, settings
+from app.services.document.order_form_retention import register_order_form_expiration
 from app.schemas.ai_request import AiRequest
 from app.services.actions.event_sink import publish_action_event
 from app.services.document.backend_file_uploader import upload_generated_file
@@ -369,6 +370,7 @@ def create_order_form_from_suggestion(
         finally:
             wb.close()
 
+    register_order_form_expiration(output_path)
     building_id = _to_int(req.get_slot("building_id"))
     uploaded = _upload_order_form(output_path, building_id) if request_path is None else {}
     file_name = uploaded.get("file_name") or output_path.name
@@ -391,16 +393,6 @@ def create_order_form_from_suggestion(
 
 
 def _upload_order_form(output_path: Path, building_id: int | None) -> dict[str, Any]:
-    # Spring 백엔드 storage에 복사본 저장 (로컬 환경용, 배포에서는 스킵)
-    try:
-        import shutil
-        backend_order_dir = Path(__file__).resolve().parents[4] / "uni-place-backend" / "storage" / "order_forms"
-        backend_order_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(output_path, backend_order_dir / output_path.name)
-        logger.info("[OrderForm] 백엔드 storage 복사 완료: %s", backend_order_dir / output_path.name)
-    except Exception as copy_err:
-        logger.debug("[OrderForm] 백엔드 storage 복사 스킵 (배포 환경): %s", copy_err)
-
     try:
         return upload_generated_file(
             output_path,

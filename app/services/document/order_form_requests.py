@@ -13,6 +13,7 @@ from app.config.settings import resolve_runtime_path, settings
 from app.schemas.ai_request import AiRequest
 from app.services.actions.event_sink import publish_action_event
 from app.services.document.order_form_generator import create_order_form_from_suggestion
+from app.services.document.order_form_retention import order_form_expired
 
 
 class OrderFormRequestConflict(Exception):
@@ -20,6 +21,10 @@ class OrderFormRequestConflict(Exception):
 
 
 class OrderFormRequestInvalid(Exception):
+    pass
+
+
+class OrderFormExpired(Exception):
     pass
 
 
@@ -46,6 +51,8 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
             if receipt["fingerprint"] != fingerprint:
                 raise OrderFormRequestConflict
+            if order_form_expired(output_path):
+                raise OrderFormExpired
             if "answer" in receipt:
                 return receipt["answer"], receipt["metadata"]
         else:
