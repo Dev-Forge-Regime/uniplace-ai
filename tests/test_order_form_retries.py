@@ -14,7 +14,7 @@ from openpyxl import Workbook
 
 from app.config.settings import settings
 from app.main import app
-from app.services.document import order_form_requests
+from app.services.document import order_form_requests, order_form_retention
 
 
 class OrderFormRetriesTest(unittest.TestCase):
@@ -76,6 +76,47 @@ class OrderFormRetriesTest(unittest.TestCase):
         self.assertEqual(retry.json()["metadata"]["event_status"], {"status": "unconfirmed"})
         self.assertEqual(len(list(self.output.glob("*.xlsx"))), 1)
         events.assert_called_once()
+
+    def test_expiration_releases_bytes_and_keeps_the_replay_receipt(self):
+        with (
+            patch.object(settings, "ai_document_retention_days", 1),
+            patch.object(order_form_retention, "time", return_value=100) as clock,
+            patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
+        ):
+            created = self.client.post(self.path, json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            filename = created.json()["metadata"]["file_name"]
+            workbook = self.output / filename
+            download = f"{self.path}/downloads/{filename}"
+            headers = {"X-Internal-Token": "synthetic-download-token"}
+            legacy = self.output / "purchase_order_legacy.xlsx"
+            legacy.write_bytes(b"existing workbook")
+
+            clock.return_value = 86499
+            self.assertEqual(self.client.get(download, headers=headers).status_code, 200)
+            order_form_retention.purge_expired_order_forms()
+            self.assertTrue(workbook.exists())
+
+            clock.return_value = 86500
+            self.assertEqual(self.client.get(download).status_code, 401)
+            expired = self.client.get(download, headers=headers)
+            self.assertEqual(expired.status_code, 410)
+            self.assertEqual(expired.headers["cache-control"], "no-store")
+            for _ in range(2):
+                order_form_retention.purge_expired_order_forms()
+            self.assertFalse(workbook.exists())
+            self.assertTrue(legacy.exists())
+            self.assertEqual(self.client.get(download, headers=headers).status_code, 410)
+            retry = self.client.post(self.path, json=self.payload)
+            self.assertEqual(retry.status_code, 410)
+            self.assertEqual(retry.json()["error"]["code"], "FILE_AI_410")
+            events.assert_called_once()
+
+            next_request = {**self.payload, "slots": {**self.payload["slots"], "requestId": "b" * 32}}
+            fresh = self.client.post(self.path, json=next_request)
+            self.assertEqual(fresh.status_code, 200)
+            self.assertNotEqual(fresh.json()["metadata"]["file_name"], filename)
+            self.assertEqual(events.call_count, 2)
 
     def test_replays_from_same_storage_in_a_replacement_process(self):
         event_log = self.output.parent / "events.jsonl"

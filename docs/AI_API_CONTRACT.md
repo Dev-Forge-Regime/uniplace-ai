@@ -114,6 +114,13 @@ Purchase order forms keep `/api/ai/payment/order-form/download/{fileName}` for a
 Spring checks the current account role and forwards the download request to FastAPI using the shared
 `AI_INTERNAL_TOKEN`. Both application download responses use `Cache-Control: no-store`.
 
+New downloadable documents are retained for 30 days by default. Set `AI_DOCUMENT_RETENTION_DAYS` in both
+services to use another retention period. Existing documents keep their original policy until regenerated.
+An authorized download after the deadline returns HTTP 410 (`FILE_AI_410`). Spring clears expired content
+from private file records in batches. FastAPI removes expired order workbooks on its periodic sweep and
+keeps the expiration markers and request receipts on the order-form volume. Retrying an expired order
+request returns HTTP 410. An explicit new request with a fresh `requestId` generates a new workbook.
+
 Run `bash gradlew test --tests '*AiDownloadAccessMySqlTest'` from `uni-place-backend` with Docker and
 JDK 21 to verify the account checks. From the AI repository, run
 `python -m unittest discover -s tests -p 'test_order_form_retries.py'` to verify process replacement
