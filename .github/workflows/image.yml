@@ -33,7 +33,7 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: |
-          for suite in space_recommendations room_availability_costs payment_summary_amounts order_form_retries request_tracing; do
+          for suite in space_recommendations room_availability_costs payment_summary_amounts order_form_retries request_tracing rag_reindex; do
             python -m unittest discover -s tests -p "test_${suite}.py" -v
           done
       - name: Run AI smoke tests

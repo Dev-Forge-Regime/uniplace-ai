@@ -1,4 +1,5 @@
 import logging
+from contextlib import closing
 from typing import Any
 
 from app.config.settings import settings
@@ -25,25 +26,24 @@ def search_vectors(req: AiRequest) -> list[str]:
     try:
         from pymilvus import MilvusClient  # type: ignore
 
-        client = MilvusClient(
+        with closing(MilvusClient(
             uri=settings.milvus_uri,
             token=settings.milvus_token or None,
             db_name=settings.milvus_db_name or "default",
-        )
+        )) as client:
+            if not client.has_collection(collection_name=settings.milvus_collection):
+                logger.warning("Milvus collection '%s' not found — RAG unavailable",
+                               settings.milvus_collection)
+                return []
 
-        # ── 문제3 수정: 검색 전 컬렉션 실제 존재 여부 확인 ──────────────────
-        if not client.has_collection(collection_name=settings.milvus_collection):
-            logger.warning("Milvus collection '%s' not found — RAG unavailable",
-                           settings.milvus_collection)
-            return []
-
-        results = client.search(
-            collection_name=settings.milvus_collection,
-            data=[vector],
-            limit=max(1, settings.top_k),
-            output_fields=["text", "content", "chunk", "title", "source"],
-            search_params={"metric_type": "COSINE", "params": {"nprobe": 10}},
-        )
+            results = client.search(
+                collection_name=settings.milvus_collection,
+                data=[vector],
+                limit=max(1, settings.top_k),
+                output_fields=["text", "content", "chunk", "title", "source"],
+                search_params={"metric_type": "COSINE", "params": {"nprobe": 10}},
+                consistency_level="Strong",
+            )
     except Exception as exc:
         logger.warning("Milvus search failed: %s", exc.__class__.__name__)
         return []

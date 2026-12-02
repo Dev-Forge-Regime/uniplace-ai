@@ -164,6 +164,18 @@ Missing or invalid keys return HTTP 401 when a key is configured. If the service
 these operations return HTTP 503. POST accepts the existing `force` query parameter. In each FastAPI
 process, startup, scheduled indexing, and manual requests share the same reindex lock.
 
+Incremental indexing synchronizes Milvus with the policy corpus in `RAG_SOURCE_DIR`. Each chunk has a
+stable ID based on its relative file path and position. A successful reindex replaces amended chunks
+and removes retired chunks, including rows written by the earlier positional-ID indexer. An empty
+source directory clears the policy rows. An unavailable directory, a source read error, or an incomplete
+embedding result leaves the index available. The configured `rebuild` strategy replaces the collection
+and can be used when changing the embedding dimension.
+
+Run `python -m unittest discover -s tests -p 'test_rag_reindex.py'` for reindex regression coverage.
+To run the same cases and verify search results against Milvus, set
+`UNIPLACE_RAG_TEST_MILVUS_URI` to an isolated Milvus instance. The suite uses temporary collections
+and deterministic fixture embeddings.
+
 ### Contract verification
 
 With JDK 21 and the Python dependencies from `requirements.txt`, run this from the AI repository:

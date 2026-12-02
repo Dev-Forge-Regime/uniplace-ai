@@ -1,0 +1,195 @@
+import json
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from app.config.settings import settings
+from app.integrations import milvus_client
+from app.schemas.ai_request import AiRequest
+from app.services.rag import index_pipeline
+
+
+class RagReindexTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.source = Path(directory.name) / "policy"
+        self.source.mkdir()
+        self.manifest = self.source / ".manifest.json"
+        self.collection = f"uniplace_rag_test_{uuid4().hex}"
+        self.real_uri = os.environ.get("UNIPLACE_RAG_TEST_MILVUS_URI")
+        self.start_patch(patch.multiple(
+            settings, rag_source_dir=str(self.source), rag_manifest_path=str(self.manifest),
+            rag_chunk_size=400, rag_reindex_strategy="incremental", milvus_collection=self.collection,
+            milvus_uri=self.real_uri or "http://fixture.invalid", milvus_token="", milvus_db_name="default",
+            top_k=20,
+        ))
+        self.embed = self.start_patch(patch.object(index_pipeline, "embed_text", return_value=[1., 0., 0.]))
+        self.start_patch(patch.object(index_pipeline, "_BATCH_SIZE", 2))
+        if self.real_uri:
+            self.client = index_pipeline._milvus_client()
+            self.addCleanup(self.client.close)
+            self.addCleanup(self.client.drop_collection, collection_name=self.collection)
+        else:
+            self.client = MemoryCollection()
+            self.start_patch(patch.object(index_pipeline, "_milvus_client", return_value=self.client))
+
+    def start_patch(self, override):
+        self.addCleanup(override.stop)
+        return override.start()
+
+    def rows(self):
+        return self.client.query(
+            collection_name=self.collection, filter="", output_fields=["id", "text", "version", "source"],
+            limit=40, consistency_level="Strong",
+        )
+
+    def test_replaces_legacy_rows_and_prunes_revised_and_retired_chunks(self):
+        self.client.create_collection(
+            collection_name=self.collection, dimension=3, metric_type="COSINE", consistency_level="Strong",
+        )
+        self.client.upsert(collection_name=self.collection, data=[
+            {
+                "id": 0, "vector": [1., 0., 0.], "text": "이전 인덱스",
+                "source": "기존.md", "title": "기존", "version": "old", "updated_at": "2026-01-01T00:00:00Z",
+            },
+        ])
+        # Older manifests should still trigger the new index layout.
+        self.manifest.write_text('{"status":"ok","fingerprint":"legacy"}', encoding="utf-8")
+        contract = self.source / "계약.md"
+        contract.write_text("기존 계약 기간\n" + "예전 안내" * 100, encoding="utf-8")
+        payment = self.source / "결제.json"
+        payment.write_text(json.dumps({"documents": [{"text": "결제 안내", "version": "v1"}]}), encoding="utf-8")
+        guest = self.source / "방문.jsonl"
+        guest.write_text(json.dumps({"body": "방문 규정", "source": "계약.md"}) + "\n", encoding="utf-8")
+
+        first = index_pipeline.reindex_rag()
+        indexed = self.rows()
+        self.assertEqual(first["status"], "ok", first)
+        self.assertEqual(first["indexed"], 5)
+        self.assertEqual(len(indexed), 5)
+        self.assertEqual(len({row["id"] for row in indexed}), 5)
+        self.assertTrue(all(row["id"] < 0 for row in indexed))
+        old_contract = next(row for row in indexed if row["text"] == "기존 계약 기간")
+        guest_id = next(row["id"] for row in indexed if row["text"] == "방문 규정")
+
+        contract.write_text("개정 계약 기간", encoding="utf-8")
+        payment.unlink()
+
+        updated = index_pipeline.reindex_rag()
+        self.assertEqual(updated["status"], "ok", updated)
+        remaining = {row["text"]: row for row in self.rows()}
+        self.assertEqual(set(remaining), {"개정 계약 기간", "방문 규정"})
+        self.assertEqual(remaining["개정 계약 기간"]["id"], old_contract["id"])
+        self.assertNotEqual(remaining["개정 계약 기간"]["version"], old_contract["version"])
+        self.assertEqual(remaining["방문 규정"]["id"], guest_id)
+        self.embed.reset_mock()
+        self.assertEqual(index_pipeline.reindex_rag()["reason"], "no_changes")
+        self.embed.assert_not_called()
+
+        if self.real_uri:
+            with patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]):
+                req = AiRequest(intent="AI_AGENT_RAG_SEARCH", prompt="계약 기간을 알려 주세요")
+                self.assertEqual(set(milvus_client.search_vectors(req)), set(remaining))
+
+        contract.unlink()
+        guest.unlink()
+        self.assertEqual(index_pipeline.reindex_rag()["indexed"], 0)
+        self.assertEqual(self.rows(), [])
+
+    def test_bad_source_or_partial_embedding_failure_keeps_current_index(self):
+        policy = self.source / "계약.txt"
+        policy.write_text("기존 계약 안내", encoding="utf-8")
+        self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+        stable_rows = self.rows()
+        policy.write_text("변경된 계약 안내", encoding="utf-8")
+        json_policy = self.source / "방문.json"
+        json_policy.write_text('{"documents": [', encoding="utf-8")
+        self.assertEqual(index_pipeline.reindex_rag()["reason"], "source_read_failed")
+        self.assertEqual(self.rows(), stable_rows)
+
+        json_policy.write_text(json.dumps([{"text": "새 방문 안내"}]), encoding="utf-8")
+        self.embed.side_effect = [[1., 0., 0.], []]
+        self.assertEqual(index_pipeline.reindex_rag()["reason"], "embedding_failed")
+        self.assertEqual(self.rows(), stable_rows)
+
+        self.embed.side_effect = None
+        self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+        self.assertEqual({row["text"] for row in self.rows()}, {"변경된 계약 안내", "새 방문 안내"})
+
+    def test_partial_sync_retries_even_if_source_reverts(self):
+        keep = self.source / "계약.txt"
+        retired = self.source / "방문.txt"
+        keep.write_text("기존 계약 안내", encoding="utf-8")
+        retired.write_text("기존 방문 안내", encoding="utf-8")
+        self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+        keep_times = keep.stat()
+        retired_times = retired.stat()
+        keep.write_text("변경된 계약 안내", encoding="utf-8")
+        retired.unlink()
+        if self.real_uri:
+            deletion = patch("pymilvus.MilvusClient.delete", side_effect=RuntimeError)
+        else:
+            deletion = patch.object(self.client, "delete", side_effect=RuntimeError)
+        with deletion:
+            self.assertEqual(index_pipeline.reindex_rag()["status"], "error")
+        self.assertEqual({row["text"] for row in self.rows()}, {"변경된 계약 안내", "기존 방문 안내"})
+
+        keep.write_text("기존 계약 안내", encoding="utf-8")
+        retired.write_text("기존 방문 안내", encoding="utf-8")
+        os.utime(keep, ns=(keep_times.st_atime_ns, keep_times.st_mtime_ns))
+        os.utime(retired, ns=(retired_times.st_atime_ns, retired_times.st_mtime_ns))
+        self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+        self.assertEqual({row["text"] for row in self.rows()}, {"기존 계약 안내", "기존 방문 안내"})
+
+    def test_a_missing_source_directory_does_not_clear_the_index(self):
+        (self.source / "계약.txt").write_text("기존 계약 안내", encoding="utf-8")
+        self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+        old_rows = self.rows()
+        self.source.rename(self.source.with_name("offline"))
+        self.assertEqual(index_pipeline.reindex_rag()["reason"], "source_dir_missing")
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.rows(), old_rows)
+
+    def test_pruning_preserves_rows_written_outside_policy_indexing(self):
+        document = self.source / "계약.txt"
+        document.write_text("계약 안내", encoding="utf-8")
+        self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+        self.client.upsert(collection_name=self.collection, data=[
+            {"id": 10, "vector": [1., 0., 0.], "text": "다른 경로에서 색인한 참고 데이터"},
+        ])
+        document.unlink()
+        self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+        self.assertEqual([row["id"] for row in self.rows()], [10])
+
+
+class MemoryCollection:
+    def __init__(self):
+        self.records = None
+
+    def has_collection(self, **kwargs):
+        return self.records is not None
+
+    def create_collection(self, **kwargs):
+        self.records = {}
+
+    def query_iterator(self, *, batch_size, **kwargs):
+        rows = list(self.records.values())
+        batches = [rows[start:start + batch_size] for start in range(0, len(rows), batch_size)]
+        return Mock(next=Mock(side_effect=[*batches, []]))
+
+    def query(self, **kwargs):
+        return list(self.records.values())
+
+    def upsert(self, *, data, **kwargs):
+        self.records.update({record["id"]: record for record in data})
+
+    def delete(self, *, ids, **kwargs):
+        for key in ids:
+            self.records.pop(key)
+
+    def close(self):
+        pass
