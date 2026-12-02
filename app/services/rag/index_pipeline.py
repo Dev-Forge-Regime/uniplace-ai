@@ -3,39 +3,43 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from app.config.settings import settings
 from app.integrations.milvus_client import embed_text
 
 logger = logging.getLogger(__name__)
+_BATCH_SIZE = 512
+_INDEX_OWNER = "uniplace_policy"
+_LEGACY_FIELDS = ("source", "version", "updated_at", "title")
 
 
-def ensure_rag_runtime() -> None:
-    manifest_path = Path(settings.rag_manifest_path)
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    source_dir = Path(settings.rag_source_dir)
-    source_dir.mkdir(parents=True, exist_ok=True)
+def _milvus_client():
+    from pymilvus import MilvusClient
+
+    return MilvusClient(
+        uri=settings.milvus_uri,
+        token=settings.milvus_token or None,
+        db_name=settings.milvus_db_name or "default",
+    )
 
 
 def get_rag_status() -> dict[str, Any]:
-    ensure_rag_runtime()
     manifest = _load_manifest()
-    # ── 문제3 수정: Milvus 실체 기준으로 검증 ──────────────────────────────
     milvus_collection_exists = False
     milvus_doc_count = 0
     if settings.milvus_uri and settings.milvus_collection:
         try:
-            from pymilvus import MilvusClient  # type: ignore
-            client = MilvusClient(uri=settings.milvus_uri,
-                                  token=settings.milvus_token or None,
-                                  db_name=settings.milvus_db_name or "default")
-            milvus_collection_exists = client.has_collection(collection_name=settings.milvus_collection)
-            if milvus_collection_exists:
-                stats = client.get_collection_stats(collection_name=settings.milvus_collection)
-                milvus_doc_count = int((stats or {}).get("row_count", 0))
+            with closing(_milvus_client()) as client:
+                milvus_collection_exists = client.has_collection(collection_name=settings.milvus_collection)
+                if milvus_collection_exists:
+                    stats = client.get_collection_stats(collection_name=settings.milvus_collection)
+                    milvus_doc_count = int((stats or {}).get("row_count", 0))
         except Exception as e:
             logger.warning("Milvus status check failed: %s", e)
     return {
@@ -50,226 +54,137 @@ def get_rag_status() -> dict[str, Any]:
 
 
 def reindex_rag(*, force: bool = False) -> dict[str, Any]:
-    ensure_rag_runtime()
-    docs = _load_source_documents(Path(settings.rag_source_dir))
-    fingerprint = _fingerprint(docs)
-    previous = _load_manifest()
-
-    # ── 문제3 수정: manifest 일치해도 Milvus에 실제 컬렉션 없으면 강제 재인덱싱 ──
-    if not force and previous.get("fingerprint") == fingerprint:
-        try:
-            from pymilvus import MilvusClient  # type: ignore
-            _mc = MilvusClient(uri=settings.milvus_uri,
-                               token=settings.milvus_token or None,
-                               db_name=settings.milvus_db_name or "default")
-            if not _mc.has_collection(collection_name=settings.milvus_collection):
-                logger.warning("[RAG] manifest=ok 이지만 Milvus 컬렉션 없음 → 강제 재인덱싱")
-                force = True
-        except Exception:
-            pass
-
-    if not force and previous.get("fingerprint") == fingerprint:
-        return {
-            "status": "skipped",
-            "reason": "no_changes",
-            "documents": len(docs),
-            "fingerprint": fingerprint,
-        }
-
-    if not docs:
-        result = {
-            "status": "skipped",
-            "reason": "no_documents",
-            "documents": 0,
-            "fingerprint": fingerprint,
-        }
-        _save_manifest(result)
-        return result
-
-    if not settings.milvus_uri or not settings.milvus_collection:
-        result = {
-            "status": "skipped",
-            "reason": "milvus_not_configured",
-            "documents": len(docs),
-            "fingerprint": fingerprint,
-        }
-        _save_manifest(result)
-        return result
-
-    records: list[dict[str, Any]] = []
-    for doc in docs:
-        vector = embed_text(doc["text"])
-        if not vector:
-            continue
-        record = dict(doc)
-        record["vector"] = vector
-        records.append(record)
-
-    if not records:
-        result = {
-            "status": "skipped",
-            "reason": "embedding_failed",
-            "documents": len(docs),
-            "indexed": 0,
-            "fingerprint": fingerprint,
-        }
-        _save_manifest(result)
-        return result
+    source_dir = Path(settings.rag_source_dir)
+    if not source_dir.is_dir():
+        return {"status": "skipped", "reason": "source_dir_missing", "documents": 0}
 
     try:
-        _rebuild_collection(records)
+        docs = _load_source_documents(source_dir)
+    except (OSError, ValueError) as exc:
+        logger.warning("RAG source read failed: %s", exc.__class__.__name__)
+        return {"status": "error", "reason": "source_read_failed"}
+
+    result = {"documents": len(docs), "fingerprint": _fingerprint(docs)}
+    if not settings.milvus_uri or not settings.milvus_collection:
+        return {**result, "status": "skipped", "reason": "milvus_not_configured"}
+
+    if _matches_index(_load_manifest(), result["fingerprint"], force=force):
+        return {**result, "status": "skipped", "reason": "no_changes"}
+
+    try:
+        records: list[dict[str, Any]] = []
+        for doc in docs:
+            vector = embed_text(doc["text"])
+            if not vector:
+                return {**result, "status": "error", "reason": "embedding_failed", "indexed": 0}
+            records.append({**doc, "vector": vector, "index_owner": _INDEX_OWNER})
+        _save_manifest({**result, "status": "reindexing"})
+        _sync_collection(records)
     except Exception as exc:
         logger.warning("RAG reindex failed: %s", exc.__class__.__name__)
-        result = {
-            "status": "error",
-            "reason": exc.__class__.__name__,
-            "documents": len(docs),
-            "indexed": 0,
-            "fingerprint": fingerprint,
-        }
+        result.update({"status": "error", "reason": exc.__class__.__name__, "indexed": 0})
         _save_manifest(result)
         return result
 
-    result = {
+    result.update({
         "status": "ok",
-        "documents": len(docs),
         "indexed": len(records),
-        "fingerprint": fingerprint,
         "reindexed_at": datetime.utcnow().isoformat() + "Z",
-    }
+    })
     _save_manifest(result)
     return result
 
 
-def _rebuild_collection(records: list[dict[str, Any]]) -> None:
-    if not records:
-        return
-    vector_dim = len(records[0]["vector"])
-    collection_name = settings.milvus_collection
-
-    from pymilvus import MilvusClient  # type: ignore
-
-    client = MilvusClient(
-        uri=settings.milvus_uri,
-        token=settings.milvus_token or None,
-        db_name=settings.milvus_db_name or "default",
-    )
-
-    payload = [
-        {
-            "id": row["id"],
-            "vector": row["vector"],
-            "text": row["text"],
-            "source": row["source"],
-            "version": row["version"],
-            "updated_at": row["updated_at"],
-            "title": row.get("title", ""),
-        }
-        for row in records
-    ]
-
-    has_collection = client.has_collection(collection_name=collection_name)
-    strategy = (settings.rag_reindex_strategy or "incremental").strip().lower()
-    if has_collection and strategy != "rebuild":
-        try:
-            if hasattr(client, "upsert"):
-                client.upsert(collection_name=collection_name, data=payload)
-            else:
-                client.insert(collection_name=collection_name, data=payload)
-            return
-        except Exception as exc:
-            logger.warning("Incremental reindex failed, fallback rebuild: %s", exc.__class__.__name__)
-
+def _matches_index(previous: dict[str, Any], fingerprint: str, *, force: bool) -> bool:
+    if force or previous.get("status") != "ok" or previous.get("fingerprint") != fingerprint:
+        return False
     try:
-        if has_collection:
-            client.drop_collection(collection_name=collection_name)
+        with closing(_milvus_client()) as client:
+            return client.has_collection(collection_name=settings.milvus_collection)
     except Exception:
-        pass
+        return False
 
-    client.create_collection(
-        collection_name=collection_name,
-        dimension=vector_dim,
-        metric_type="COSINE",
+
+def _sync_collection(records: list[dict[str, Any]]) -> None:
+    collection = settings.milvus_collection
+    with closing(_milvus_client()) as client:
+        exists = client.has_collection(collection_name=collection)
+        if exists and records and settings.rag_reindex_strategy.strip().lower() == "rebuild":
+            client.drop_collection(collection_name=collection)
+            exists = False
+        stale_ids = []
+        if exists:
+            active_ids = {record["id"] for record in records}
+            stale_ids = _find_stale_ids(client, collection, active_ids)
+        elif records:
+            client.create_collection(
+                collection_name=collection, dimension=len(records[0]["vector"]),
+                metric_type="COSINE", consistency_level="Strong",
+            )
+
+        for start in range(0, len(records), _BATCH_SIZE):
+            client.upsert(collection_name=collection, data=records[start:start + _BATCH_SIZE])
+        for start in range(0, len(stale_ids), _BATCH_SIZE):
+            client.delete(collection_name=collection, ids=stale_ids[start:start + _BATCH_SIZE])
+
+
+def _find_stale_ids(client, collection: str, active_ids: set[int]) -> list[int]:
+    iterator = client.query_iterator(
+        collection_name=collection, batch_size=_BATCH_SIZE,
+        output_fields=["id", "index_owner", *_LEGACY_FIELDS],
         consistency_level="Strong",
     )
-    client.insert(collection_name=collection_name, data=payload)
+    try:
+        stale = []
+        while rows := iterator.next():
+            stale.extend(row["id"] for row in rows if row["id"] not in active_ids and _owned_by_index(row))
+        return stale
+    finally:
+        iterator.close()
+
+
+def _owned_by_index(row: dict[str, Any]) -> bool:
+    owner = row.get("index_owner")
+    if owner is not None:
+        return owner == _INDEX_OWNER
+    # The previous pipeline wrote positional IDs and all four metadata fields.
+    return row["id"] >= 0 and all(isinstance(row.get(field), str) for field in _LEGACY_FIELDS)
+
+
+def _raise_scan_error(error: OSError) -> None:
+    raise error
 
 
 def _load_source_documents(source_dir: Path) -> list[dict[str, Any]]:
-    if not source_dir.exists():
-        return []
-
     docs: list[dict[str, Any]] = []
-    files = sorted(path for path in source_dir.rglob("*") if path.is_file())
+    files = sorted(
+        Path(directory) / name
+        for directory, _, names in os.walk(source_dir, onerror=_raise_scan_error)
+        for name in names
+    )
+    manifest = Path(settings.rag_manifest_path).resolve()
     for path in files:
         suffix = path.suffix.lower()
+        if suffix not in {".md", ".txt", ".json", ".jsonl"} or path.resolve() == manifest:
+            continue
+        raw = path.read_bytes()
+        content = raw.decode("utf-8")
+        meta = _source_meta(path, source_dir, raw)
         if suffix in {".md", ".txt"}:
-            docs.extend(_load_text_file(path, source_dir))
-        elif suffix == ".json":
-            docs.extend(_load_json_file(path, source_dir))
+            chunks = _chunk_text(content, max_chars=max(400, settings.rag_chunk_size))
+            rows = [{"text": chunk} for chunk in chunks]
         elif suffix == ".jsonl":
-            docs.extend(_load_jsonl_file(path, source_dir))
+            rows = [json.loads(line) for line in content.splitlines() if line.strip()]
+        else:
+            rows = json.loads(content)
+            if isinstance(rows, dict):
+                rows = rows.get("documents")
+        if isinstance(rows, list):
+            docs.extend(_rows_to_docs(rows, path.stem, meta))
     return docs
 
 
-def _load_text_file(path: Path, base_dir: Path) -> list[dict[str, Any]]:
-    try:
-        content = path.read_text(encoding="utf-8").strip()
-    except Exception:
-        return []
-    if not content:
-        return []
-
-    chunks = _chunk_text(content, max_chars=max(400, settings.rag_chunk_size))
-    meta = _source_meta(path, base_dir)
-    docs: list[dict[str, Any]] = []
-    for index, chunk in enumerate(chunks):
-        docs.append(
-            {
-                "id": index,
-                "text": chunk,
-                "title": path.stem,
-                "source": meta["source"],
-                "version": meta["version"],
-                "updated_at": meta["updated_at"],
-            }
-        )
-    return docs
-
-
-def _load_json_file(path: Path, base_dir: Path) -> list[dict[str, Any]]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-
-    if isinstance(payload, dict) and isinstance(payload.get("documents"), list):
-        rows = payload.get("documents")
-    elif isinstance(payload, list):
-        rows = payload
-    else:
-        return []
-
-    return _json_rows_to_docs(rows, path, base_dir)
-
-
-def _load_jsonl_file(path: Path, base_dir: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    try:
-        for raw in path.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            data = json.loads(line)
-            if isinstance(data, dict):
-                rows.append(data)
-    except Exception:
-        return []
-    return _json_rows_to_docs(rows, path, base_dir)
-
-
-def _json_rows_to_docs(rows: list[Any], path: Path, base_dir: Path) -> list[dict[str, Any]]:
-    default_meta = _source_meta(path, base_dir)
+def _rows_to_docs(rows: list[Any], file_title: str, default_meta: dict[str, str]) -> list[dict[str, Any]]:
     docs: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
@@ -280,10 +195,10 @@ def _json_rows_to_docs(rows: list[Any], path: Path, base_dir: Path) -> list[dict
         source = str(row.get("source") or default_meta["source"])
         version = str(row.get("version") or default_meta["version"])
         updated_at = str(row.get("updated_at") or default_meta["updated_at"])
-        title = str(row.get("title") or path.stem)
+        title = str(row.get("title") or file_title)
         docs.append(
             {
-                "id": index,
+                "id": _chunk_id(default_meta["source"], index),
                 "text": text,
                 "title": title,
                 "source": source,
@@ -294,10 +209,16 @@ def _json_rows_to_docs(rows: list[Any], path: Path, base_dir: Path) -> list[dict
     return docs
 
 
-def _source_meta(path: Path, base_dir: Path) -> dict[str, str]:
-    source = str(path.relative_to(base_dir)).replace("\\", "/")
+def _chunk_id(source: str, index: int) -> int:
+    digest = hashlib.sha256(f"{source}\x00{index}".encode("utf-8")).digest()
+    # Negative INT64 keys keep generated chunks distinct from legacy positional IDs.
+    return -(int.from_bytes(digest[:8], "big") >> 1) - 1
+
+
+def _source_meta(path: Path, base_dir: Path, raw: bytes) -> dict[str, str]:
+    source = path.relative_to(base_dir).as_posix()
     updated_at = datetime.utcfromtimestamp(path.stat().st_mtime).isoformat() + "Z"
-    version = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    version = hashlib.sha256(raw).hexdigest()[:12]
     return {"source": source, "updated_at": updated_at, "version": version}
 
 
@@ -338,9 +259,8 @@ def _text_field(item: dict[str, Any], *keys: str) -> str:
 
 def _fingerprint(docs: list[dict[str, Any]]) -> str:
     raw = json.dumps(
-        [{"id": doc["id"], "version": doc["version"], "updated_at": doc["updated_at"]} for doc in docs],
-        ensure_ascii=True,
-        sort_keys=True,
+        [settings.milvus_uri, settings.milvus_db_name, settings.milvus_collection, docs],
+        ensure_ascii=True, sort_keys=True,
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -350,7 +270,8 @@ def _load_manifest() -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -358,4 +279,11 @@ def _load_manifest() -> dict[str, Any]:
 def _save_manifest(data: dict[str, Any]) -> None:
     path = Path(settings.rag_manifest_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=True, indent=2), encoding="utf-8")
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as file:
+        temp = Path(file.name)
+        try:
+            json.dump(data, file, ensure_ascii=True, indent=2)
+            file.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)

@@ -15,7 +15,6 @@ from app.core.request_trace import REQUEST_ID_HEADER, RequestTraceMiddleware
 from app.services.document.order_form_retention import run_order_form_cleanup
 from app.services.monitor.stock_alert_service import start_stock_alert_daemon
 from app.services.orchestrator.alias_registry import refresh as alias_refresh, start_refresh_daemon
-from app.services.rag.index_pipeline import ensure_rag_runtime
 from app.services.rag.reindex_daemon import start_reindex_daemon, trigger_reindex
 
 logging.basicConfig(
@@ -62,7 +61,6 @@ def _run_startup_warmup_tasks() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    ensure_rag_runtime()
     start_reindex_daemon()
     start_stock_alert_daemon()
 
