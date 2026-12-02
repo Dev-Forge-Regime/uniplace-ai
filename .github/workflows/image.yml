@@ -29,6 +29,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+      - name: Verify structured AI contracts
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          for suite in space_recommendations room_availability_costs payment_summary_amounts order_form_retries; do
+            python -m unittest discover -s tests -p "test_${suite}.py" -v
+          done
       - name: Run AI smoke tests
         # Kept as in IBM-1st-Project's ai-docker workflow, which reports the smoke tests without failing on them.
         continue-on-error: true
