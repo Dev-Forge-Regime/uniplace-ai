@@ -21,6 +21,7 @@ import time as _time
 from openai import OpenAI, RateLimitError
 
 from app.config.settings import settings
+from app.core.request_trace import time_model_call
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.tools.db_schema import DB_SCHEMA
@@ -2083,7 +2084,7 @@ def _call_with_fallback(client, provider: str, start_model: str, kwargs: dict):
                     continue  # 이미 시도한 키 스킵
 
                 logger.info("[ToolOrchestrator] LLM 호출 model=%s key_idx=%s", model, _ki)
-                resp = _cur_client.chat.completions.create(model=model, **kwargs)
+                resp = time_model_call(_cur_client.chat.completions.create, model=model, **kwargs)
                 if model != start_model:
                     logger.warning("[ToolOrchestrator] fallback 성공: %s → %s", start_model, model)
                 return resp, model

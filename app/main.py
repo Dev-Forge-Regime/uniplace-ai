@@ -4,11 +4,13 @@ import sys
 import threading
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 
 from app.api.v1.router import router as api_v1_router
 from app.config.settings import settings
+from app.core.request_trace import REQUEST_ID_HEADER, RequestTraceMiddleware
 from app.services.monitor.stock_alert_service import start_stock_alert_daemon
 from app.services.orchestrator.alias_registry import refresh as alias_refresh, start_refresh_daemon
 from app.services.rag.index_pipeline import ensure_rag_runtime
@@ -85,10 +87,18 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[REQUEST_ID_HEADER],
     allow_credentials=True,
 )
+app.add_middleware(RequestTraceMiddleware)
 
 app.include_router(api_v1_router)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception) -> PlainTextResponse:
+    request_id = request.state.request_id
+    return PlainTextResponse("Internal Server Error", status_code=500, headers={REQUEST_ID_HEADER: request_id})
 
 
 @app.get("/health")

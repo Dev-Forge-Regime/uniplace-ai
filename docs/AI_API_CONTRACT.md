@@ -133,6 +133,18 @@ The Spring PR workflow checks against the AI repository's `main` branch by defau
 takes an `ai_ref` input. For a private AI repository, configure a read-only repository secret named
 `UNIPLACE_AI_READ_TOKEN` in the Spring repository.
 
+### Request tracing
+
+Spring and FastAPI return `X-Request-ID` in HTTP responses. They accept a single ID of up to 64 ASCII letters,
+digits, underscores, or hyphens. Each generates a UUID when the header is absent, invalid, or repeated.
+Spring forwards the resolved ID to FastAPI on its shared HTTP client.
+
+The Spring `ai_http` log records the ID, method, status and time until response headers arrive.
+The FastAPI `ai_request` log records the same ID, route template, status, total duration, model call
+count and model duration in milliseconds. `non_model_ms` includes all work outside the timed model calls,
+including any tool or retrieval I/O. These timing logs carry no prompts, query strings, or response bodies.
+Order-form replay uses the `requestId` field in the JSON body.
+
 ## Data access for generated SQL (FastAPI -> Spring)
 
 The chatbot's text-to-SQL tools send SQL to Spring's `/v1/ai/tools/execute`, which runs it. What that SQL may read is

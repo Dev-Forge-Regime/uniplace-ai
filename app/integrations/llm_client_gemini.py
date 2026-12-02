@@ -5,6 +5,7 @@ import random
 from openai import OpenAI
 
 from app.config.settings import settings
+from app.core.request_trace import time_model_call
 from app.schemas.ai_request import AiRequest
 
 SYSTEM_PROMPT = """당신은 UNI PLACE의 AI 어시스턴트입니다.
@@ -140,7 +141,8 @@ def chat_with_gemini(req: AiRequest, docs: list[str]) -> str:
             base_url=settings.gemini_base_url,
             timeout=30.0,
         )
-        response = client.chat.completions.create(
+        response = time_model_call(
+            client.chat.completions.create,
             model=settings.gemini_model,
             temperature=0.4,
             max_tokens=1024,
