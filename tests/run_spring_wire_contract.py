@@ -25,12 +25,26 @@ def wait_for_fastapi(process: subprocess.Popen, base_url: str) -> None:
 def run(backend: Path, gradle_options: list[str]) -> int:
     ai_repo = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="uniplace-wire-") as scratch, socket.socket() as listener:
+        policies = Path(scratch) / "policies"
+        for name, text in {
+            "공개.txt": "공개정책검증 공개된 이용 기준",
+            "tenant/입주.txt": "입주정책검증 입주자 전용 기준",
+            "admin/운영.txt": "운영정책검증 제한된 운영 기준",
+        }.items():
+            document = policies / name
+            document.parent.mkdir(parents=True, exist_ok=True)
+            document.write_text(text, encoding="utf-8")
+        internal_token = "wire-contract-synthetic-token"
         listener.bind(("127.0.0.1", 0))
         base_url = "http://127.0.0.1:" + str(listener.getsockname()[1])
         env = {**os.environ,
-               "AI_INTERNAL_TOKEN": "",
+               "AI_INTERNAL_TOKEN": internal_token,
                "SPRING_BASE_URL": "",
                "ACTION_WEBHOOK_URL": "",
+               "MILVUS_URI": "",
+               "LLM_PROVIDER": "openai",
+               "OPENAI_API_KEY": "",
+               "RAG_SOURCE_DIR": str(policies),
                "LEGACY_EXECUTE_ENABLED": "true",
                "DOCUMENT_OUTPUT_DIR": str(Path(scratch) / "drafts"),
                "PAYMENT_ORDER_OUTPUT_DIR": str(Path(scratch) / "workbooks")}
@@ -50,7 +64,8 @@ with socket.socket(fileno=int(sys.argv[1])) as listener:
             wait_for_fastapi(app, base_url)
             result = subprocess.run(
                 ["bash", "gradlew", *gradle_options, "test", "--rerun", "--tests", "*AiWireContractTest"],
-                cwd=backend, env={**os.environ, "UNIPLACE_AI_CONTRACT_URL": base_url},
+                cwd=backend, env={**os.environ, "UNIPLACE_AI_CONTRACT_URL": base_url,
+                                  "UNIPLACE_AI_CONTRACT_INTERNAL_TOKEN": internal_token},
             )
             return result.returncode
         finally:
