@@ -3,6 +3,8 @@ AI 라우터 — UNI PLACE FastAPI
 위치: AI/app/api/v1/routes_ai_rest.py
 """
 import logging
+from base64 import b64decode
+from hmac import compare_digest
 from os import fstat
 from typing import Any, Dict, Optional
 from pathlib import Path
@@ -179,6 +181,34 @@ def payment_order_form(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSON
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
+def _require_internal_document_token(provided: str | None) -> None:
+    internal_token = (settings.ai_internal_token or "").strip()
+    if not internal_token:
+        raise HTTPException(503, "Internal document access is unavailable")
+    if not compare_digest(internal_token.encode(), (provided or "").encode()):
+        raise HTTPException(401, "Unauthorized internal caller")
+
+
+@router.get("/payments/order-forms/requests/{request_id}")
+def payment_order_form_status(
+    request_id: str, x_internal_token: str | None = Header(default=None),
+    x_order_owner: str | None = Header(default=None),
+) -> JSONResponse:
+    from app.services.document.order_form_requests import OrderFormRequestInvalid, get_order_form_status
+
+    _require_internal_document_token(x_internal_token)
+    headers = {"Cache-Control": "no-store"}
+    try:
+        owner = b64decode(x_order_owner or "", altchars=b"-_", validate=True).decode("utf-8")
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid order form owner", headers=headers) from exc
+    try:
+        status = get_order_form_status(owner, request_id)
+    except OrderFormRequestInvalid as exc:
+        raise HTTPException(400, str(exc), headers=headers) from exc
+    return JSONResponse(status, headers=headers)
+
+
 def _require_active_order_form(form: Path) -> None:
     if order_form_expired(form):
         raise HTTPException(410, "The order form has expired.", headers={"Cache-Control": "no-store"})
@@ -188,13 +218,7 @@ def _require_active_order_form(form: Path) -> None:
 def download_payment_order_form(
     file_name: str, x_internal_token: str | None = Header(default=None),
 ) -> StreamingResponse:
-    from hmac import compare_digest
-
-    internal_token = (settings.ai_internal_token or "").strip()
-    if not internal_token:
-        raise HTTPException(503, "Internal document download is unavailable")
-    if not compare_digest(internal_token.encode(), (x_internal_token or "").encode()):
-        raise HTTPException(401, "Unauthorized internal caller")
+    _require_internal_document_token(x_internal_token)
 
     safe_name = Path(file_name).name
     if safe_name != file_name or not safe_name.lower().startswith("purchase_order_") or not safe_name.lower().endswith(".xlsx"):
