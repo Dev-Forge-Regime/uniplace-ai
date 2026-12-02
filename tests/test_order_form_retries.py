@@ -3,10 +3,12 @@ import os
 import subprocess
 import sys
 import unittest
+from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -40,6 +42,64 @@ class OrderFormRetriesTest(unittest.TestCase):
             "approvedItems": [{"prod_nm": "테스트 품목", "order_qty": 2, "unit_price": 3500}],
         }}
 
+    def order_status(self, owner="test-admin"):
+        return self.client.get(f"{self.path}/requests/{self.payload['slots']['requestId']}", headers={
+            "X-Internal-Token": "synthetic-download-token",
+            "X-Order-Owner": urlsafe_b64encode(owner.encode()).decode(),
+        })
+
+    def test_status_reads_the_request_without_waiting_for_generation(self):
+        started, release = Event(), Event()
+        generate = order_form_requests.create_order_form_from_suggestion
+
+        def slow_generate(*args, **kwargs):
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("Test did not release the generator")
+            return generate(*args, **kwargs)
+
+        self.assertEqual(self.order_status().json(), {"status": "missing"})
+        self.assertFalse(self.output.exists())
+
+        with (
+            patch.object(order_form_requests, "create_order_form_from_suggestion", side_effect=slow_generate),
+            patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
+            ThreadPoolExecutor(max_workers=2) as workers,
+        ):
+            job = workers.submit(self.client.post, self.path, json=self.payload)
+            try:
+                self.assertTrue(started.wait(5))
+                pending = workers.submit(self.order_status).result(timeout=3)
+                self.assertEqual(pending.json(), {"status": "processing"})
+            finally:
+                release.set()
+            created = job.result(timeout=5)
+            self.assertEqual(created.status_code, 200, created.text)
+            ready = self.order_status()
+            self.assertEqual(ready.headers["cache-control"], "no-store")
+            self.assertEqual(ready.json(), {
+                "status": "ready", "answer": created.json()["answer"], "metadata": created.json()["metadata"],
+            })
+            self.assertEqual(self.order_status("another-admin").json(), {"status": "missing"})
+            status_path = f"{self.path}/requests/{self.payload['slots']['requestId']}"
+            for token in ("", "invalid"):
+                self.assertEqual(self.client.get(status_path, headers={
+                    "X-Internal-Token": token, "X-Order-Owner": urlsafe_b64encode(b"test-admin").decode(),
+                }).status_code, 401)
+            (self.output / ready.json()["metadata"]["file_name"]).unlink()
+            self.assertEqual(self.order_status().json(), {"status": "unavailable"})
+            events.assert_called_once()
+
+    def test_status_allows_retry_after_generation_is_interrupted(self):
+        with patch.object(order_form_requests, "create_order_form_from_suggestion", side_effect=RuntimeError):
+            interrupted = self.client.post(self.path, json=self.payload)
+        self.assertEqual(interrupted.status_code, 500)
+        self.assertEqual(self.order_status().json(), {"status": "retryable"})
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            self.assertEqual(self.client.post(self.path, json=self.payload).status_code, 200)
+            self.assertEqual(self.order_status().json()["status"], "ready")
+            events.assert_called_once()
+
     def test_concurrent_retries_return_one_download_and_send_one_event(self):
         with (
             patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
@@ -70,10 +130,13 @@ class OrderFormRetriesTest(unittest.TestCase):
     def test_reuses_workbook_when_event_result_was_interrupted(self):
         with patch.object(order_form_requests, "publish_action_event", side_effect=RuntimeError) as events:
             failure = self.client.post(self.path, json=self.payload)
+            recovered = self.order_status().json()
             retry = self.client.post(self.path, json=self.payload)
         self.assertEqual(failure.status_code, 500)
         self.assertEqual(retry.status_code, 200)
         self.assertEqual(retry.json()["metadata"]["event_status"], {"status": "unconfirmed"})
+        self.assertEqual(recovered["status"], "ready")
+        self.assertEqual(recovered["metadata"], retry.json()["metadata"])
         self.assertEqual(len(list(self.output.glob("*.xlsx"))), 1)
         events.assert_called_once()
 
@@ -107,6 +170,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             self.assertFalse(workbook.exists())
             self.assertTrue(legacy.exists())
             self.assertEqual(self.client.get(download, headers=headers).status_code, 410)
+            self.assertEqual(self.order_status().json(), {"status": "expired"})
             retry = self.client.post(self.path, json=self.payload)
             self.assertEqual(retry.status_code, 410)
             self.assertEqual(retry.json()["error"]["code"], "FILE_AI_410")

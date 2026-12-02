@@ -97,6 +97,19 @@ The generation request accepts an optional `requestId` consisting of 32 lowercas
 The administrator and request ID identify a form. Repeating the same request returns the existing download.
 Reusing the ID with different inputs returns HTTP 409 (`AI_ORDER_409`).
 
+After an interrupted response, the client can check `GET /api/ai/payment/order-form/requests/{requestId}`.
+Spring checks the current administrator role and forwards the authenticated account ID as Base64url-encoded
+UTF-8 in `X-Order-Owner` to FastAPI's `GET /api/v1/ai/payments/order-forms/requests/{requestId}`.
+The internal endpoint requires `X-Internal-Token`. Both responses use `Cache-Control: no-store`.
+The lookup is scoped to the generating account and does not write files, submit an order, or publish events.
+
+| Status | Client action |
+| --- | --- |
+| `ready` | Use the returned `answer` and `metadata`, including the existing download link. |
+| `processing` | Wait and check again. |
+| `missing`, `retryable` | Retry with the same request ID and inputs. |
+| `expired`, `unavailable` | Ask the administrator to create a new form. |
+
 FastAPI stores the receipt and workbook under `PAYMENT_ORDER_OUTPUT_DIR`. Retry coverage lasts as long as
 that directory preserves both files. A receipt is recorded before sending the optional action event, which
 carries a stable `action_id`. An interrupted event leaves the workbook downloadable and the event state
@@ -123,8 +136,8 @@ request returns HTTP 410. An explicit new request with a fresh `requestId` gener
 
 Run `bash gradlew test --tests '*AiDownloadAccessMySqlTest'` from `uni-place-backend` with Docker and
 JDK 21 to verify the account checks. From the AI repository, run
-`python -m unittest discover -s tests -p 'test_order_form_retries.py'` to verify process replacement
-and replay on the same storage.
+`python -m unittest discover -s tests -p 'test_order_form_retries.py'` to verify status lookup,
+process replacement, and replay on the same storage.
 
 ### Contract verification
 
