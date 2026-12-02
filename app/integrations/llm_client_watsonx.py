@@ -1,6 +1,7 @@
 import logging
 
 from app.config.settings import settings
+from app.core.request_trace import time_model_call
 from app.schemas.ai_request import AiRequest
 
 logger = logging.getLogger(__name__)
@@ -34,7 +35,8 @@ def chat_with_watsonx(req: AiRequest, docs: list[str]) -> str:
             credentials=credentials,
             project_id=settings.watsonx_project_id,
         )
-        result = model.generate(
+        result = time_model_call(
+            model.generate,
             prompt=prompt,
             params={"decoding_method": "greedy", "max_new_tokens": 256, "min_new_tokens": 1},
         )

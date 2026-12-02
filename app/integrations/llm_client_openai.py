@@ -1,6 +1,7 @@
 import logging
 
 from app.config.settings import settings
+from app.core.request_trace import time_model_call
 from app.schemas.ai_request import AiRequest
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,8 @@ def chat_with_openai(req: AiRequest, docs: list[str]) -> str:
         from openai import OpenAI  # type: ignore
 
         client = OpenAI(api_key=settings.openai_api_key, timeout=20.0)
-        response = client.chat.completions.create(
+        response = time_model_call(
+            client.chat.completions.create,
             model=settings.openai_model or settings.default_model,
             temperature=0.2,
             messages=[

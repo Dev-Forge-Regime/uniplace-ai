@@ -9,6 +9,7 @@ import logging
 import re
 
 from app.config.settings import settings
+from app.core.request_trace import time_model_call
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +148,8 @@ def _call_openai_compatible(prompt: str, api_key: str, base_url: str | None, mod
         if base_url:
             kwargs["base_url"] = base_url
         client = OpenAI(**kwargs)
-        resp = client.chat.completions.create(
+        resp = time_model_call(
+            client.chat.completions.create,
             model=model,
             temperature=0.0,
             messages=[{"role": "user", "content": prompt}],
@@ -175,7 +177,7 @@ def _call_watsonx(prompt: str) -> str:
             project_id=settings.watsonx_project_id,
             params={"temperature": 0.0, "max_new_tokens": 200},
         )
-        return model.generate_text(prompt=prompt) or ""
+        return time_model_call(model.generate_text, prompt=prompt) or ""
     except Exception as e:
         logger.error(f"[COMPLAIN_CLASSIFY] Watsonx 호출 실패: {e}")
         return ""

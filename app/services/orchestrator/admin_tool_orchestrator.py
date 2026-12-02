@@ -22,6 +22,7 @@ import time as _time
 from openai import OpenAI, RateLimitError
 
 from app.config.settings import settings
+from app.core.request_trace import time_model_call
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.tools.db_schema import DB_SCHEMA
@@ -752,7 +753,7 @@ def _call_with_fallback(client, provider: str, start_model: str, kwargs: dict):
     last_err = None
     for model in candidates:
         try:
-            resp = client.chat.completions.create(model=model, **kwargs)
+            resp = time_model_call(client.chat.completions.create, model=model, **kwargs)
             return resp, model
         except RateLimitError as e:
             logger.warning("[AdminOrchestrator] RateLimit model=%s: %s", model, e)

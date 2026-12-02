@@ -22,6 +22,7 @@ import re
 from typing import Any
 
 from app.config.settings import settings
+from app.core.request_trace import time_model_call
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +223,8 @@ def _call_openai_compatible(
         if base_url:
             kwargs["base_url"] = base_url
         client = OpenAI(**kwargs)
-        resp = client.chat.completions.create(
+        resp = time_model_call(
+            client.chat.completions.create,
             model=model,
             temperature=0.3,
             max_tokens=4096,
@@ -252,7 +254,7 @@ def _call_watsonx(prompt: str) -> str:
             project_id=settings.watsonx_project_id,
             params={"temperature": 0.3, "max_new_tokens": 2000},
         )
-        return model.generate_text(prompt=prompt) or ""
+        return time_model_call(model.generate_text, prompt=prompt) or ""
     except Exception as e:
         logger.error(f"[RoomRecommend] Watsonx 호출 실패: {e}")
         return ""

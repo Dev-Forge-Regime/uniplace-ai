@@ -5,6 +5,7 @@ import re
 
 from openai import OpenAI
 from app.config.settings import settings
+from app.core.request_trace import time_model_call
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,8 @@ def classify_intent_with_slots(prompt: str, history: list[dict] | None = None) -
 
     try:
         client = OpenAI(api_key=api_key, base_url=settings.groq_base_url, timeout=10.0)
-        response = client.chat.completions.create(
+        response = time_model_call(
+            client.chat.completions.create,
             model=settings.groq_model,
             temperature=0.0,
             max_tokens=300,
