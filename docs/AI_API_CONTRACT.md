@@ -139,6 +139,20 @@ JDK 21 to verify the account checks. From the AI repository, run
 `python -m unittest discover -s tests -p 'test_order_form_retries.py'` to verify status lookup,
 process replacement, and replay on the same storage.
 
+### Policy index administration
+
+Set `AI_ADMIN_API_KEY` on FastAPI to enable RAG status and manual reindexing. Send that key in
+`X-AI-Admin-Key` to both the current and legacy endpoint URLs.
+
+| Method | Current path | Legacy path |
+| --- | --- | --- |
+| GET | `/api/v1/ai/admin/rag/status` | `/api/v1/ai/rag/status` |
+| POST | `/api/v1/ai/admin/rag/reindex-if-changed` | `/api/v1/ai/rag/reindex` |
+
+Missing or invalid keys return HTTP 401 when a key is configured. If the service has no configured key,
+these operations return HTTP 503. POST accepts the existing `force` query parameter. In each FastAPI
+process, startup, scheduled indexing, and manual requests share the same reindex lock.
+
 ### Contract verification
 
 With JDK 21 and the Python dependencies from `requirements.txt`, run this from the AI repository:

@@ -16,7 +16,7 @@ from app.services.document.order_form_retention import run_order_form_cleanup
 from app.services.monitor.stock_alert_service import start_stock_alert_daemon
 from app.services.orchestrator.alias_registry import refresh as alias_refresh, start_refresh_daemon
 from app.services.rag.index_pipeline import ensure_rag_runtime
-from app.services.rag.reindex_daemon import start_reindex_daemon
+from app.services.rag.reindex_daemon import start_reindex_daemon, trigger_reindex
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,8 +41,7 @@ def _run_startup_warmup_tasks() -> None:
 
     # RAG 인덱싱
     try:
-        from app.services.rag.index_pipeline import reindex_rag
-        result = reindex_rag(force=False)
+        result = trigger_reindex()
         logger.info(
             "[RAG] reindex result: status=%s documents=%s indexed=%s",
             result.get("status"),

@@ -21,7 +21,8 @@ from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.document.order_form_retention import order_form_expired
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
-from app.services.rag.index_pipeline import get_rag_status, reindex_rag
+from app.services.rag.index_pipeline import get_rag_status
+from app.services.rag.reindex_daemon import trigger_reindex
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
@@ -29,12 +30,11 @@ router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
 _voice_pipeline = None
 
 
-def _verify_admin_api_key(x_ai_admin_key: str | None) -> None:
+def _require_rag_admin_key(x_ai_admin_key: str | None) -> None:
     expected = (settings.ai_admin_api_key or "").strip()
-    # If no key configured, keep endpoint open for backward compatibility.
     if not expected:
-        return
-    if (x_ai_admin_key or "").strip() != expected:
+        raise HTTPException(status_code=503, detail="RAG administration is unavailable")
+    if not compare_digest(expected.encode(), (x_ai_admin_key or "").strip().encode()):
         raise HTTPException(status_code=401, detail="Invalid admin API key")
 
 def get_voice_pipeline():
@@ -280,18 +280,20 @@ def get_stock_alerts(adminId: str = "") -> dict:
 
 
 @router.get("/admin/rag/status")
+@router.get("/rag/status")
 def admin_rag_status(x_ai_admin_key: Optional[str] = Header(default=None)) -> dict:
-    _verify_admin_api_key(x_ai_admin_key)
+    _require_rag_admin_key(x_ai_admin_key)
     return get_rag_status()
 
 
 @router.post("/admin/rag/reindex-if-changed")
+@router.post("/rag/reindex")
 def admin_rag_reindex_if_changed(
     x_ai_admin_key: Optional[str] = Header(default=None),
     force: bool = False,
 ) -> dict:
-    _verify_admin_api_key(x_ai_admin_key)
-    return reindex_rag(force=force)
+    _require_rag_admin_key(x_ai_admin_key)
+    return trigger_reindex(force=force)
 
 # ── operations ────────────────────────────────────────────────────────────────
 @router.post("/operations/roomservice-stock-monitoring", response_model=AiResponse, responses=ERROR_RESPONSES)
@@ -517,29 +519,3 @@ def inspection_image_compare(req: InspectionImageRequest):
     except Exception as e:
         logger.error(f"[INSPECTION] 예상치 못한 오류: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="이미지 분석 중 서버 오류가 발생했습니다.")
-
-
-# ── RAG 재인덱싱 ──────────────────────────────────────────────────────────────
-@router.post("/rag/reindex")
-def rag_reindex(force: bool = False) -> dict:
-    """
-    rag_docs/ 폴더의 txt/md 파일을 Milvus에 인덱싱.
-    force=true 이면 기존 데이터 무시하고 전체 재인덱싱.
-    """
-    try:
-        from app.services.rag.index_pipeline import reindex_rag
-        result = reindex_rag(force=force)
-        return result
-    except Exception as e:
-        logger.error("[RAG_REINDEX] 오류: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/rag/status")
-def rag_status() -> dict:
-    """RAG 인덱싱 상태 확인."""
-    try:
-        from app.services.rag.index_pipeline import get_rag_status
-        return get_rag_status()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
