@@ -34,6 +34,7 @@ from app.services.tools.web_search_tool import (
     format_web_search_result,
 )
 from app.integrations.milvus_client import search_vectors as _milvus_search
+from app.services.rag.policy_search import search_policy_files
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
     build_system_prompt_section,
@@ -75,7 +76,7 @@ RAG_SEARCH_TOOL_DEFINITION = {
 
 def execute_rag_search(query: str) -> dict:
     req = AiRequest(prompt=query, intent="RAG_SEARCH", user_id=None)
-    results = _milvus_search(req)
+    results = _milvus_search(req) or search_policy_files(query)
     if not results:
         return {"found": False, "message": "관련 문서를 찾지 못했습니다.", "results": []}
     return {"found": True, "count": len(results), "results": [{"content": r} for r in results]}

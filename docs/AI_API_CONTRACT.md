@@ -176,6 +176,30 @@ To run the same cases and verify search results against Milvus, set
 `UNIPLACE_RAG_TEST_MILVUS_URI` to an isolated Milvus instance. The suite uses temporary collections
 and deterministic fixture embeddings.
 
+### Policy document access
+
+The first directory under `RAG_SOURCE_DIR` sets the audience for each policy file:
+
+| Location | Who can retrieve the document |
+| --- | --- |
+| Corpus root or a general subdirectory | Everyone, including guests |
+| `tenant/` | Active tenants and administrators |
+| `admin/` | Active administrators |
+
+Spring sends `X-Policy-Role` with `X-Internal-Token` for policy search and chat requests when the signed-in
+tenant or administrator still has that role on the active account. Without a verified role, FastAPI
+uses the public audience. JSON sources can supply a display `source` and `version`. Their file location
+sets access. Symbolic-link files are excluded.
+
+Milvus filters by audience before selecting search results. FastAPI verifies the source file and revision
+before returning a vector hit, so moving or editing a file takes effect for access even while indexing
+catches up. Reindex existing rows to add audience and revision metadata. When vector search returns no
+verified results, keyword search over local Markdown and text files applies the same audience rules.
+Deploy these search changes to every instance that reads the collection before adding restricted documents.
+
+Run `python -m unittest discover -s tests -p 'test_rag_policy_access.py'` to verify policy access. Set
+`UNIPLACE_RAG_TEST_MILVUS_URI` to run the vector cases against an isolated Milvus instance.
+
 ### Contract verification
 
 With JDK 21 and the Python dependencies from `requirements.txt`, run this from the AI repository:
@@ -185,7 +209,8 @@ python tests/run_spring_wire_contract.py /path/to/IBM-1st-Project/uni-place-back
 ```
 
 The runner starts FastAPI on a local port and exercises the Spring gateway over HTTP. It checks OpenAPI
-paths, Seoul date boundaries, empty recommendations, rental costs and payment amounts, and legacy fields.
+paths, Seoul date boundaries, empty recommendations, rental costs and payment amounts, legacy fields,
+and policy search by account role.
 The Spring PR workflow checks against the AI repository's `main` branch by default. The manual workflow
 takes an `ai_ref` input. For a private AI repository, configure a read-only repository secret named
 `UNIPLACE_AI_READ_TOKEN` in the Spring repository.

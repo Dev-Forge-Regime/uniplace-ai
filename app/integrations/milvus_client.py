@@ -1,9 +1,13 @@
+import hashlib
+import json
 import logging
 from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 from app.config.settings import settings
 from app.schemas.ai_request import AiRequest
+from app.services.rag.policy_access import allowed_policy_audiences, can_read_policy_file
 
 _embedding_model = None
 
@@ -40,7 +44,8 @@ def search_vectors(req: AiRequest) -> list[str]:
                 collection_name=settings.milvus_collection,
                 data=[vector],
                 limit=max(1, settings.top_k),
-                output_fields=["text", "content", "chunk", "title", "source"],
+                filter=f"policy_audience in {json.dumps(allowed_policy_audiences())}",
+                output_fields=["text", "policy_path", "policy_revision"],
                 search_params={"metric_type": "COSINE", "params": {"nprobe": 10}},
                 consistency_level="Strong",
             )
@@ -140,6 +145,8 @@ def _extract_texts(results: Any, threshold: float) -> list[str]:
         return []
 
     docs: list[str] = []
+    root = Path(settings.rag_source_dir)
+    revisions: dict[Path, str | None] = {}
     for hit in first:
         if not isinstance(hit, dict):
             continue
@@ -148,25 +155,31 @@ def _extract_texts(results: Any, threshold: float) -> list[str]:
         if score is not None and score < threshold:
             continue
 
-        text = _pick_text(hit)
+        row = hit.get("entity")
+        if not isinstance(row, dict) or not isinstance(row.get("policy_path"), str):
+            continue
+        path = root / row["policy_path"]
+        if path not in revisions:
+            revisions[path] = _current_policy_revision(path, root)
+        revision = revisions[path]
+        if not revision or row.get("policy_revision") != revision:
+            continue
+        text = row.get("text")
+        if not isinstance(text, str):
+            continue
+        text = text.strip()
         if text and text not in docs:
             docs.append(text)
     return docs
 
 
-def _pick_text(hit: dict[str, Any]) -> str:
-    entity = hit.get("entity")
-    if isinstance(entity, dict):
-        for key in ("text", "content", "chunk", "title", "source"):
-            value = entity.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-
-    for key in ("text", "content", "chunk", "title", "source"):
-        value = hit.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
+def _current_policy_revision(path: Path, root: Path) -> str | None:
+    try:
+        if can_read_policy_file(path, root):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def _to_float(value: object) -> float | None:

@@ -15,6 +15,7 @@ from app.core.request_trace import REQUEST_ID_HEADER, RequestTraceMiddleware
 from app.services.document.order_form_retention import run_order_form_cleanup
 from app.services.monitor.stock_alert_service import start_stock_alert_daemon
 from app.services.orchestrator.alias_registry import refresh as alias_refresh, start_refresh_daemon
+from app.services.rag.policy_access import PolicyAccessMiddleware
 from app.services.rag.reindex_daemon import start_reindex_daemon, trigger_reindex
 
 logging.basicConfig(
@@ -96,6 +97,7 @@ app.add_middleware(
     allow_credentials=True,
 )
 app.add_middleware(RequestTraceMiddleware)
+app.add_middleware(PolicyAccessMiddleware)
 
 app.include_router(api_v1_router)
 

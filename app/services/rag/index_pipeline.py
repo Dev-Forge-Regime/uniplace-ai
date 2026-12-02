@@ -12,6 +12,7 @@ from typing import Any
 
 from app.config.settings import settings
 from app.integrations.milvus_client import embed_text
+from app.services.rag.policy_access import policy_audience
 
 logger = logging.getLogger(__name__)
 _BATCH_SIZE = 512
@@ -165,7 +166,7 @@ def _load_source_documents(source_dir: Path) -> list[dict[str, Any]]:
     manifest = Path(settings.rag_manifest_path).resolve()
     for path in files:
         suffix = path.suffix.lower()
-        if suffix not in {".md", ".txt", ".json", ".jsonl"} or path.resolve() == manifest:
+        if suffix not in {".md", ".txt", ".json", ".jsonl"} or path.is_symlink() or path.resolve() == manifest:
             continue
         raw = path.read_bytes()
         content = raw.decode("utf-8")
@@ -204,6 +205,9 @@ def _rows_to_docs(rows: list[Any], file_title: str, default_meta: dict[str, str]
                 "source": source,
                 "version": version,
                 "updated_at": updated_at,
+                "policy_audience": default_meta["policy_audience"],
+                "policy_path": default_meta["source"],
+                "policy_revision": default_meta["policy_revision"],
             }
         )
     return docs
@@ -216,10 +220,13 @@ def _chunk_id(source: str, index: int) -> int:
 
 
 def _source_meta(path: Path, base_dir: Path, raw: bytes) -> dict[str, str]:
-    source = path.relative_to(base_dir).as_posix()
+    relative = path.relative_to(base_dir)
     updated_at = datetime.utcfromtimestamp(path.stat().st_mtime).isoformat() + "Z"
-    version = hashlib.sha256(raw).hexdigest()[:12]
-    return {"source": source, "updated_at": updated_at, "version": version}
+    revision = hashlib.sha256(raw).hexdigest()
+    return {
+        "source": relative.as_posix(), "updated_at": updated_at, "version": revision[:12],
+        "policy_audience": policy_audience(relative), "policy_revision": revision,
+    }
 
 
 def _chunk_text(text: str, *, max_chars: int) -> list[str]:

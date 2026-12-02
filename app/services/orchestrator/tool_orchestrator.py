@@ -29,6 +29,7 @@ from app.services.tools.tool_definitions import TOOL_DEFINITIONS, AUTH_REQUIRED_
 from app.services.tools.tool_executor import execute_tool
 from app.services.tools.tool_result_formatter import format_tool_result
 from app.integrations.milvus_client import search_vectors as _milvus_search
+from app.services.rag.policy_search import search_policy_files
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
     get_spaces,
@@ -49,51 +50,11 @@ from app.services.orchestrator.llm_sanitizer import (
 def execute_rag_search(query: str) -> dict:
     from app.schemas.ai_request import AiRequest
     req = AiRequest(prompt=query, intent="RAG_SEARCH", user_id=None)
-    results = _milvus_search(req)
-    if not results:
-        # Milvus 실패 시 rag_docs 파일에서 키워드 직접 검색 (fallback)
-        results = _fallback_text_search(query)
+    results = _milvus_search(req) or search_policy_files(query)
     if not results:
         return {"found": False, "message": "관련 문서를 찾지 못했습니다.", "results": []}
     return {"found": True, "count": len(results), "results": [{"text": r, "content": r} for r in results]}
 
-
-def _fallback_text_search(query: str) -> list[str]:
-    """Milvus 검색 실패 시 rag_docs 폴더에서 키워드 기반 텍스트 검색."""
-    from pathlib import Path
-    source_dir = Path(settings.rag_source_dir)
-    if not source_dir.exists():
-        return []
-    query_lower = query.lower().replace(" ", "")
-    results = []
-    for path in sorted(source_dir.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in (".txt", ".md"):
-            continue
-        try:
-            content = path.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        content_lower = content.lower().replace(" ", "")
-        # 파일명 또는 내용에 쿼리 키워드가 포함되면 매칭
-        stem_lower = path.stem.replace(" ", "").lower()
-        query_tokens = [t for t in query_lower if len(t) > 1] if len(query_lower) < 4 else [query_lower]
-        # 쿼리에서 의미 있는 키워드 추출 (조사 제거)
-        import re
-        _stopwords = {'궁금', '해요', '알려', '주세요', '싶어요', '있나요', '없나요', '뭐야', '뭔가요', '인가요', '인지'}
-        _particles = re.compile(r'(이|가|은|는|을|를|에|의|도|로|으로|에서|과|와|하고|이랑|란|이란)$')
-        raw_words = re.findall(r'[가-힣a-zA-Z]{2,}', query)
-        keywords = []
-        for w in raw_words:
-            cleaned = _particles.sub('', w)
-            if cleaned and len(cleaned) >= 2 and cleaned not in _stopwords:
-                keywords.append(cleaned)
-        if not keywords:
-            continue
-        matched = any(kw.replace(" ", "") in content_lower or kw.replace(" ", "") in stem_lower for kw in keywords)
-        if matched:
-            # 매칭된 파일에서 관련 섹션 추출 (최대 1500자)
-            results.append(content[:1500])
-    return results[:3]
 
 # 페이지 라우트 맵 — AI가 링크 버튼을 생성할 때 참고
 PAGE_ROUTES = {

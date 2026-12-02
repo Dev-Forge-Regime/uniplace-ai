@@ -1,6 +1,7 @@
 from app.integrations.milvus_client import search_vectors
 from app.schemas.ai_request import AiRequest
 from app.services.moderation.policy import detect_policy_matches, item_policy_text
+from app.services.rag.policy_search import search_policy_files
 from app.services.rag.reranker import rerank
 from app.services.tools.tool_executor import execute_tool
 import re
@@ -35,7 +36,7 @@ def retrieve_context(req: AiRequest) -> list[str]:
             candidates.extend(_search_popular_posts())
     if not is_popular:
         # Milvus RAG 검색
-        candidates.extend(search_vectors(req))
+        candidates.extend(search_vectors(req) or search_policy_files(query))
         candidates.extend(_lookup_static_context(req, query))
     unique_docs: list[str] = []
     for doc in candidates:
@@ -99,7 +100,7 @@ def _item_text(item: dict) -> str:
 
 
 def _build_query(req: AiRequest) -> str:
-    prompt = req.prompt or ""
+    prompt = req.prompt or str(req.get_slot("query") or "")
     topic = str(req.get_slot("topic") or "")
     keyword = str(req.get_slot("keyword") or "")
     return " ".join(part for part in (prompt, topic, keyword) if part).strip()
