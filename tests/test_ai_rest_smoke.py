@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -7,6 +8,7 @@ os.environ.setdefault("AI_ADMIN_API_KEY", "test-admin-key")
 os.environ.setdefault("LEGACY_EXECUTE_ENABLED", "false")
 
 from app.main import app
+from app.config.settings import settings
 ## baby lets test again!!!!!!!!!!!!!!!!!!!!!
 
 class AiRestSmokeTest(unittest.TestCase):
@@ -58,16 +60,37 @@ class AiRestSmokeTest(unittest.TestCase):
                     self._assert_draft_path(response, path)
 
     def test_rag_admin_endpoints(self) -> None:
-        headers = {"X-AI-Admin-Key": "test-admin-key"}
-        status = self.client.get("/api/v1/ai/admin/rag/status", headers=headers)
-        self.assertEqual(200, status.status_code, msg=status.text)
-        payload = status.json()
-        self.assertIn("milvus_collection", payload)
+        endpoints = [
+            ("GET", "/api/v1/ai/admin/rag/status"),
+            ("GET", "/api/v1/ai/rag/status"),
+            ("POST", "/api/v1/ai/admin/rag/reindex-if-changed?force=true"),
+            ("POST", "/api/v1/ai/rag/reindex?force=true"),
+        ]
+        key = "synthetic-rag-admin-key"
+        with (
+            patch.object(settings, "ai_admin_api_key", key),
+            patch("app.api.v1.routes_ai_rest.get_rag_status", return_value={"milvus_collection": "fixture"}) as status,
+            patch("app.services.rag.reindex_daemon.reindex_rag", return_value={"status": "ok"}) as reindex,
+        ):
+            for method, path in endpoints:
+                with self.subTest(path=path):
+                    for headers in ({}, {"X-AI-Admin-Key": "incorrect"}):
+                        response = self.client.request(method, path, headers=headers)
+                        self.assertEqual(response.status_code, 401, response.text)
+                    with patch.object(settings, "ai_admin_api_key", ""):
+                        response = self.client.request(method, path, headers={"X-AI-Admin-Key": key})
+                        self.assertEqual(response.status_code, 503, response.text)
+            status.assert_not_called()
+            reindex.assert_not_called()
 
-        reindex = self.client.post("/api/v1/ai/admin/rag/reindex-if-changed", headers=headers)
-        self.assertEqual(200, reindex.status_code, msg=reindex.text)
-        result = reindex.json()
-        self.assertIn("status", result)
+            for method, path in endpoints:
+                response = self.client.request(method, path, headers={"X-AI-Admin-Key": key})
+                self.assertEqual(response.status_code, 200, response.text)
+                expected = {"status": "ok"} if method == "POST" else {"milvus_collection": "fixture"}
+                self.assertEqual(response.json(), expected)
+            self.assertEqual(status.call_count, 2)
+            self.assertEqual(reindex.call_count, 2)
+            reindex.assert_called_with(force=True)
 
     def _request(self, method: str, path: str, payload: dict) -> object:
         if method == "post":
