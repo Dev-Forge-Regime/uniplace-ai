@@ -18,9 +18,7 @@ from app.schemas.ai_response import AiResponse
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
 from app.services.anomaly.contract_anomaly import detect_contract_anomaly
-from app.services.document.payment_summary_doc import make_payment_summary
 from app.services.document.payment_order_suggestion import suggest_order_from_payment
-from app.services.document.order_form_generator import create_order_form_from_suggestion
 from app.services.rag.retriever import retrieve_context
 from app.services.rag.generator import generate_answer
 
@@ -115,8 +113,8 @@ def community_content_moderation(payload: Dict[str, Any] = Body(...)) -> AiRespo
 @router.post("/contracts/anomaly-detections", response_model=AiResponse, responses=ERROR_RESPONSES)
 def contract_anomaly(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     req = _req(payload, "CONTRACT_ANOMALY_DETECTION")
-    score, msg = detect_contract_anomaly(req)
-    return AiResponse(answer=msg, confidence=score)
+    score, msg, metadata = detect_contract_anomaly(req)
+    return AiResponse(answer=msg, confidence=score, metadata=metadata)
 
 
 @router.post("/operations/complaint-priority-classification")
@@ -145,13 +143,6 @@ def complaint_priority(payload: Dict[str, Any] = Body(...)) -> dict:
         return {"importance": "medium", "ai_reason": ""}
 
 
-@router.post("/payments/summary-documents", response_model=AiResponse, responses=ERROR_RESPONSES)
-def payment_summary(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    req = _req(payload, "PAYMENT_SUMMARY_DOCUMENT")
-    answer, metadata = make_payment_summary(req)
-    return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
-
-
 @router.post("/payments/status-summaries", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_status(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     return run_tool_orchestrator(_req(payload, "PAYMENT_STATUS_SUMMARY"))
@@ -161,13 +152,6 @@ def payment_status(payload: Dict[str, Any] = Body(...)) -> AiResponse:
 def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     req = _req(payload, "PAYMENT_ORDER_SUGGESTION")
     answer, metadata = suggest_order_from_payment(req)
-    return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
-
-
-@router.post("/payments/order-forms", response_model=AiResponse, responses=ERROR_RESPONSES)
-def payment_order_form(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    req = _req(payload, "PAYMENT_ORDER_FORM_CREATE")
-    answer, metadata = create_order_form_from_suggestion(req)
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 

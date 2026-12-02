@@ -1,13 +1,11 @@
 from app.schemas.ai_request import AiRequest
 
 
-def recommend_rooms(req: AiRequest) -> str:
-    check_in = str(req.get_slot("check_in_date") or "")
-    check_out = str(req.get_slot("check_out_date") or "")
+def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
     building_nm = str(req.get_slot("building_nm") or req.get_slot("buildingNm") or "").strip()
     building_addr = str(req.get_slot("building_addr") or req.get_slot("buildingAddr") or "").strip().lower()
-    room_type = str(req.get_slot("room_type") or req.get_slot("roomType") or "").strip().upper()
-    max_rent = _to_int(req.get_slot("max_rent_price") or req.get_slot("rent_price") or req.get_slot("rentPrice"))
+    room_type = _normalize_room_type(req.get_slot("room_type"))
+    max_rent = _to_int(req.get_slot("max_rent_price", req.get_slot("rent_price")))
     min_capacity = _to_int(req.get_slot("room_capacity") or req.get_slot("roomCapacity"))
     pet_required = _to_yes_no(req.get_slot("pet_allowed_yn") or req.get_slot("petAllowedYn"))
     option_text = str(req.get_slot("option") or "").lower()
@@ -15,14 +13,15 @@ def recommend_rooms(req: AiRequest) -> str:
 
     source_items = _load_items(req)
     if not source_items:
-        return "죄송합니다. 현재 조회 가능한 방 정보가 없습니다. 잠시 후 다시 시도해주세요."
+        return "현재 조건에서 조회 가능한 방 정보가 없습니다.", []
 
     filtered = []
     for room in source_items:
         item_nm   = str(_item_value(room, "building_nm", "buildingNm") or "").lower()
         item_addr = str(_item_value(room, "building_addr", "buildingAddr") or "").lower()
         item_room_type = _normalize_room_type(_item_value(room, "room_type", "roomType"))
-        item_rent = _to_int(_item_value(room, "rent_price", "rentPrice"))
+        costs = _read_costs(room)
+        item_rent = _to_int(costs.get("rent"))
         item_capacity = _to_int(_item_value(room, "room_capacity", "roomCapacity"))
         item_pet = _to_yes_no(_item_value(room, "pet_allowed_yn", "petAllowedYn"))
         item_parking = _to_bool(_item_value(room, "parking"))
@@ -33,7 +32,7 @@ def recommend_rooms(req: AiRequest) -> str:
             continue
         if room_type and room_type != item_room_type:
             continue
-        if max_rent is not None and item_rent is not None and item_rent > max_rent:
+        if max_rent is not None and (item_rent is None or item_rent > max_rent):
             continue
         if min_capacity is not None and item_capacity is not None and item_capacity < min_capacity:
             continue
@@ -43,7 +42,8 @@ def recommend_rooms(req: AiRequest) -> str:
             continue
 
         enriched = dict(room)
-        enriched["_rent"] = item_rent if item_rent is not None else 0
+        enriched["_rent"] = item_rent
+        enriched["_costs"] = costs
         enriched["_popularity"] = _to_int(_item_value(room, "popularity")) or 0
         enriched["_capacity"] = item_capacity if item_capacity is not None else 0
         enriched["_parking"] = item_parking
@@ -52,65 +52,62 @@ def recommend_rooms(req: AiRequest) -> str:
     if not filtered:
         cond_parts = []
         if pet_required == "Y": cond_parts.append("반려동물 허용")
-        if max_rent:            cond_parts.append(f"월세 {max_rent:,}원 이하")
+        if max_rent is not None: cond_parts.append(f"월세 {max_rent:,}원 이하")
         if building_nm:         cond_parts.append(f"{building_nm}")
         cond_text = ", ".join(cond_parts) if cond_parts else "해당 조건"
-        return f"죄송합니다. {cond_text}에 맞는 방을 찾지 못했습니다. 조건을 조금 완화해서 다시 검색해 보시겠어요?"
+        return f"{cond_text}에 맞는 방을 찾지 못했습니다.", []
 
-    filtered.sort(key=lambda r: (_rent_distance(r["_rent"], max_rent), -r["_popularity"]))
+    filtered.sort(key=lambda r: (r["_rent"] is None, _rent_distance(r["_rent"], max_rent), -r["_popularity"]))
     top = filtered[:5]
 
     cond_parts = []
     if pet_required == "Y": cond_parts.append("반려동물 허용")
-    if max_rent:            cond_parts.append(f"월세 {max_rent:,}원 이하")
+    if max_rent is not None: cond_parts.append(f"월세 {max_rent:,}원 이하")
     if building_nm:         cond_parts.append(f"{building_nm}")
     if min_capacity:        cond_parts.append(f"{min_capacity}인 이상")
     cond_text = ", ".join(cond_parts) if cond_parts else "입주 가능"
 
     parts = [f"[{cond_text}] 조건에 맞는 방이 총 {len(filtered)}개 있습니다. 추천 방 목록:"]
+    options = []
     for i, room in enumerate(top, 1):
         b_nm   = _item_value(room, "building_nm") or "알 수 없음"
         room_no = _item_value(room, "room_no")
         r_no   = f" {room_no}호" if room_no else ""
-        rent   = room["_rent"]
+        costs  = room["_costs"]
+        currency = costs.get("currency")
         cap    = room["_capacity"]
         pet    = "가능" if _to_yes_no(_item_value(room, "pet_allowed_yn")) == "Y" else "불가"
         parking = "가능" if room["_parking"] else "불가"
         rtype  = _item_value(room, "room_type") or ""
         parts.append(
-            f"{i}. {b_nm}{r_no} | {rtype} | 월세 {rent:,}원 | {cap}인 | 반려동물 {pet} | 주차 {parking}"
+            f"{i}. {b_nm}{r_no} | {rtype} | 월세 {_format_cost(costs.get('rent'), currency)}"
+            f" | 관리비 {_format_cost(costs.get('managementFee'), currency)}"
+            f" | 보증금 {_format_cost(costs.get('refundableDeposit'), currency)}"
+            f" | {cap}인 | 반려동물 {pet} | 주차 {parking}"
         )
+        options.append({"room_id": _item_value(room, "room_id", "roomId"), "rental_costs": costs})
 
-    return "\n".join(parts)
+    return "\n".join(parts), options
 
-    filtered = []
-    for room in source_items:
-        item_addr = str(_item_value(room, "building_addr", "buildingAddr") or "").lower()
-        item_room_type = _normalize_room_type(_item_value(room, "room_type", "roomType"))
-        item_rent = _to_int(_item_value(room, "rent_price", "rentPrice"))
-        item_capacity = _to_int(_item_value(room, "room_capacity", "roomCapacity"))
-        item_pet = _to_yes_no(_item_value(room, "pet_allowed_yn", "petAllowedYn"))
-        item_parking = _to_bool(_item_value(room, "parking"))
-        if building_addr and building_addr not in item_addr:
-            continue
-        if room_type and room_type != item_room_type:
-            continue
-        if max_rent is not None and item_rent is not None and item_rent > max_rent:
-            continue
-        if min_capacity is not None and item_capacity is not None and item_capacity < min_capacity:
-            continue
-        if pet_required == "Y" and item_pet != "Y":
-            continue
-        if parking_required and not item_parking:
-            continue
-        enriched = dict(room)
-        enriched["_rent"] = item_rent if item_rent is not None else 0
-        enriched["_popularity"] = _to_int(_item_value(room, "popularity")) or 0
-        enriched["_capacity"] = item_capacity if item_capacity is not None else 0
-        enriched["_parking"] = item_parking
-        filtered.append(enriched)
 
-    return "\n".join(parts)
+def _read_costs(room: dict) -> dict:
+    costs = _item_value(room, "rental_costs", "rentalCosts")
+    if isinstance(costs, dict):
+        return costs
+    return {
+        "currency": "KRW",
+        "unit": "major",
+        "rent": _item_value(room, "rent_price", "rentPrice"),
+        "managementFee": _item_value(room, "manage_fee", "manageFee"),
+        "refundableDeposit": room.get("deposit"),
+    }
+
+
+def _format_cost(value: object, currency: object) -> str:
+    amount = _to_int(value)
+    if amount is None or not isinstance(currency, str) or len(currency) != 3:
+        return "미정"
+    return f"{amount:,}원" if currency == "KRW" else f"{amount:,} {currency}"
 
 
 def _to_int(value: object) -> int | None:
@@ -131,8 +128,8 @@ def _to_yes_no(value: object) -> str:
     return ""
 
 
-def _rent_distance(rent: int, max_rent: int | None) -> int:
-    if max_rent is None:
+def _rent_distance(rent: int | None, max_rent: int | None) -> int:
+    if rent is None or max_rent is None:
         return 0
     return abs(max_rent - rent)
 
@@ -149,11 +146,6 @@ def _item_value(item: dict, *keys: str) -> object:
         if key in item:
             return item[key]
     return None
-
-
-def _item_name(item: dict) -> str:
-    name = _item_value(item, "name", "building_nm", "buildingNm")
-    return str(name) if name else "Unknown Room"
 
 
 def _normalize_room_type(value: object) -> str:

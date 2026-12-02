@@ -32,6 +32,107 @@ This document is the single source of truth for intent-to-endpoint mapping.
 4. Spring sends `X-AI-Contract-Version` header for version tracking.
 5. FastAPI exposes `/api/v1/ai/contract` for contract introspection.
 
+### Structured common-space recommendations
+
+Spring sends the authenticated tenant's building and the available fixed booking slots for the requested day
+to `POST /api/v1/ai/common-spaces/recommendations`. No chat prompt is required. The response includes
+a human-readable answer and `metadata.recommendations` (up to three spaces). Each recommendation includes
+`space_id`, `building_id`, `space_name`, `start_at`, and `end_at` copied from the supplied inventory.
+The list is empty when there is no matching availability or the signed-in account lacks an eligible contract.
+Spring returns HTTP 401 for unauthenticated requests and HTTP 403 for guest sessions on the structured recommendation route.
+Spring checks the tenant's active contract for the booking date in the requested building. Both the
+contract start date and end date are eligible. If the date falls outside that interval, Spring sends
+`no_active_contract` with no candidates, and FastAPI returns an empty recommendation list.
+An explicit building is never replaced by a different contracted building. Without a building,
+Spring uses the most recently started eligible contract. The booking form calls Spring's
+`POST /api/ai/common-space/recommend` with the selected `buildingId`, `spaceId`, and `date` (ISO
+calendar date) and the optional positive integer `srNoPeople`. Spring excludes spaces with a known
+capacity below `srNoPeople` before sending candidates to FastAPI. A missing capacity has no configured
+limit, following the booking API. When both `srStartAt` and `date` are absent, the default is tomorrow
+in Asia/Seoul.
+The booking form waits up to five seconds for a recommendation while keeping its time slots usable.
+The tenant chat form sends the chosen date and party size with the recommendation request. Spring applies capacity before paging through a building's spaces and continues through later pages
+when earlier candidates have no available slot. FastAPI also filters supplied slots by their Korean
+calendar date and checks known capacity.
+The frontend keeps the original criteria with each answer, then opens the booking form with the selected
+building, space, date, slot, and party size. The manual booking link keeps the requested date and party
+size. The form fetches current availability and lets the tenant pick another slot when necessary.
+If a suggested space falls outside the first availability page, the frontend uses
+`GET /api/space-reservations/spaces/{spaceId}?buildingId=…&date=…` with the same authenticated
+building and date checks. Both the availability and booking endpoints use the same contract lookup.
+Spring sends eligible slots without personal reservation history or contract expiry dates.
+The booking screen and AI only offer slots whose start time is still in the future in Asia/Seoul.
+An open form submitted at or after the start returns HTTP 409 (`SPACE_RSV_409_STARTED`) and refreshes availability.
+The booking service checks availability again on submission. This response does not quote a price.
+
+| Spring operation | Access |
+|---|---|
+| Availability and new bookings | An active tenant with an active contract for that building on the requested day, including both contract boundary dates. |
+| Own bookings and cancellation | An active account can list and cancel its own bookings after its contract ends. Cancellation returns `SPACE_RSV_403` when there is no booking belonging to that account. |
+| Administrative list, detail and status changes | An active administrator. The service checks the current account role in addition to the request's role. |
+| Structured recommendations | Spring obtains the account from authentication and sends current eligible slots. For example, a tenant requesting the day after contract expiry or requesting another building receives `metadata.recommendations: []`. |
+
+### Rental costs and payment summaries
+
+Room list and detail responses include `rentalCosts` with `currency: "KRW"`, `unit: "major"`,
+`rent`, `managementFee`, and `refundableDeposit`. The amounts are read from the room record.
+`GET /api/rooms/{roomId}` and `POST /api/ai/room/search` expose the same components for the same room.
+FastAPI's dedicated room search copies the supplied components to each recommendation's
+`rental_costs` and returns `rental_costs_source` with the source table and UTC read time.
+The response omits any combined total. A component with a null amount is shown as 미정, and
+an explicit zero is shown as 0원.
+
+The payment history and summary expose `paymentAmounts` with `currency`, `unit: "major"`,
+`requested`, and `captured`. Payment amounts are exact decimal strings, and unavailable amounts
+are null. Spring reads the signed-in account's payment and sends `payment_amounts` and
+`payment_source` to FastAPI. The summary answer and generated workbook use those values.
+Specifying a billing month with no matching paid record produces `PAYMENT_NOT_FOUND`.
+The room price fields and payment `totalPrice` / `capturedPrice` remain available to legacy consumers.
+FastAPI also accepts the legacy `totalPrice` slot for summary generation and leaves the captured amount unknown.
+
+### Retrying purchase order forms
+
+Spring's purchase order suggestion, form generation, and form download routes require an administrator.
+The generation request accepts an optional `requestId` consisting of 32 lowercase hexadecimal characters.
+The administrator and request ID identify a form. Repeating the same request returns the existing download.
+Reusing the ID with different inputs returns HTTP 409 (`AI_ORDER_409`).
+
+FastAPI stores the receipt and workbook under `PAYMENT_ORDER_OUTPUT_DIR`. Retry coverage lasts as long as
+that directory preserves both files. A receipt is recorded before sending the optional action event, which
+carries a stable `action_id`. An interrupted event leaves the workbook downloadable and the event state
+`unconfirmed` during replay.
+
+The Kubernetes deployment mounts an order-form volume at `PAYMENT_ORDER_OUTPUT_DIR` so the replacement
+process can read the same files. When migrating from container-local storage, copy any workbooks and
+`.requests` receipts that need to be retained into the volume before replacing the old instance.
+
+### Document downloads
+
+Payment summaries keep the `/api/files/{id}/download` URL and use the authenticated owner recorded
+at generation. Older summaries without an owner must be regenerated to get a downloadable copy.
+Purchase order forms keep `/api/ai/payment/order-form/download/{fileName}` for active administrators.
+Spring checks the current account role and forwards the download request to FastAPI using the shared
+`AI_INTERNAL_TOKEN`. Both application download responses use `Cache-Control: no-store`.
+
+Run `bash gradlew test --tests '*AiDownloadAccessMySqlTest'` from `uni-place-backend` with Docker and
+JDK 21 to verify the account checks. From the AI repository, run
+`python -m unittest discover -s tests -p 'test_order_form_retries.py'` to verify process replacement
+and replay on the same storage.
+
+### Contract verification
+
+With JDK 21 and the Python dependencies from `requirements.txt`, run this from the AI repository:
+
+```bash
+python tests/run_spring_wire_contract.py /path/to/IBM-1st-Project/uni-place-backend --no-daemon
+```
+
+The runner starts FastAPI on a local port and exercises the Spring gateway over HTTP. It checks OpenAPI
+paths, Seoul date boundaries, empty recommendations, rental costs and payment amounts, and legacy fields.
+The Spring PR workflow checks against the AI repository's `main` branch by default. The manual workflow
+takes an `ai_ref` input. For a private AI repository, configure a read-only repository secret named
+`UNIPLACE_AI_READ_TOKEN` in the Spring repository.
+
 ## Data access for generated SQL (FastAPI -> Spring)
 
 The chatbot's text-to-SQL tools send SQL to Spring's `/v1/ai/tools/execute`, which runs it. What that SQL may read is
@@ -41,7 +142,7 @@ decided in one place, `AiDataContract` in `uni-place-backend/.../domain/ai/appli
 |---|---|
 | `query_database` (signed out) | Open tables as stored; `building`, `room_reservation`, `space_reservations`, `board`, `reply`, the like tables and `orders` without personal columns. Personal tables (`users`, `contract`, `complain`, `payment`, `monthly_charge`, `qna`) answer `AUTH_REQUIRED`. |
 | `query_my_data` (signed in) | The same, plus the personal tables restricted to the signed-in user's rows. The restriction is applied to each table the SQL reads, so conditions in the SQL cannot widen it. |
-| `query_database_admin` (administrators) | Every table except credentials, biometrics and login tokens, without the password hash and resident registration numbers. |
+| `query_database_admin` (administrators) | Administrative data excluding credentials, biometrics, login tokens, internal booking request receipts, password hashes, and resident registration numbers. |
 
 Before running a statement, Spring replaces every table it reads with what the contract allows. Comments and other
 schemas are refused. `AiDataContractMySqlTest` applies the Flyway migrations to MySQL and checks the contract against

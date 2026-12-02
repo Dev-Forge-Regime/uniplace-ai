@@ -330,14 +330,11 @@ def _billing_file_name(month: str, building_nm: str | None, user_id: str) -> str
     return f"billing_report_{m_tag}_{b_tag}_{u_tag}_{uuid4().hex[:6]}.xlsx"
 
 
-def create_order_form_from_suggestion(req: AiRequest) -> tuple[str, dict[str, Any]]:
+def create_order_form_from_suggestion(
+    req: AiRequest, *, request_path: Path | None = None,
+) -> tuple[str, dict[str, Any]]:
     logger.info("[OrderForm] slots keys: %s", list((req.slots or {}).keys()))
-    logger.info("[OrderForm] building_nm=%s building_addr=%s lessor_tel=%s",
-                req.get_slot("building_nm"), req.get_slot("building_addr"), req.get_slot("lessor_tel"))
     logger.info("[OrderForm] approved=%s", req.get_slot("approved"))
-    logger.info("[OrderForm] building_nm=%s lessor_nm=%s lessor_tel=%s building_addr=%s",
-                req.get_slot("building_nm"), req.get_slot("lessor_nm"),
-                req.get_slot("lessor_tel"), req.get_slot("building_addr"))
     logger.info("[OrderForm] approved_items count=%s", len(req.get_slot("approved_items") or req.get_slot("approvedItems") or []))
     logger.info("[OrderForm] items count=%s", len(req.get_slot("items") or []))
 
@@ -346,29 +343,54 @@ def create_order_form_from_suggestion(req: AiRequest) -> tuple[str, dict[str, An
 
     items = _collect_items(req)
     logger.info("[OrderForm] _collect_items result: %d items", len(items))
-    if items:
-        logger.info("[OrderForm] first item: %s", items[0])
     if not items:
         return "No approved items were provided for order form generation.", {"approved": True, "items": []}
 
-    template_path = Path(settings.payment_order_template_path).resolve()
-    if not template_path.exists():
-        return f"Order template not found: {template_path}", {"approved": True, "items": items}
-
-    output_path = _build_output_path(req)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    wb = load_workbook(template_path)
-    try:
-        ws = _select_sheet(wb.worksheets)
-        _fill_header(ws, req)
-        _fill_items(ws, items)
-        wb.save(output_path)
-    finally:
-        wb.close()
+    output_path = request_path if request_path is not None else _build_output_path(req)
+    if request_path is None or not output_path.is_file():
+        template_path = Path(settings.payment_order_template_path).resolve()
+        if not template_path.exists():
+            return "Order template not found.", {"approved": True, "items": items}
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        wb = load_workbook(template_path)
+        try:
+            ws = _select_sheet(wb.worksheets)
+            _fill_header(ws, req)
+            _fill_items(ws, items)
+            if request_path is None:
+                wb.save(output_path)
+            else:
+                temp = output_path.with_suffix(".tmp")
+                try:
+                    wb.save(temp)
+                    temp.replace(output_path)
+                finally:
+                    temp.unlink(missing_ok=True)
+        finally:
+            wb.close()
 
     building_id = _to_int(req.get_slot("building_id"))
+    uploaded = _upload_order_form(output_path, building_id) if request_path is None else {}
+    file_name = uploaded.get("file_name") or output_path.name
+    fallback_url = f"/api/ai/payment/order-form/download/{output_path.name}"
+    payload = {
+        "approved": True,
+        "building_id": building_id,
+        "month": str(req.get_slot("month") or req.get_slot("billing_month") or ""),
+        "item_count": len(items),
+        "file_id": uploaded.get("file_id"),
+        "file_name": file_name,
+        "download_url": uploaded.get("download_url") or fallback_url,
+        "view_url": uploaded.get("view_url") or fallback_url,
+    }
+    if request_path is None:
+        payload["event_status"] = publish_action_event(
+            "payment_order_form_created", {"user_id": req.user_id, **payload},
+        )
+    return f"Order form generated: {file_name}", payload
 
+
+def _upload_order_form(output_path: Path, building_id: int | None) -> dict[str, Any]:
     # Spring 백엔드 storage에 복사본 저장 (로컬 환경용, 배포에서는 스킵)
     try:
         import shutil
@@ -380,33 +402,14 @@ def create_order_form_from_suggestion(req: AiRequest) -> tuple[str, dict[str, An
         logger.debug("[OrderForm] 백엔드 storage 복사 스킵 (배포 환경): %s", copy_err)
 
     try:
-        uploaded = upload_generated_file(
+        return upload_generated_file(
             output_path,
             file_parent_type="AI_DOCUMENT",
             file_parent_id=building_id if building_id is not None else 0,
         )
     except Exception as upload_err:
         logger.warning("[OrderForm] 파일 업로드 실패 (로컬 파일 유지): %s", upload_err)
-        uploaded = {
-            "file_id": None,
-            "file_name": output_path.name,
-            "download_url": f"/api/ai/payment/order-form/download/{output_path.name}",
-            "view_url": f"/api/ai/payment/order-form/download/{output_path.name}",
-        }
-
-    payload = {
-        "approved": True,
-        "building_id": building_id,
-        "month": str(req.get_slot("month") or req.get_slot("billing_month") or ""),
-        "item_count": len(items),
-        "file_id": uploaded.get("file_id"),
-        "file_name": uploaded.get("file_name") or output_path.name,
-        "download_url": uploaded.get("download_url") or f"/api/ai/payment/order-form/download/{output_path.name}",
-        "view_url": uploaded.get("view_url") or f"/api/ai/payment/order-form/download/{output_path.name}",
-    }
-    event = publish_action_event("payment_order_form_created", {"user_id": req.user_id, **payload})
-    payload["event_status"] = event
-    return f"Order form generated: {uploaded['file_name']}", payload
+        return {}
 
 
 def _build_output_path(req: AiRequest) -> Path:
@@ -594,10 +597,9 @@ def _set_cell(ws: Worksheet, row: int, col: int | None, value: Any) -> None:
         return
     cell = ws.cell(row=row, column=col)
     if cell.__class__.__name__ == 'MergedCell':
-        logger.warning("[OrderForm] _set_cell SKIPPED merged: row=%d col=%d value=%s", row, col, value)
+        logger.warning("[OrderForm] Merged cell skipped: row=%d col=%d", row, col)
         return
     cell.value = value
-    logger.info("[OrderForm] _set_cell OK: row=%d col=%d value=%s", row, col, value)
 
 
 def _suggest_order_qty(item: dict[str, Any]) -> int:

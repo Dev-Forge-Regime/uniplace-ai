@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -17,8 +18,9 @@ from app.services.document.draft_writer import write_document_draft
 from app.services.document.payment_excel_loader import load_payment_slots_from_excel
 
 
-def make_payment_summary(req: AiRequest) -> tuple[str, dict]:
-    _enrich_slots_from_excel(req)
+def make_payment_summary(req: AiRequest, *, enrich_from_excel: bool = True) -> tuple[str, dict]:
+    if enrich_from_excel:
+        _enrich_slots_from_excel(req)
     if req.intent == "PAYMENT_STATUS_SUMMARY":
         answer, payload = _build_payment_status_summary(req)
         draft_path = write_document_draft("payment_status_summary", payload=payload, user_id=req.user_id)
@@ -40,6 +42,7 @@ def make_payment_summary(req: AiRequest) -> tuple[str, dict]:
                 xlsx_path,
                 file_parent_type="AI_DOCUMENT",
                 file_parent_id=building_id if building_id is not None else 0,
+                document_owner_id=req.user_id,
             )
         finally:
             xlsx_path.unlink(missing_ok=True)
@@ -67,6 +70,8 @@ def make_payment_summary(req: AiRequest) -> tuple[str, dict]:
         "file_id": file_id,
         "xlsx_file_name": xlsx_fname,
         "download_url": payload.get("download_url"),
+        "payment_amounts": payload["payment_amounts"],
+        "payment_source": payload["payment_source"],
     }
 
 
@@ -76,7 +81,7 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
 
     ts = datetime.now().strftime("%Y%m%dT%H%M%SZ")
     safe_user = _safe(user_id)
-    month_tag = str(payload.get("month") or payload.get("billing_month") or "").replace("-", "")
+    month_tag = _safe(str(payload.get("month") or payload.get("billing_month") or "")).replace("-", "")
     fname = f"payment_summary_{month_tag}_{safe_user}_{ts}_{uuid4().hex[:6]}.xlsx"
     fpath = out / fname
 
@@ -118,17 +123,26 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
     hdr(ws.cell(ws.max_row, 1), "항목")
     hdr(ws.cell(ws.max_row, 2), "내용")
 
-    total_price = payload.get("total_price")
-    for label, value in [
+    amounts = payload["payment_amounts"]
+    currency = amounts.get("currency")
+    source = payload.get("payment_source") or {}
+    fields = [
         ("정산 월",    payload.get("month") or payload.get("billing_month") or "-"),
         ("결제 ID",    payload.get("payment_id") or "-"),
         ("결제 일자",  payload.get("paid_at") or "-"),
-        ("총 결제금액", f"{total_price:,}원" if total_price else "-"),
+        ("결제 요청 금액", _format_amount(amounts.get("requested"), currency)),
+        ("실결제금액", _format_amount(amounts.get("captured"), currency)),
         ("공급업체",   payload.get("supplier_name") or "-"),
         ("연락처",     payload.get("supplier_contact") or "-"),
         ("문서 유형",  payload.get("target_type") or "-"),
         ("원본 파일",  payload.get("source_file") or "-"),
-    ]:
+    ]
+    if source:
+        fields.extend([
+            ("금액 출처", source.get("source") or "-"),
+            ("조회 기준 시각", source.get("as_of") or "-"),
+        ])
+    for label, value in fields:
         ws.append([label, str(value)])
         r = ws.max_row
         cel(ws.cell(r, 1), label, bold=True)
@@ -194,22 +208,31 @@ def _build_payment_document_summary(req: AiRequest) -> tuple[str, dict]:
     month       = str(req.get_slot("month") or req.get_slot("billing_month") or "N/A")
     payment_id  = str(req.get_slot("payment_id") or "N/A")
     total_price = _to_int(req.get_slot("total_price"))
+    amounts = req.get_slot("payment_amounts")
+    if not isinstance(amounts, dict):
+        amounts = {"currency": "KRW", "unit": "major",
+                   "requested": str(total_price) if total_price is not None else None, "captured": None}
+    raw_source = req.get_slot("payment_source")
+    payment_source = raw_source if isinstance(raw_source, dict) else None
     paid_at     = str(req.get_slot("paid_at") or "unpaid")
     target_type = str(req.get_slot("target_type") or "general")
     supplier    = str(req.get_slot("supplier_name") or "")
     items       = req.get_slot("items") or []
 
-    price_text = f"{total_price:,}원" if total_price is not None else "N/A"
+    currency = amounts.get("currency")
+    requested_text = _format_amount(amounts.get("requested"), currency)
+    captured_text = _format_amount(amounts.get("captured"), currency)
     answer = (
         f"결제 요약 문서가 준비되었습니다.\n"
         f"📅 정산월: {month} | 🔖 결제ID: {payment_id}\n"
-        f"💰 금액: {price_text} | 📆 결제일: {paid_at}"
+        f"요청 금액: {requested_text} | 실결제금액: {captured_text} | 결제일: {paid_at}"
         + (f" | 🏢 공급업체: {supplier}" if supplier else "")
         + (f"\n📦 품목 수: {len(items)}건" if items else "")
     )
     payload = {
         "month": month, "payment_id": payment_id,
         "total_price": total_price, "paid_at": paid_at,
+        "payment_amounts": amounts, "payment_source": payment_source,
         "target_type": target_type,
         "supplier_name": req.get_slot("supplier_name"),
         "supplier_contact": req.get_slot("supplier_contact"),
@@ -217,6 +240,17 @@ def _build_payment_document_summary(req: AiRequest) -> tuple[str, dict]:
         "items": items if isinstance(items, list) else [],
     }
     return answer, payload
+
+
+def _format_amount(value: object, currency: object) -> str:
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        return "-"
+    if not amount.is_finite() or not isinstance(currency, str) or len(currency) != 3:
+        return "-"
+    formatted = f"{amount:,f}"
+    return f"{formatted}원" if currency == "KRW" else f"{formatted} {currency}"
 
 
 def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:

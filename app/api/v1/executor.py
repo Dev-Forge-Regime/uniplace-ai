@@ -29,9 +29,9 @@ def parse_ai_request(payload: Dict[str, Any]) -> AiRequest | JSONResponse:
         )
 
 
-def execute_ai_request(req: AiRequest) -> AiResponse | JSONResponse:
+def execute_ai_request(req: AiRequest, *, use_intent_router: bool = False) -> AiResponse | JSONResponse:
     try:
-        response = workflow.run(req)
+        response = workflow.router.route(req, structured=True) if use_intent_router else workflow.run(req)
         if response.answer == "Unsupported intent.":
             return error_response(
                 status_code=status.HTTP_400_BAD_REQUEST,

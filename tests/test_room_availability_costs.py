@@ -1,0 +1,33 @@
+import unittest
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+class RoomAvailabilityCostsTest(unittest.TestCase):
+    client = TestClient(app)
+    path = "/api/v1/ai/rooms/availability-searches"
+
+    def test_returns_supplied_costs_and_preserves_missing_deposit(self):
+        costs = {"currency": "KRW", "unit": "major", "rent": 2147483648,
+                 "managementFee": 0, "refundableDeposit": None}
+        source = {"source": "rooms", "as_of": "2026-12-01T01:02:03Z"}
+        room = {"room_id": 12, "building_nm": "테스트", "room_no": 101,
+                "room_type": "one_room", "rental_costs": costs, "rent_price": 20}
+        result = self.client.post(self.path, json={"slots": {
+            "items": [room], "building_nm": "테스트", "room_type": "one_room",
+            "rental_costs_source": source,
+        }})
+        self.assertEqual(result.status_code, 200)
+        answer = result.json()
+        self.assertIn("월세 2,147,483,648원 | 관리비 0원 | 보증금 미정", answer["answer"])
+        self.assertEqual(answer["metadata"]["recommendations"], [{"room_id": 12, "rental_costs": costs}])
+        self.assertEqual(answer["metadata"]["rental_costs_source"], source)
+
+    def test_zero_budget_matches_known_zero_from_a_legacy_candidate(self):
+        rooms = [{"room_id": 12, "rent_price": 0, "deposit": None},
+                 {"room_id": 13, "rent_price": None}, {"room_id": 14, "rent_price": 1}]
+        result = self.client.post(self.path, json={"slots": {"items": rooms, "rentPrice": 0}})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual([room["room_id"] for room in result.json()["metadata"]["recommendations"]], [12])
