@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 class IntentRouter:
-    def route(self, req: AiRequest) -> AiResponse:
+    def route(self, req: AiRequest, *, structured: bool = False) -> AiResponse:
         intent = req.intent
         items  = req.get_slot("items")
         logger.warning(f"[IntentRouter] intent={intent}, items_count={len(items) if isinstance(items, list) else 'N/A'}")
@@ -54,6 +54,12 @@ class IntentRouter:
 
         # ── 방 가용성 검색 ────────────────────────────────────────────
         if intent == "ROOM_AVAILABILITY_SEARCH":
+            if structured:
+                answer, options = recommend_rooms(req)
+                return AiResponse(answer=answer, confidence=0.92, metadata={
+                    "recommendations": options,
+                    "rental_costs_source": req.get_slot("rental_costs_source"),
+                })
             items = req.get_slot("items") or []
             available_building_names = req.get_slot("available_building_names") or []
             if items:
@@ -81,7 +87,7 @@ class IntentRouter:
                         "입주 가능한 방은 조건을 더 구체적으로 알려주시면 찾아드릴게요."]
                 answer = generate_answer(req, docs)
             else:
-                answer = recommend_rooms(req)
+                answer, _ = recommend_rooms(req)
             return AiResponse(answer=answer, confidence=0.92)
 
         # ── 계약 만료 기반 방 추천 ────────────────────────────────────
@@ -92,13 +98,13 @@ class IntentRouter:
 
         # ── 공용시설 추천 ─────────────────────────────────────────────
         if intent == "COMMON_SPACE_RECOMMEND":
-            items = req.get_slot("items") or []
-            answer = generate_answer(req, _items_to_docs(items)) if items else recommend_common_space(req)
-            return AiResponse(answer=answer, confidence=_conf_result(answer, 0.78))
+            answer, options = recommend_common_space(req)
+            return AiResponse(answer=answer, confidence=_conf_result(answer, 0.78),
+                              metadata={"recommendations": options})
 
         # ── 결제 ──────────────────────────────────────────────────────
         if intent in {"PAYMENT_SUMMARY_DOCUMENT", "PAYMENT_STATUS_SUMMARY"}:
-            answer, metadata = make_payment_summary(req)
+            answer, metadata = make_payment_summary(req, enrich_from_excel=False)
             return AiResponse(answer=answer, confidence=_conf_result(answer, 0.85), metadata=metadata)
 
         if intent == "PAYMENT_ORDER_SUGGESTION":
@@ -111,8 +117,8 @@ class IntentRouter:
 
         # ── 계약 이상 탐지 ────────────────────────────────────────────
         if intent == "CONTRACT_ANOMALY_DETECTION":
-            score, msg = detect_contract_anomaly(req)
-            return AiResponse(answer=msg, confidence=score)
+            score, msg, metadata = detect_contract_anomaly(req)
+            return AiResponse(answer=msg, confidence=score, metadata=metadata)
 
         # ── 민원 우선순위 ─────────────────────────────────────────────
         if intent == "COMPLAIN_PRIORITY_CLASSIFY":

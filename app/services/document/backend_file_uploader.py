@@ -13,6 +13,7 @@ def upload_generated_file(
     *,
     file_parent_type: str = "AI_DOCUMENT",
     file_parent_id: int = 0,
+    document_owner_id: str | None = None,
 ) -> dict[str, Any]:
     base_url = (settings.spring_base_url or "").rstrip("/")
     internal_token = (settings.ai_internal_token or "").strip()
@@ -36,6 +37,8 @@ def upload_generated_file(
             "fileParentType": file_parent_type,
             "fileParentId": str(int(file_parent_id)),
         }
+        if document_owner_id is not None:
+            data["documentOwnerId"] = document_owner_id
         headers = {
             "X-Internal-Token": internal_token,
         }

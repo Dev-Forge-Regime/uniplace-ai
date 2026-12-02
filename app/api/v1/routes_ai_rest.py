@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response, FileResponse
 from pydantic import BaseModel
 
 from app.config.settings import resolve_runtime_path, settings
-from app.api.v1.executor import ERROR_RESPONSES, execute_ai_request, parse_ai_request
+from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
@@ -42,11 +42,13 @@ def get_voice_pipeline():
             logger.warning(f"VoicePipeline 로드 실패: {e}")
     return _voice_pipeline
 
-def _run(payload: Dict[str, Any]) -> AiResponse | JSONResponse:
+def _run(payload: Dict[str, Any], *, structured_intent: str | None = None) -> AiResponse | JSONResponse:
+    if structured_intent is not None:
+        payload = {**payload, "intent": structured_intent}
     parsed = parse_ai_request(payload)
     if isinstance(parsed, JSONResponse):
         return parsed
-    return execute_ai_request(parsed)
+    return execute_ai_request(parsed, use_intent_router=structured_intent is not None)
 
 def _set_intent(payload: Dict[str, Any], default_intent: str) -> None:
     if not payload.get("intent"):
@@ -124,62 +126,77 @@ def contract_anomaly(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONRe
 # ── rooms ─────────────────────────────────────────────────────────────────────
 @router.post("/rooms/availability-searches", response_model=AiResponse, responses=ERROR_RESPONSES)
 def room_availability(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    _set_intent(payload, "ROOM_AVAILABILITY_SEARCH")
-    return _run(payload)
+    return _run(payload, structured_intent="ROOM_AVAILABILITY_SEARCH")
 
 # ── common-spaces ─────────────────────────────────────────────────────────────
 @router.post("/common-spaces/recommendations", response_model=AiResponse, responses=ERROR_RESPONSES)
 def common_space_recommend(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    _set_intent(payload, "COMMON_SPACE_RECOMMEND")
-    return _run(payload)
+    return _run(payload, structured_intent="COMMON_SPACE_RECOMMEND")
 
 # ── payments ──────────────────────────────────────────────────────────────────
 @router.post("/payments/summary-documents", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_summary(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    _set_intent(payload, "PAYMENT_SUMMARY_DOCUMENT")
-    return _run(payload)
+    return _run(payload, structured_intent="PAYMENT_SUMMARY_DOCUMENT")
 
 @router.post("/payments/status-summaries", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_status(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    _set_intent(payload, "PAYMENT_STATUS_SUMMARY")
-    return _run(payload)
+    return _run(payload, structured_intent="PAYMENT_STATUS_SUMMARY")
 
 @router.post("/payments/order-suggestions", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     from app.services.document.payment_order_suggestion import suggest_order_from_payment
-    parsed = parse_ai_request(payload)
+    parsed = parse_ai_request({**payload, "intent": "PAYMENT_ORDER_SUGGESTION"})
     if isinstance(parsed, JSONResponse):
         return parsed
-    parsed.intent = "PAYMENT_ORDER_SUGGESTION"
     answer, metadata = suggest_order_from_payment(parsed)
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
 @router.post("/payments/order-forms", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_order_form(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    from app.services.document.order_form_generator import create_order_form_from_suggestion
-    parsed = parse_ai_request(payload)
+    from app.services.document.order_form_requests import (
+        OrderFormRequestConflict, OrderFormRequestInvalid, generate_order_form,
+    )
+    parsed = parse_ai_request({**payload, "intent": "PAYMENT_ORDER_FORM_CREATE"})
     if isinstance(parsed, JSONResponse):
         return parsed
-    parsed.intent = "PAYMENT_ORDER_FORM_CREATE"
-    answer, metadata = create_order_form_from_suggestion(parsed)
+    try:
+        answer, metadata = generate_order_form(parsed)
+    except OrderFormRequestConflict:
+        return error_response(409, "AI_ORDER_409", "The order request id already belongs to another form.", {})
+    except OrderFormRequestInvalid as exc:
+        return error_response(400, "AI_ORDER_REQUEST_INVALID", str(exc), {})
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
 @router.get("/payments/order-forms/downloads/{file_name}", responses=ERROR_RESPONSES)
-def download_payment_order_form(file_name: str) -> FileResponse:
+def download_payment_order_form(
+    file_name: str, x_internal_token: str | None = Header(default=None),
+) -> FileResponse:
+    from hmac import compare_digest
+
+    internal_token = (settings.ai_internal_token or "").strip()
+    if not internal_token:
+        raise HTTPException(503, "Internal document download is unavailable")
+    if not compare_digest(internal_token.encode(), (x_internal_token or "").encode()):
+        raise HTTPException(401, "Unauthorized internal caller")
+
     safe_name = Path(file_name).name
-    if safe_name != file_name or not safe_name.lower().endswith(".xlsx"):
+    if safe_name != file_name or not safe_name.lower().startswith("purchase_order_") or not safe_name.lower().endswith(".xlsx"):
         raise HTTPException(400, "Invalid file name")
 
     # 1. AI output 디렉토리에서 찾기
     base_dir = resolve_runtime_path(settings.payment_order_output_dir)
     target = (base_dir / safe_name).resolve()
+    if target.parent != base_dir.resolve():
+        raise HTTPException(404, "File not found")
 
     # 2. 없으면 백엔드 storage/order_forms에서 찾기
     if not target.exists():
         backend_dir = Path(__file__).resolve().parents[4] / "uni-place-backend" / "storage" / "order_forms"
         target = (backend_dir / safe_name).resolve()
+        if target.parent != backend_dir.resolve():
+            raise HTTPException(404, "File not found")
 
     if not target.exists() or not target.is_file():
         raise HTTPException(404, "File not found")
@@ -188,6 +205,7 @@ def download_payment_order_form(file_name: str) -> FileResponse:
         path=target,
         filename=safe_name,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Cache-Control": "no-store"},
     )
 
 # ── admin stock alerts ───────────────────────────────────────────────────────
@@ -223,8 +241,7 @@ def admin_rag_reindex_if_changed(
 # ── operations ────────────────────────────────────────────────────────────────
 @router.post("/operations/roomservice-stock-monitoring", response_model=AiResponse, responses=ERROR_RESPONSES)
 def roomservice_stock(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    _set_intent(payload, "ROOMSERVICE_STOCK_MONITOR")
-    return _run(payload)
+    return _run(payload, structured_intent="ROOMSERVICE_STOCK_MONITOR")
 
 
 @router.post("/operations/complaint-priority-classification")

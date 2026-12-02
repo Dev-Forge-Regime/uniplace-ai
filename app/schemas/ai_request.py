@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, model_validator
 from pydantic import ConfigDict
 
+from app.api.v1.contract import INTENT_CONTRACT
+
 
 class AiRequest(BaseModel):
     model_config = ConfigDict(
@@ -40,6 +42,8 @@ class AiRequest(BaseModel):
         if not isinstance(data, dict):
             return data
 
+        data = dict(data)
+
         # userId → user_id (alias로 처리되지만 명시적으로도 처리)
         if "userId" in data and "user_id" not in data:
             data["user_id"] = data["userId"]
@@ -60,6 +64,23 @@ class AiRequest(BaseModel):
                     data["user_id"] = nested_slots["userId"]
                 if "userSegment" in nested_slots and not data.get("user_segment") and not data.get("userSegment"):
                     data["user_segment"] = nested_slots["userSegment"]
+
+        # Spring can send business fields either at the top level or in slots.
+        # Explicit slots win, including when the two spellings differ.
+        if isinstance(data.get("slots", {}), dict):
+            merged = dict(data.get("slots", {}))
+            intent = data.get("intent")
+            contract = INTENT_CONTRACT.get(intent, {}) if isinstance(intent, str) else {}
+            for field in (*contract.get("required", []), *contract.get("optional", [])):
+                if field in {"userId", "userSegment", "slots.*", "intent", "prompt"}:
+                    continue
+                names = cls._slot_candidates(field)
+                if not any(name in merged for name in names):
+                    for name in names:
+                        if name in data:
+                            merged[name] = data[name]
+                            break
+            data["slots"] = merged
 
         return data
 

@@ -50,11 +50,14 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
             "checkInDate",
             "checkOutDate",
             "buildingAddr",
+            "buildingNm",
             "roomType",
             "rentPrice",
             "roomCapacity",
             "petAllowedYn",
             "option",
+            "items",
+            "rentalCostsSource",
             "slots.*",
         ],
     },
@@ -66,7 +69,8 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "PAYMENT_SUMMARY_DOCUMENT": {
         "endpoint": "/api/v1/ai/payments/summary-documents",
         "required": [],
-        "optional": ["userId", "month", "paymentId", "totalPrice", "paidAt", "targetType", "slots.*"],
+        "optional": ["userId", "month", "paymentId", "totalPrice", "paymentAmounts", "paymentSource",
+                     "paidAt", "targetType", "slots.*"],
     },
     "PAYMENT_STATUS_SUMMARY": {
         "endpoint": "/api/v1/ai/payments/status-summaries",
@@ -81,7 +85,8 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "PAYMENT_ORDER_FORM_CREATE": {
         "endpoint": "/api/v1/ai/payments/order-forms",
         "required": [],
-        "optional": ["userId", "buildingId", "month", "approved", "approvedItems", "items", "orderDate", "orderNo", "slots.*"],
+        "optional": ["userId", "requestId", "buildingId", "month", "approved", "approvedItems", "items",
+                     "orderDate", "orderNo", "slots.*"],
     },
     "ROOMSERVICE_STOCK_MONITOR": {
         "endpoint": "/api/v1/ai/operations/roomservice-stock-monitoring",
