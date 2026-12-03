@@ -1,58 +1,93 @@
 import hashlib
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing
+from contextvars import copy_context
 from math import isfinite
 from pathlib import Path
+from threading import BoundedSemaphore, Lock
+from time import monotonic
 from typing import Any
 
 from app.config.settings import settings
 from app.services.rag.policy_access import allowed_policy_audiences, can_read_policy_file
-from app.services.rag.policy_document import PolicyExcerpt
+from app.services.rag.policy_document import PolicyExcerpt, PolicyLookup
 
 _embedding_model = None
+_embedding_lock = Lock()
 
 logger = logging.getLogger(__name__)
+_vector_slots = BoundedSemaphore(settings.rag_vector_concurrency)
+_vector_workers = ThreadPoolExecutor(
+    max_workers=settings.rag_vector_concurrency, thread_name_prefix="policy-vector",
+)
 
 
-def search_policy_vectors(query: str) -> list[PolicyExcerpt]:
-    if not query:
-        return []
+def search_policy_vectors(query: str) -> PolicyLookup:
+    if not query or not settings.milvus_uri or not settings.milvus_collection:
+        return PolicyLookup([])
 
-    if not settings.milvus_uri or not settings.milvus_collection:
-        return []
+    slots = _vector_slots
+    if not slots.acquire(blocking=False):
+        logger.warning("Policy vector search busy")
+        return PolicyLookup([], "busy")
+
+    deadline = monotonic() + settings.rag_vector_timeout_seconds
+    try:
+        future = _vector_workers.submit(copy_context().run, _lookup_policy_vectors, query, deadline)
+    except RuntimeError:
+        slots.release()
+        return PolicyLookup([], "unavailable")
+    # A timed-out request leaves its slot occupied until the underlying call finishes.
+    future.add_done_callback(lambda _: slots.release())
 
     try:
-        vector = _embed_query(query)
-        if not vector:
-            return []
-
-        from pymilvus import MilvusClient  # type: ignore
-
-        with closing(MilvusClient(
-            uri=settings.milvus_uri,
-            token=settings.milvus_token or None,
-            db_name=settings.milvus_db_name or "default",
-        )) as client:
-            if not client.has_collection(collection_name=settings.milvus_collection):
-                logger.warning("Milvus collection '%s' not found — RAG unavailable",
-                               settings.milvus_collection)
-                return []
-
-            results = client.search(
-                collection_name=settings.milvus_collection,
-                data=[vector],
-                limit=max(1, settings.top_k),
-                filter=f"policy_audience in {json.dumps(allowed_policy_audiences())}",
-                output_fields=["text", "policy_path", "policy_revision", "title", "version"],
-                search_params={"metric_type": "COSINE", "params": {"nprobe": 10}},
-                consistency_level="Strong",
-            )
+        return future.result(timeout=_remaining(deadline))
+    except (FutureTimeout, TimeoutError):
+        future.cancel()
+        logger.warning("Policy vector search timed out")
+        return PolicyLookup([], "timeout")
     except Exception as exc:
-        logger.warning("Milvus search failed: %s", exc.__class__.__name__)
-        return []
+        logger.warning("Policy vector search failed: %s", exc.__class__.__name__)
+        return PolicyLookup([], "unavailable")
 
-    return _extract_policy_excerpts(results, threshold=settings.similarity_threshold)
+
+def _lookup_policy_vectors(query: str, deadline: float) -> PolicyLookup:
+    vector = _embed_query(query, timeout=_remaining(deadline))
+    if not vector:
+        return PolicyLookup([], "unavailable")
+
+    from pymilvus import MilvusClient
+
+    with closing(MilvusClient(
+        uri=settings.milvus_uri,
+        token=settings.milvus_token or None,
+        db_name=settings.milvus_db_name or "default",
+        timeout=_remaining(deadline),
+    )) as client:
+        if not client.has_collection(collection_name=settings.milvus_collection, timeout=_remaining(deadline)):
+            logger.warning("Milvus collection '%s' not found", settings.milvus_collection)
+            return PolicyLookup([], "unavailable")
+
+        results = client.search(
+            collection_name=settings.milvus_collection,
+            data=[vector],
+            limit=max(1, settings.top_k),
+            filter=f"policy_audience in {json.dumps(allowed_policy_audiences())}",
+            output_fields=["text", "policy_path", "policy_revision", "title", "version"],
+            search_params={"metric_type": "COSINE", "params": {"nprobe": 10}},
+            consistency_level="Strong",
+            timeout=_remaining(deadline),
+        )
+    return PolicyLookup(_extract_policy_excerpts(results, threshold=settings.similarity_threshold))
+
+
+def _remaining(deadline: float) -> float:
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
 
 
 def embed_text(text: str) -> list[float]:
@@ -62,12 +97,12 @@ def embed_text(text: str) -> list[float]:
     return _embed_query(normalized)
 
 
-def _embed_query(text: str) -> list[float]:
+def _embed_query(text: str, *, timeout: float | None = None) -> list[float]:
     # ── 문제2 수정: embedding_provider 분기 적용 ──────────────────────────
     provider = (settings.embedding_provider or "bge").strip().lower()
 
     if provider == "openai":
-        return _embed_with_openai(text)
+        return _embed_with_openai(text, timeout=timeout)
     if provider in ("watsonx", "ibm"):
         return _embed_with_watsonx(text)
     # 기본값: bge (로컬 SentenceTransformer)
@@ -76,27 +111,30 @@ def _embed_query(text: str) -> list[float]:
 
 def _embed_with_bge(text: str) -> list[float]:
     global _embedding_model
-    if _embedding_model is None:
-        try:
-            from sentence_transformers import SentenceTransformer  # type: ignore
-            _embedding_model = SentenceTransformer("BAAI/bge-m3")
-            logger.info("BGE 임베딩 모델 로딩 완료")
-        except Exception as exc:
-            logger.warning("SentenceTransformer load failed: %s", exc.__class__.__name__)
-            return []
+    with _embedding_lock:
+        if _embedding_model is None:
+            try:
+                from sentence_transformers import SentenceTransformer  # type: ignore
+                _embedding_model = SentenceTransformer("BAAI/bge-m3")
+                logger.info("BGE 임베딩 모델 로딩 완료")
+            except Exception as exc:
+                logger.warning("SentenceTransformer load failed: %s", exc.__class__.__name__)
+                return []
 
     vec = _embedding_model.encode(text)
     return vec.tolist() if hasattr(vec, "tolist") else list(vec)
 
 
-def _embed_with_openai(text: str) -> list[float]:
+def _embed_with_openai(text: str, *, timeout: float | None) -> list[float]:
     if not settings.openai_api_key:
         return []
     try:
         from openai import OpenAI  # type: ignore
 
-        client = OpenAI(api_key=settings.openai_api_key, timeout=20.0)
-        resp = client.embeddings.create(model=settings.openai_embedding_model, input=text)
+        with OpenAI(
+            api_key=settings.openai_api_key, timeout=timeout or 20.0, max_retries=0,
+        ) as client:
+            resp = client.embeddings.create(model=settings.openai_embedding_model, input=text)
         if resp.data and resp.data[0].embedding:
             return list(resp.data[0].embedding)
     except Exception as exc:

@@ -29,7 +29,7 @@ from app.services.tools.tool_definitions import TOOL_DEFINITIONS, AUTH_REQUIRED_
 from app.services.tools.tool_executor import execute_tool
 from app.services.tools.tool_result_formatter import format_tool_result
 from app.services.rag.policy_search import (
-    NO_POLICY_EVIDENCE, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
+    empty_policy_message, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
 )
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
@@ -1593,6 +1593,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     _actual_space_list     = []  # Step2 common_space 실제 조회 결과 저장
     policy_matches = []
     policy_requested = False
+    policy_vector_error = None
 
     for tc in tool_calls:
         tool_name = tc.function.name
@@ -1608,7 +1609,8 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         if tool_name == "rag_search":
             policy_requested = True
             found = retrieve_policy(str(tool_args.get("query") or prompt))
-            policy_matches.extend(found)
+            policy_matches.extend(found.excerpts)
+            policy_vector_error = policy_vector_error or found.vector_error
             context_docs = policy_tool_context(found)
             all_context.extend(context_docs)
             tool_result_msgs.append({"tool_call_id": tc.id, "role": "tool", "content": "\n".join(context_docs)})
@@ -1904,9 +1906,9 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         clean_answer = "죄송합니다, 답변을 생성하지 못했습니다."
     resp_metadata = {"tools": [tc.function.name for tc in tool_calls], "model": used_model3}
     if policy_requested:
-        resp_metadata.update(policy_metadata(policy_matches))
+        resp_metadata.update(policy_metadata(policy_matches, policy_vector_error))
         if not policy_matches:
-            clean_answer = f"{NO_POLICY_EVIDENCE}\n\n{clean_answer}"
+            clean_answer = f"{empty_policy_message(policy_vector_error)}\n\n{clean_answer}"
     if buttons:
         resp_metadata["action_buttons"] = buttons
 

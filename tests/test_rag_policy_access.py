@@ -4,6 +4,8 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Event
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -15,7 +17,7 @@ from app.integrations import milvus_client
 from app.main import app
 from app.services.orchestrator import admin_tool_orchestrator
 from app.services.rag import generator, index_pipeline
-from app.services.rag.policy_search import NO_POLICY_EVIDENCE
+from app.services.rag.policy_search import NO_POLICY_EVIDENCE, POLICY_SEARCH_UNAVAILABLE
 
 
 class PolicyAccessTest(unittest.TestCase):
@@ -153,6 +155,75 @@ class PolicyAccessTest(unittest.TestCase):
             reply = self.search_reply()
         self.assert_visible(reply["answer"])
         self.assertEqual(reply["metadata"]["policy_sources"][0]["path"], "public.txt")
+        self.assertEqual(reply["metadata"]["policy_vector_error"], "unavailable")
+
+    def test_slow_embedding_times_out_and_does_not_queue_more_work(self):
+        started, release = Event(), Event()
+        slots = BoundedSemaphore(1)
+
+        def stall(*args, **kwargs):
+            started.set()
+            if not release.wait(3):
+                raise AssertionError("test did not release embedding worker")
+            return [1., 0., 0.]
+
+        try:
+            with (
+                patch.multiple(settings, milvus_uri="http://fixture.invalid", rag_vector_timeout_seconds=0.15),
+                patch.object(milvus_client, "_vector_slots", slots),
+                patch.object(milvus_client, "_embed_query", side_effect=stall) as embed,
+            ):
+                began = monotonic()
+                delayed = self.search_reply()
+                self.assertLess(monotonic() - began, 1.0)
+                self.assertTrue(started.is_set())
+                self.assert_visible(delayed["answer"])
+                self.assertEqual(delayed["metadata"]["policy_vector_error"], "timeout")
+                self.assertEqual(delayed["metadata"]["policy_status"], "source_found")
+
+                busy = self.search_reply(prompt="수영장 심야출입")
+                self.assertEqual(busy["answer"], POLICY_SEARCH_UNAVAILABLE)
+                self.assertEqual(busy["metadata"]["policy_status"], "temporarily_unavailable")
+                self.assertEqual(busy["metadata"]["policy_vector_error"], "busy")
+                embed.assert_called_once()
+        finally:
+            release.set()
+            self.assertTrue(slots.acquire(timeout=2))
+            slots.release()
+
+    def test_stalled_milvus_search_falls_back_with_the_remaining_budget(self):
+        started, release = Event(), Event()
+        slots = BoundedSemaphore(1)
+        client = Mock()
+        client.has_collection.return_value = True
+
+        def stall(**kwargs):
+            started.set()
+            if not release.wait(3):
+                raise AssertionError("test did not release Milvus worker")
+            return []
+
+        client.search.side_effect = stall
+        milvus = SimpleNamespace(MilvusClient=Mock(return_value=client))
+        try:
+            with (
+                patch.multiple(settings, milvus_uri="http://fixture.invalid", rag_vector_timeout_seconds=0.15),
+                patch.object(milvus_client, "_vector_slots", slots),
+                patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]),
+                patch.dict(sys.modules, {"pymilvus": milvus}),
+            ):
+                delayed = self.search_reply(prompt="수영장 심야출입")
+                self.assertTrue(started.is_set())
+                self.assertEqual(delayed["answer"], POLICY_SEARCH_UNAVAILABLE)
+                self.assertEqual(delayed["metadata"]["policy_vector_error"], "timeout")
+                timeout = client.search.call_args.kwargs["timeout"]
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 0.15)
+        finally:
+            release.set()
+            self.assertTrue(slots.acquire(timeout=2))
+            slots.release()
+        client.close.assert_called_once()
 
     def test_chat_policy_questions_work_without_a_model(self):
         guide = self.source / "반려동물.md"

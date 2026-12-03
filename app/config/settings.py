@@ -1,6 +1,6 @@
 # app/config/settings.py
 from pathlib import Path
-from pydantic import PositiveInt
+from pydantic import PositiveFloat, PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     # ── Embedding ─────────────────────────────────────────────────
     embedding_provider: str = "watsonx"
     top_k: int = 5
+    rag_vector_timeout_seconds: PositiveFloat = 3.0
+    rag_vector_concurrency: PositiveInt = 4
     similarity_threshold: float = 0.15
     default_model: str = "ibm/granite-3-8b-instruct"
 
