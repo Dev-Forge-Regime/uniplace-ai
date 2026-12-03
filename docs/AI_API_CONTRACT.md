@@ -328,3 +328,10 @@ parameters and read through the same public view (`AiPublicReads`):
 | `search_community_posts` | `keyword`, `limit` (≤ 10) | RAG community search; an empty keyword gives the newest posts |
 | `popular_community_posts` | `days` (≤ 90), `limit` (≤ 10) | RAG popular posts |
 | `list_rooms_for_embedding` | none | `python -m app.ai.room_embed` (needs `SPRING_BASE_URL` and `AI_INTERNAL_TOKEN`) |
+| `list_low_stock_alerts` | none | Daily stock alerts for up to 50 rows. Returns building name, product name and stock below five. |
+
+The daily stock check runs after 09:00 in Asia/Seoul. It retries failed reads and saves the first
+successful result for the day. Spring serves `GET /ai/admin/stock-alerts` to administrators with
+`data.alert` set to the message or `null`. Spring supplies `X-Internal-Token` to the FastAPI endpoint.
+Deploy the Spring change first when updating the services separately. The chat shows the message
+once per administrator and Seoul calendar date in the browser.

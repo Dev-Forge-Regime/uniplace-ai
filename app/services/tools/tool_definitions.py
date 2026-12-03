@@ -145,7 +145,10 @@ TOOL_DEFINITIONS = [
 
 # tool name → definition 빠른 조회용
 TOOL_MAP = {t["name"]: t for t in TOOL_DEFINITIONS}
-_INTERNAL_TOOL_NAMES = {"query_database_admin", "list_rooms_for_embedding", "admin_stats", "nearby_property_search", "web_search"}
+_INTERNAL_TOOL_NAMES = {
+    "query_database_admin", "list_rooms_for_embedding", "list_low_stock_alerts",
+    "admin_stats", "nearby_property_search", "web_search",
+}
 
 
 def tool_log_name(name: str) -> str:
