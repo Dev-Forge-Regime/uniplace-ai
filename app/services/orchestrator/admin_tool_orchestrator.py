@@ -33,8 +33,9 @@ from app.services.tools.web_search_tool import (
     execute_web_search,
     format_web_search_result,
 )
-from app.integrations.milvus_client import search_vectors as _milvus_search
-from app.services.rag.policy_search import search_policy_files
+from app.services.rag.policy_search import (
+    NO_POLICY_EVIDENCE, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
+)
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
     build_system_prompt_section,
@@ -73,13 +74,6 @@ RAG_SEARCH_TOOL_DEFINITION = {
         },
     },
 }
-
-def execute_rag_search(query: str) -> dict:
-    req = AiRequest(prompt=query, intent="RAG_SEARCH", user_id=None)
-    results = _milvus_search(req) or search_policy_files(query)
-    if not results:
-        return {"found": False, "message": "관련 문서를 찾지 못했습니다.", "results": []}
-    return {"found": True, "count": len(results), "results": [{"content": r} for r in results]}
 
 def is_rag_available() -> bool:
     return bool(settings.milvus_uri and settings.milvus_collection)
@@ -1716,6 +1710,8 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
             return AiResponse(answer=clean, confidence=0.9, metadata={"buttons": buttons, "model": used_model})
 
     tool_calls = choice1.message.tool_calls
+    if all(tc.function.name == "rag_search" for tc in tool_calls):
+        return policy_answer(retrieve_policy(prompt))
     logger.info("[AdminOrchestrator] tools=%s model=%s",
                 [tc.function.name for tc in tool_calls], used_model)
 
@@ -1725,6 +1721,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     MAX_ROUNDS = 3
 
     all_tool_names: list[str] = []
+    policy_matches = []
 
     for _round in range(MAX_ROUNDS):
         # 이번 라운드에서 실행할 tool_calls
@@ -1753,11 +1750,11 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
 
             # ── RAG 검색 ────────────────────────────────────────────────────
             elif tool_name == "rag_search":
-                query = args.get("query", "")
-                logger.info("[AdminOrchestrator] rag_search query=%s", query)
-                rag_result = execute_rag_search(query)
-                messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(rag_result, ensure_ascii=False)})
-                all_context.append(f"[rag_search:{query}] found={rag_result.get('found')}")
+                found = retrieve_policy(str(args.get("query") or prompt))
+                policy_matches.extend(found)
+                context_docs = policy_tool_context(found)
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": "\n".join(context_docs)})
+                all_context.extend(context_docs)
 
             # ── 주변 부동산 매물 조회 (가격 추천) ───────────────────────────
             elif tool_name == "nearby_property_search":
@@ -1943,10 +1940,15 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                 else:
                     answer = "데이터를 조회했으나 결과가 없습니다."
             clean, buttons = _extract_buttons(answer)
+            metadata = {"buttons": buttons, "tools": all_tool_names, "model": used_model}
+            if "rag_search" in all_tool_names:
+                metadata.update(policy_metadata(policy_matches))
+                if not policy_matches:
+                    clean = f"{NO_POLICY_EVIDENCE}\n\n{clean}"
             return AiResponse(
                 answer=clean,
                 confidence=0.95,
-                metadata={"buttons": buttons, "tools": all_tool_names, "model": used_model},
+                metadata=metadata,
             )
 
         # 다음 라운드 tool_calls 준비
@@ -1967,10 +1969,15 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         client, provider, used_model_f, prompt, answer, all_context
     )
     clean, buttons = _extract_buttons(answer)
+    metadata = {"buttons": buttons, "tools": all_tool_names, "model": used_model_f}
+    if "rag_search" in all_tool_names:
+        metadata.update(policy_metadata(policy_matches))
+        if not policy_matches:
+            clean = f"{NO_POLICY_EVIDENCE}\n\n{clean}"
     return AiResponse(
         answer=clean,
         confidence=0.9,
-        metadata={"buttons": buttons, "tools": all_tool_names, "model": used_model_f},
+        metadata=metadata,
     )
 
 

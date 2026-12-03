@@ -28,8 +28,9 @@ from app.services.tools.db_schema import DB_SCHEMA
 from app.services.tools.tool_definitions import TOOL_DEFINITIONS, AUTH_REQUIRED_TOOLS
 from app.services.tools.tool_executor import execute_tool
 from app.services.tools.tool_result_formatter import format_tool_result
-from app.integrations.milvus_client import search_vectors as _milvus_search
-from app.services.rag.policy_search import search_policy_files
+from app.services.rag.policy_search import (
+    NO_POLICY_EVIDENCE, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
+)
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
     get_spaces,
@@ -46,15 +47,6 @@ from app.services.orchestrator.llm_sanitizer import (
     is_tool_call_json as _is_tool_call_json,
     is_structured_tool_text as _is_structured_tool_text,
 )
-
-def execute_rag_search(query: str) -> dict:
-    from app.schemas.ai_request import AiRequest
-    req = AiRequest(prompt=query, intent="RAG_SEARCH", user_id=None)
-    results = _milvus_search(req) or search_policy_files(query)
-    if not results:
-        return {"found": False, "message": "관련 문서를 찾지 못했습니다.", "results": []}
-    return {"found": True, "count": len(results), "results": [{"text": r, "content": r} for r in results]}
-
 
 # 페이지 라우트 맵 — AI가 링크 버튼을 생성할 때 참고
 PAGE_ROUTES = {
@@ -1232,10 +1224,6 @@ def _is_roomservice_order(prompt: str) -> bool:
 
 
 def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -> AiResponse:
-    client = _get_client(provider)
-    if client is None:
-        return AiResponse(answer="AI 서비스 설정이 필요합니다.", confidence=0.0)
-
     # ── 투어 시간 유효성 검사 (10:00/14:00/16:00 외 입력 시 Python이 선제 차단) ──
     # LLM이 규칙을 무시하고 버튼만 반환하는 것을 방지
     if _detect_ongoing_intent(history) == "tour":
@@ -1294,6 +1282,13 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         _contract_apply_mode = True
     else:
         _contract_apply_mode = False
+
+    if not _contract_apply_mode and _is_rag_query(prompt):
+        return policy_answer(retrieve_policy(prompt))
+
+    client = _get_client(provider)
+    if client is None:
+        return AiResponse(answer="AI 서비스 설정이 필요합니다.", confidence=0.0)
 
     # ── 계약 신청 모드: room_id 이미 확정됐으면 즉시 버튼 반환 ───────────────
     if _contract_apply_mode:
@@ -1474,58 +1469,11 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
             if any(sig in msg for msg in _last_msgs for sig in _followup_signals):
                 _needs_tool = True
     
-    if _is_rag_query(prompt):
-        _tool_choice = "required"
-        forced_tool = "rag_search"
-    else:
-        _tool_choice = "required" if _needs_tool else "auto"
-        forced_tool = None
-        
-    rag_context = []
-    
-    if forced_tool == "rag_search":
-        _tool_choice = "none"
-        logger.info("[ToolOrchestrator] RAG 강제 실행")
-
-        rag_result = execute_rag_search(prompt)
-        rag_context = rag_result.get("results", [])
-
-        # RAG 결과가 비어있으면 (임베딩 실패, Milvus 미연결 등)
-        # → LLM이 rag_search tool을 직접 호출하거나 자체 답변하도록 tool_choice 복원
-        if not rag_context:
-            logger.warning("[ToolOrchestrator] RAG 결과 없음 → tool_choice=auto 복원 (LLM 자체 판단)")
-            _tool_choice = "auto"
-            forced_tool = None
-
-    if rag_context:
-        texts = []
-
-        for item in rag_context[:5]:
-            if isinstance(item, dict):
-                texts.append(item.get("text", "") or item.get("content", ""))
-            else:
-                texts.append(str(item))
-
-        context_text = "\n\n".join(texts)
-
-        messages.append({
-            "role": "system",
-            "content": (
-                "⚠️ [UNI PLACE 내부 문서 — 반드시 이 내용만 사용하여 답변하세요]\n\n"
-                f"{context_text}\n\n"
-                "★ 위 내용을 근거로 UNI PLACE 서비스에 맞게 한국어로 답변하세요. "
-                "위 내용에 없는 정보(통신사, 금융, 부동산 등 외부 계약)는 절대 언급하지 마세요."
-            )
-        })
-    
-    logger.info("[ToolOrchestrator] tool_choice=%s (needs_tool=%s)", _tool_choice, _needs_tool)
-
-    # RAG 모드(_tool_choice=none)일 때는 tools 파라미터 자체를 제거
-    # tools가 있으면 LLM이 tool call을 시도하려다 혼란스러워함
-    _llm_kwargs = dict(temperature=0.0, max_tokens=1024, messages=messages)
-    if _tool_choice != "none":
-        _llm_kwargs["tools"] = tools
-        _llm_kwargs["tool_choice"] = _tool_choice
+    tool_choice = "required" if _needs_tool else "auto"
+    logger.info("[ToolOrchestrator] tool_choice=%s (needs_tool=%s)", tool_choice, _needs_tool)
+    _llm_kwargs = dict(
+        temperature=0.0, max_tokens=1024, messages=messages, tools=tools, tool_choice=tool_choice,
+    )
 
     resp1, used_model = _call_with_fallback(
         client, provider, primary_model,
@@ -1637,9 +1585,14 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         return AiResponse(answer=clean_answer, confidence=0.80, metadata=no_tc_meta)
 
     # ── Step 2: tool 실행 ──────────────────────────────────────────────────────
+    if all(tc.function.name == "rag_search" for tc in tool_calls):
+        return policy_answer(retrieve_policy(prompt))
+
     all_context: list[str] = []
     tool_result_msgs       = []
     _actual_space_list     = []  # Step2 common_space 실제 조회 결과 저장
+    policy_matches = []
+    policy_requested = False
 
     for tc in tool_calls:
         tool_name = tc.function.name
@@ -1653,12 +1606,15 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
 
         # ── RAG 검색 — Python 내부 처리 (Spring 호출 없음) ───────────────────
         if tool_name == "rag_search":
-            rag_result = execute_rag_search(tool_args.get("query", ""))
-            result = {"success": True, "data": rag_result.get("results", []), "rag": True}
-            if not rag_result.get("found"):
-                result["message"] = "관련 문서를 찾지 못했습니다."
+            policy_requested = True
+            found = retrieve_policy(str(tool_args.get("query") or prompt))
+            policy_matches.extend(found)
+            context_docs = policy_tool_context(found)
+            all_context.extend(context_docs)
+            tool_result_msgs.append({"tool_call_id": tc.id, "role": "tool", "content": "\n".join(context_docs)})
+            continue
 
-        elif tool_name in AUTH_REQUIRED_TOOLS and not user_id:
+        if tool_name in AUTH_REQUIRED_TOOLS and not user_id:
             # 비로그인 → 즉시 명시적 응답 반환 (LLM에 넘기지 않음)
             logger.warning("[ToolOrchestrator] %s 호출됐으나 user_id=None → 로그인 안내", tool_name)
             return AiResponse(
@@ -1947,6 +1903,10 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     elif not clean_answer:
         clean_answer = "죄송합니다, 답변을 생성하지 못했습니다."
     resp_metadata = {"tools": [tc.function.name for tc in tool_calls], "model": used_model3}
+    if policy_requested:
+        resp_metadata.update(policy_metadata(policy_matches))
+        if not policy_matches:
+            clean_answer = f"{NO_POLICY_EVIDENCE}\n\n{clean_answer}"
     if buttons:
         resp_metadata["action_buttons"] = buttons
 

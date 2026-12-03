@@ -5,6 +5,7 @@ from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.rag.retriever import retrieve_context
 from app.services.rag.generator import generate_answer
+from app.services.rag.policy_search import policy_answer, policy_query, retrieve_policy
 from app.services.recommendation.contract_recommend import recommend_contract_rooms
 from app.services.recommendation.room_recommend import recommend_rooms
 from app.services.recommendation.common_space_recommend import recommend_common_space
@@ -25,8 +26,10 @@ class IntentRouter:
         logger.warning(f"[IntentRouter] intent={intent}, items_count={len(items) if isinstance(items, list) else 'N/A'}")
 
         # ── RAG 기반 QA ──────────────────────────────────────────────
-        if intent in {"GENERAL_QA", "AI_AGENT_CHATBOT", "VOICE_CHATBOT",
-                      "COMMUNITY_CONTENT_SEARCH", "AI_AGENT_RAG_SEARCH"}:
+        if intent == "AI_AGENT_RAG_SEARCH":
+            return policy_answer(retrieve_policy(policy_query(req)))
+
+        if intent in {"GENERAL_QA", "AI_AGENT_CHATBOT", "VOICE_CHATBOT", "COMMUNITY_CONTENT_SEARCH"}:
             docs   = retrieve_context(req)
             answer = generate_answer(req, docs)
             return AiResponse(answer=answer, confidence=_conf_docs(docs), metadata={"docs": len(docs)})

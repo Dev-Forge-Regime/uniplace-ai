@@ -2,32 +2,31 @@ import hashlib
 import json
 import logging
 from contextlib import closing
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
 from app.config.settings import settings
-from app.schemas.ai_request import AiRequest
 from app.services.rag.policy_access import allowed_policy_audiences, can_read_policy_file
+from app.services.rag.policy_document import PolicyExcerpt
 
 _embedding_model = None
 
 logger = logging.getLogger(__name__)
 
 
-def search_vectors(req: AiRequest) -> list[str]:
-    # ── 문제1 수정: query와 prompt 둘 다 사용 ──────────────────────────────
-    query = _build_query(req)
+def search_policy_vectors(query: str) -> list[PolicyExcerpt]:
     if not query:
         return []
 
     if not settings.milvus_uri or not settings.milvus_collection:
         return []
 
-    vector = _embed_query(query)
-    if not vector:
-        return []
-
     try:
+        vector = _embed_query(query)
+        if not vector:
+            return []
+
         from pymilvus import MilvusClient  # type: ignore
 
         with closing(MilvusClient(
@@ -45,7 +44,7 @@ def search_vectors(req: AiRequest) -> list[str]:
                 data=[vector],
                 limit=max(1, settings.top_k),
                 filter=f"policy_audience in {json.dumps(allowed_policy_audiences())}",
-                output_fields=["text", "policy_path", "policy_revision"],
+                output_fields=["text", "policy_path", "policy_revision", "title", "version"],
                 search_params={"metric_type": "COSINE", "params": {"nprobe": 10}},
                 consistency_level="Strong",
             )
@@ -53,7 +52,7 @@ def search_vectors(req: AiRequest) -> list[str]:
         logger.warning("Milvus search failed: %s", exc.__class__.__name__)
         return []
 
-    return _extract_texts(results, threshold=settings.similarity_threshold)
+    return _extract_policy_excerpts(results, threshold=settings.similarity_threshold)
 
 
 def embed_text(text: str) -> list[float]:
@@ -61,17 +60,6 @@ def embed_text(text: str) -> list[float]:
     if not normalized:
         return []
     return _embed_query(normalized)
-
-
-def _build_query(req: AiRequest) -> str:
-    # ── 문제1 수정: prompt와 query(slots) 모두 활용 ────────────────────────
-    prompt = (req.prompt or "").strip()
-    query = str(req.get_slot("query") or "").strip()   # ← query 슬롯 추가
-    topic = str(req.get_slot("topic") or "").strip()
-    keyword = str(req.get_slot("keyword") or "").strip()
-    # prompt 또는 query 중 있는 것 사용 (중복 제거)
-    text = query if query and not prompt else prompt
-    return " ".join(part for part in (text, topic, keyword) if part).strip()
 
 
 def _embed_query(text: str) -> list[float]:
@@ -136,7 +124,7 @@ def _embed_with_watsonx(text: str) -> list[float]:
     return []
 
 
-def _extract_texts(results: Any, threshold: float) -> list[str]:
+def _extract_policy_excerpts(results: Any, threshold: float) -> list[PolicyExcerpt]:
     if not isinstance(results, list) or not results:
         return []
 
@@ -144,39 +132,54 @@ def _extract_texts(results: Any, threshold: float) -> list[str]:
     if not isinstance(first, list):
         return []
 
-    docs: list[str] = []
+    docs: list[PolicyExcerpt] = []
     root = Path(settings.rag_source_dir)
-    revisions: dict[Path, str | None] = {}
+    sources: dict[Path, tuple[str, str | None] | None] = {}
+    seen_files: set[Path] = set()
     for hit in first:
         if not isinstance(hit, dict):
             continue
 
-        score = _to_float(hit.get("distance") or hit.get("score"))
-        if score is not None and score < threshold:
+        score = _to_float(hit.get("distance", hit.get("score")))
+        if score is None or not isfinite(score) or score < threshold:
             continue
 
         row = hit.get("entity")
         if not isinstance(row, dict) or not isinstance(row.get("policy_path"), str):
             continue
-        path = root / row["policy_path"]
-        if path not in revisions:
-            revisions[path] = _current_policy_revision(path, root)
-        revision = revisions[path]
-        if not revision or row.get("policy_revision") != revision:
+        relative = Path(row["policy_path"])
+        if relative.is_absolute() or ".." in relative.parts:
             continue
-        text = row.get("text")
+        path = root / relative
+        if path not in sources:
+            sources[path] = _current_policy_source(path, root)
+        source = sources[path]
+        if source is None or row.get("policy_revision") != source[0] or path in seen_files:
+            continue
+        revision, file_text = source
+        text = file_text if file_text is not None else row.get("text")
         if not isinstance(text, str):
             continue
-        text = text.strip()
-        if text and text not in docs:
-            docs.append(text)
+        if text := text.strip():
+            if file_text is not None:
+                seen_files.add(path)
+            title = row.get("title")
+            version = row.get("version")
+            docs.append(PolicyExcerpt(
+                text=text,
+                path=relative.as_posix(),
+                title=title.strip() if isinstance(title, str) and title.strip() else path.stem,
+                version=version.strip() if isinstance(version, str) and version.strip() else revision[:12],
+            ))
     return docs
 
 
-def _current_policy_revision(path: Path, root: Path) -> str | None:
+def _current_policy_source(path: Path, root: Path) -> tuple[str, str | None] | None:
     try:
         if can_read_policy_file(path, root):
-            return hashlib.sha256(path.read_bytes()).hexdigest()
+            raw = path.read_bytes()
+            text = raw.decode("utf-8") if path.suffix.lower() in {".txt", ".md"} else None
+            return hashlib.sha256(raw).hexdigest(), text
     except (OSError, ValueError):
         return None
     return None
