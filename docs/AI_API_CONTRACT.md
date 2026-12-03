@@ -46,6 +46,22 @@ The building, review, tour, company and account lookups format the records suppl
 without a model call. For `MY_TOUR`, Spring sends only the matching records or the instructions
 for a lookup. It keeps the lookup phone number and password on the Spring side.
 
+### Contract renewal room recommendations
+
+The active contract card in **My room** sends `roomId` to Spring's `POST /ai/contract/recommend`.
+Spring reads active contracts for the authenticated account using the Seoul date. An active
+contract for the selected room supplies the defaults, with the most recent active contract as
+the fallback. Spring ranks currently available rooms by distance from the reference rent before
+applying the three-room limit. It excludes the current room and uses a range of up to 200,000 KRW
+above or below a known reference rent. Without a reference rent, the response leaves the
+difference empty.
+
+FastAPI reads the supplied candidates in both legacy modes without a prompt or a model. It
+returns `metadata.recommendations` with `room_id`, `building_id`, `name`, `rent_price`, and
+`rent_difference`. Spring preserves `message` and `confidence` and exposes the list as
+`recommendations`. A result with no suitable rooms has an empty list. Zero rent is a known
+amount, and rent values can use all 12 whole-won digits stored by the application.
+
 ### Structured common-space recommendations
 
 Spring sends the authenticated tenant's building and the available fixed booking slots for the requested day
