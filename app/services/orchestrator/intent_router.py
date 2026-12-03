@@ -23,7 +23,7 @@ class IntentRouter:
     def route(self, req: AiRequest, *, structured: bool = False) -> AiResponse:
         intent = req.intent
         items  = req.get_slot("items")
-        logger.warning(f"[IntentRouter] intent={intent}, items_count={len(items) if isinstance(items, list) else 'N/A'}")
+        logger.info("[IntentRouter] structured=%s items_count=%d", structured, len(items) if isinstance(items, list) else 0)
 
         # ── RAG 기반 QA ──────────────────────────────────────────────
         if intent == "AI_AGENT_RAG_SEARCH":

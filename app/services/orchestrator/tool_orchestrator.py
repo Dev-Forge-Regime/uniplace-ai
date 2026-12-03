@@ -26,7 +26,7 @@ from app.integrations.chat_model_client import (
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.tools.db_schema import DB_SCHEMA
-from app.services.tools.tool_definitions import TOOL_DEFINITIONS, AUTH_REQUIRED_TOOLS
+from app.services.tools.tool_definitions import TOOL_DEFINITIONS, AUTH_REQUIRED_TOOLS, tool_log_name
 from app.services.tools.tool_executor import execute_tool
 from app.services.tools.tool_result_formatter import format_tool_result
 from app.services.rag.policy_search import (
@@ -669,15 +669,13 @@ def run_tool_orchestrator(req: AiRequest) -> AiResponse:
                    or (slots.get("slots") or {}).get("userId")
                    or (slots.get("slots") or {}).get("user_id"))
     provider = (settings.llm_provider or "groq").lower()
-    logger.info("[ToolOrchestrator] request user_id=%s slots_userId=%s",
-                user_id, (req.slots or {}).get("userId", "MISSING"))
     try:
         with chat_model_session() as session:
             response = _run(prompt, req.get_history(), user_id, provider)
             response.metadata.update(model_failure_metadata(session.failure))
             return response
     except Exception as e:
-        logger.error("[ToolOrchestrator] 처리 실패: %s", e, exc_info=True)
+        logger.error("[ToolOrchestrator] Request failed type=%s", type(e).__name__)
         return AiResponse(
             answer="죄송합니다, 일시적인 오류가 발생했습니다. 잠시 후 다시 시도해주세요.",
             confidence=0.0,
@@ -694,12 +692,11 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
     _reserve_keywords = ["예약", "신청", "쓰고 싶", "이용하고 싶", "빌리고", "사용하고 싶"]
     _is_reserve = any(kw in prompt for kw in _reserve_keywords)
 
-    logger.info("[_force_space_query] user_id=%s is_reserve=%s", user_id, _is_reserve)
+    logger.info("[_force_space_query] reserve=%s", _is_reserve)
     _s1 = execute_tool("query_my_data", {
         "sql": f"SELECT b.building_id, b.building_nm FROM contract c JOIN rooms r ON c.room_id=r.room_id JOIN building b ON r.building_id=b.building_id WHERE c.user_id='{user_id}' AND c.contract_st='active' LIMIT 1",
         "description": "계약 빌딩 조회"
     }, user_id)
-    logger.info("[_force_space_query] s1_result=%s", _s1)
     _s1_data = (_s1 or {}).get("data") or []
     if not _s1_data:
         _s1_err = (_s1 or {}).get('error', '')
@@ -766,7 +763,7 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
         "description": "공용공간 목록 조회"
     }, user_id)
     _s2_data = (_s2 or {}).get("data") or []
-    logger.info("[ToolOrchestrator] _force_space_query building=%s spaces=%d건", _building_nm, len(_s2_data))
+    logger.info("[ToolOrchestrator] Space query rows=%d", len(_s2_data))
     if not _s2_data:
         return AiResponse(answer=f"{_building_nm} 건물에 등록된 공용공간이 없습니다.", confidence=0.90)
 
@@ -849,11 +846,9 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
             _prompt_tokens.append(_n)
 
         _space_scores: dict[str, int] = {}
-        _space_hit: dict[str, tuple[str, str]] = {}
         for _sp in _s2_data:
             _sid = str(_sp.get("space_id"))
             _best_score = 0
-            _best_pair: tuple[str, str] | None = None
             for _tok in _prompt_tokens:
                 for _alias in _space_aliases_by_id.get(_sid, set()):
                     if len(_alias) < 2:
@@ -861,10 +856,8 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
                     _score = int(_difflib.SequenceMatcher(None, _tok, _alias).ratio() * 100)
                     if _score > _best_score:
                         _best_score = _score
-                        _best_pair = (_tok, _alias)
-            if _best_score > 0 and _best_pair:
+            if _best_score > 0:
                 _space_scores[_sid] = _best_score
-                _space_hit[_sid] = _best_pair
 
         if _space_scores:
             _ranked = sorted(
@@ -884,15 +877,7 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
             # 실무 기준: 84 이상이면 채택, 단 2순위와 4점 이내면 모호로 재질문
             if _top_score >= 84 and (_second_score == 0 or (_top_score - _second_score) >= 4):
                 _matched_spaces = [_top]
-                _tok, _alias = _space_hit.get(_top_sid, ("", ""))
-                logger.info(
-                    "[_force_space_query] fuzzy 매칭 채택 building=%s space=%s score=%d token=%s alias=%s",
-                    _building_nm,
-                    _top.get("space_nm", ""),
-                    _top_score,
-                    _tok,
-                    _alias,
-                )
+                logger.info("[_force_space_query] Fuzzy match score=%d", _top_score)
             elif _top_score >= 80:
                 _cands = _ranked[:2]
                 _cand_names = [str(_c.get("space_nm", "")) for _c in _cands if _c.get("space_nm")]
@@ -906,13 +891,7 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
                 )
 
     if _matched_spaces:
-        logger.info(
-            "[_force_space_query] 공간명 매칭 적용 building=%s matched=%d/%d prompt=%s",
-            _building_nm,
-            len(_matched_spaces),
-            len(_s2_data),
-            prompt,
-        )
+        logger.info("[_force_space_query] Matched spaces=%d/%d", len(_matched_spaces), len(_s2_data))
         _s2_data = _matched_spaces
 
     # 날짜 계산
@@ -986,7 +965,6 @@ def _force_popular_goods_query(user_id: str) -> "AiResponse":
     Step1 - 내 구매 이력(집계)
     Step2 - admin SQL로 전체 인기 품목 (user_id 조건 없이)
     """
-    logger.info("[_force_popular_goods_query] user_id=%s", user_id)
 
     # Step1: 내 구매 이력 집계
     my_result = execute_tool("query_my_data", {
@@ -1236,7 +1214,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         if _time_match:
             _hour = int(_time_match.group(1))
             if _hour not in (10, 14, 16):
-                logger.info("[ToolOrchestrator] 투어 시간 유효성 실패 hour=%d → 재선택 유도", _hour)
+                logger.info("[ToolOrchestrator] Invalid tour time")
                 return AiResponse(
                     answer="투어 예약 가능 시간은 10:00, 14:00, 16:00 중 하나입니다. 어떤 시간을 선택하시겠어요?",
                     confidence=1.0,
@@ -1609,8 +1587,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         except json.JSONDecodeError:
             tool_args = {}
 
-        logger.info("[ToolOrchestrator] Step2 tool=%s desc=%s",
-                    tool_name, tool_args.get("description", tool_args.get("sql", ""))[:100])
+        logged_tool = tool_log_name(tool_name)
 
         # ── RAG 검색 — Python 내부 처리 (Spring 호출 없음) ───────────────────
         if tool_name == "rag_search":
@@ -1625,7 +1602,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
 
         if tool_name in AUTH_REQUIRED_TOOLS and not user_id:
             # 비로그인 → 즉시 명시적 응답 반환 (LLM에 넘기지 않음)
-            logger.warning("[ToolOrchestrator] %s 호출됐으나 user_id=None → 로그인 안내", tool_name)
+            logger.warning("[ToolOrchestrator] Tool requires login tool=%s", logged_tool)
             return AiResponse(
                 answer="로그인 후 이용 가능한 기능입니다. 로그인하시면 계약 정보, 공용공간 예약 등 개인화된 서비스를 이용하실 수 있습니다.",
                 confidence=0.95,
@@ -1643,8 +1620,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
 
         # ★ Step2 결과 상세 로그 — 실패 원인 파악용
         if not result.get("success"):
-            logger.error("[ToolOrchestrator] Step2 FAILED tool=%s error=%s",
-                         tool_name, result.get("error"))
+            logger.error("[ToolOrchestrator] Tool execution failed tool=%s", logged_tool)
             # AUTH_REQUIRED: 로그인은 됐으나 권한 없음 (서버측 거부)
             if result.get("error") == "AUTH_REQUIRED":
                 return AiResponse(
@@ -1661,16 +1637,11 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
             }
         else:
             logger.info("[ToolOrchestrator] Step2 OK tool=%s rows=%d",
-                        tool_name, len(result.get("data") or []))
-            # query_my_data 결과 로그
+                        logged_tool, len(result.get("data") or []))
             if tool_name == "query_my_data":
-                logger.info("[ToolOrchestrator] query_my_data rows=%d user_id=%s",
-                            len(result.get("data") or []), user_id)
                 # 룸서비스 추천 요청 → 이력 있든 없든 Python이 직접 처리 (LLM 요약 방지)
                 _rs_sql = str(tool_args.get("sql", "")).lower()
                 _is_rs_sql = ("order_items" in _rs_sql or "product" in _rs_sql or "payment" in _rs_sql or "service_goods" in _rs_sql)
-                logger.info("[ToolOrchestrator] rs_check: is_rs_sql=%s rows=%d sql_preview=%s",
-                            _is_rs_sql, len(result.get("data") or []), _rs_sql[:80])
                 if (_is_rs_sql and _is_roomservice_recommend(prompt)):
                     logger.info("[ToolOrchestrator] 룸서비스 추천 → _force_popular_goods_query 즉시 반환")
                     return _force_popular_goods_query(user_id)
@@ -1787,8 +1758,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         return _force_space_query(user_id, prompt)
 
     if anti_hallucination_parts:
-        logger.info("[ToolOrchestrator] hallucination 방지 context 주입: spaces=%s",
-                    [r.get("space_nm") for r in _actual_space_list])
+        logger.info("[ToolOrchestrator] Added availability context spaces=%d", len(_actual_space_list))
         tool_result_msgs.append({
             "role": "user",
             "content": " ".join(anti_hallucination_parts),
@@ -1874,7 +1844,6 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     if not answer or _is_tool_call_json(answer):
         answer = "죄송합니다, 답변을 생성하지 못했습니다. 다시 질문해 주세요."
 
-    logger.info("[ToolOrchestrator] Step3 raw_answer=%s", repr(answer[:300]))
     # __BUTTONS__ 없이 이모지 링크텍스트만 있는 경우 강제 정규화
     # 예: "🛒 룸서비스 바로가기" → __BUTTONS__[{"label":"룸서비스 바로가기","url":"/me?tab=roomservice","icon":"🛒"}]
     _EMOJI_BTN_MAP = [
@@ -1904,7 +1873,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
                 )
         if _injected:
             answer = _clean.strip() + "\n__BUTTONS__[" + ",".join(_injected) + "]"
-            logger.info("[ToolOrchestrator] 이모지 버튼 강제 정규화: %s", _injected)
+            logger.info("[ToolOrchestrator] Normalized a legacy action button")
     clean_answer, buttons = _extract_buttons(answer)
     # 버튼만 있고 텍스트 없는 경우 기본 안내 문구 생성
     if not clean_answer and buttons:
@@ -1959,8 +1928,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
             resp_metadata["building_id"] = _tour_building_id
             if _tour_room_id:
                 resp_metadata["room_id"] = _tour_room_id
-            logger.info("[ToolOrchestrator] tour_reserve 메타데이터 주입 building_id=%s room_id=%s",
-                        _tour_building_id, _tour_room_id)
+            logger.info("[ToolOrchestrator] Attached tour reservation metadata")
         # 버튼이 없으면 기본 투어 예약 버튼 추가
         if not buttons:
             resp_metadata["action_buttons"] = [

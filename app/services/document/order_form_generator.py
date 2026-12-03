@@ -104,7 +104,7 @@ LIMIT 500""".strip()
     wb.save(save_path)
 
     file_size = save_path.stat().st_size if save_path.exists() else 0
-    logger.info("[BillingReport] 파일 저장 완료: %s (%d bytes)", save_path, file_size)
+    logger.info("[BillingReport] Workbook saved bytes=%d", file_size)
     if file_size == 0:
         raise RuntimeError(f"저장된 파일 크기가 0입니다: {save_path}")
 
@@ -334,8 +334,6 @@ def _billing_file_name(month: str, building_nm: str | None, user_id: str) -> str
 def create_order_form_from_suggestion(
     req: AiRequest, *, request_path: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    logger.info("[OrderForm] slots keys: %s", list((req.slots or {}).keys()))
-    logger.info("[OrderForm] approved=%s", req.get_slot("approved"))
     logger.info("[OrderForm] approved_items count=%s", len(req.get_slot("approved_items") or req.get_slot("approvedItems") or []))
     logger.info("[OrderForm] items count=%s", len(req.get_slot("items") or []))
 
@@ -400,7 +398,7 @@ def _upload_order_form(output_path: Path, building_id: int | None) -> dict[str, 
             file_parent_id=building_id if building_id is not None else 0,
         )
     except Exception as upload_err:
-        logger.warning("[OrderForm] 파일 업로드 실패 (로컬 파일 유지): %s", upload_err)
+        logger.warning("[OrderForm] Upload failed, local file retained type=%s", type(upload_err).__name__)
         return {}
 
 

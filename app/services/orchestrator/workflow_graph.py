@@ -67,10 +67,9 @@ class WorkflowGraph:
 
         # 챗봇 계열 → tool_orchestrator로 직접 처리 (1-step)
         if intent in _TOOL_ORCHESTRATOR_INTENTS:
-            logger.info("[WorkflowGraph] tool_orchestrator 처리: intent=%s user_id=%s",
-                        intent, req.user_id)
+            logger.info("[WorkflowGraph] tool_orchestrator 처리: intent=%s", intent)
             return run_tool_orchestrator(req)
 
         # 관리자용 분석 기능 등 → 기존 IntentRouter 유지
-        logger.info("[WorkflowGraph] IntentRouter 처리: intent=%s", intent)
+        logger.info("[WorkflowGraph] IntentRouter 호출")
         return self.router.route(req)

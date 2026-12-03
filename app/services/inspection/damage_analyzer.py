@@ -235,7 +235,6 @@ severity 기준:
             .get("parts", [{}])[0]
             .get("text", "")
         )
-        logger.info(f"[DAMAGE_ANALYZER] Gemini 응답: {raw_text[:200]}")
 
         # ── JSON 파싱 ─────────────────────────────────────────────────────────
         # Gemini가 가끔 ```json ... ``` 형식으로 감싸서 반환하는 경우 처리
@@ -272,7 +271,7 @@ severity 기준:
         )
 
     except json.JSONDecodeError as e:
-        logger.error(f"[DAMAGE_ANALYZER] JSON 파싱 실패: {e}")
+        logger.error("[DAMAGE_ANALYZER] Invalid model result type=%s", type(e).__name__)
         return DamageAnalysisResult(
             ai_summary="AI 응답 파싱에 실패했습니다.",
             raw_response=raw_text,
@@ -284,10 +283,10 @@ severity 기준:
             return DamageAnalysisResult(
                 ai_summary="API 요청 한도(Rate Limit)를 초과했습니다. 잠시 후 다시 시도해주세요."
             )
-        logger.error(f"[DAMAGE_ANALYZER] Gemini HTTP 오류: {e}", exc_info=True)
+        logger.error("[DAMAGE_ANALYZER] Gemini HTTP error type=%s", type(e).__name__)
         return DamageAnalysisResult(ai_summary=f"AI 분석 중 HTTP 오류가 발생했습니다: {e.response.status_code}")
     except Exception as e:
-        logger.error(f"[DAMAGE_ANALYZER] Gemini 호출 실패: {e}", exc_info=True)
+        logger.error("[DAMAGE_ANALYZER] Gemini request failed type=%s", type(e).__name__)
         return DamageAnalysisResult(ai_summary=f"AI 분석 중 오류가 발생했습니다: {type(e).__name__}")
 
 

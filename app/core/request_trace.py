@@ -7,6 +7,7 @@ from typing import Callable, ParamSpec, TypeVar
 from uuid import uuid4
 
 from starlette.datastructures import Headers, MutableHeaders
+from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 REQUEST_ID_HEADER = "X-Request-ID"
@@ -23,6 +24,12 @@ class _ModelTiming:
 
 
 _model_timing: ContextVar[_ModelTiming | None] = ContextVar("model_timing", default=None)
+_request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
+
+
+def request_id_headers() -> dict[str, str]:
+    request_id = _request_id.get()
+    return {REQUEST_ID_HEADER: request_id} if request_id else {}
 
 
 def time_model_call(call: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
@@ -52,24 +59,34 @@ class RequestTraceMiddleware:
         scope.setdefault("state", {})["request_id"] = request_id
         timing = _ModelTiming()
         context = _model_timing.set(timing)
+        request_context = _request_id.set(request_id)
         started = perf_counter()
         status = 500
+        response_started = False
+        error_type = "-"
 
         async def traced_send(message: Message) -> None:
-            nonlocal status
+            nonlocal status, response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 status = message["status"]
                 MutableHeaders(scope=message)[REQUEST_ID_HEADER] = request_id
             await send(message)
 
         try:
             await self.app(scope, receive, traced_send)
+        except Exception as exc:
+            error_type = type(exc).__name__
+            if response_started:
+                raise RuntimeError("AI response stream failed") from None
+            await PlainTextResponse("Internal Server Error", status_code=500)(scope, receive, traced_send)
         finally:
             elapsed = perf_counter() - started
             _model_timing.reset(context)
+            _request_id.reset(request_context)
             logger.info(
                 "ai_request request_id=%s method=%s route=%s status=%s elapsed_ms=%.1f model_ms=%.1f "
-                "non_model_ms=%.1f model_calls=%d",
+                "non_model_ms=%.1f model_calls=%d error_type=%s",
                 request_id, scope["method"], getattr(scope.get("route"), "path", "-"), status, elapsed * 1000,
-                timing.seconds * 1000, max(0, elapsed - timing.seconds) * 1000, timing.calls,
+                timing.seconds * 1000, max(0, elapsed - timing.seconds) * 1000, timing.calls, error_type,
             )

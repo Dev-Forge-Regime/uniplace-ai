@@ -137,7 +137,6 @@ def _community_rows(tool: str, args: dict) -> list[dict]:
     """Community posts from Spring's public reads (AiPublicReads); the AI does not open MySQL itself."""
     result = execute_tool(tool, args)
     if not result.get("success"):
-        print("community search error:", result.get("error"))
         return []
     return result.get("data") or []
 

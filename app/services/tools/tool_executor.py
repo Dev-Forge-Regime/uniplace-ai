@@ -8,6 +8,8 @@ from typing import Any
 import httpx
 
 from app.config.settings import settings
+from app.core.request_trace import REQUEST_ID_HEADER, request_id_headers
+from app.services.tools.tool_definitions import tool_log_name
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,9 @@ def execute_tool(tool_name: str, tool_args: dict, user_id: str | None = None) ->
     base_url = settings.spring_base_url
     internal_token = (settings.ai_internal_token or "").strip()
     url = f"{base_url}/api/v1/ai/tools/execute"
+    log_name = tool_log_name(tool_name)
+    trace = request_id_headers()
+    request_id = trace.get(REQUEST_ID_HEADER, "-")
 
     if not internal_token:
         logger.error("[ToolExecutor] missing AI internal token")
@@ -46,6 +51,7 @@ def execute_tool(tool_name: str, tool_args: dict, user_id: str | None = None) ->
                 headers={
                     "Content-Type": "application/json; charset=utf-8",
                     "X-Internal-Token": internal_token,
+                    **trace,
                 },
             )
 
@@ -55,21 +61,19 @@ def execute_tool(tool_name: str, tool_args: dict, user_id: str | None = None) ->
             resp.raise_for_status()
             result = resp.json()
             rows = result.get("data") or []
-            logger.info("[ToolExecutor] %s → success=%s rows=%d",
-                        tool_name, result.get("success"), len(rows))
-            if not result.get("success"):
-                logger.error("[ToolExecutor] Spring 응답 실패: %s", result)
+            logger.info("[ToolExecutor] request_id=%s tool=%s success=%s rows=%d",
+                        request_id, log_name, result.get("success") is True, len(rows))
             return result
 
     except httpx.TimeoutException:
-        logger.warning("[ToolExecutor] timeout: tool=%s", tool_name)
+        logger.warning("[ToolExecutor] Timeout request_id=%s tool=%s", request_id, log_name)
         return {"success": False, "error": "도구 실행 시간 초과"}
 
     except httpx.HTTPStatusError as e:
-        logger.warning("[ToolExecutor] HTTP %d: tool=%s body=%s",
-                       e.response.status_code, tool_name, e.response.text[:200])
+        logger.warning("[ToolExecutor] request_id=%s status=%d tool=%s", request_id, e.response.status_code, log_name)
         return {"success": False, "error": f"서버 오류 ({e.response.status_code})"}
 
     except Exception as e:
-        logger.warning("[ToolExecutor] error: tool=%s %s", tool_name, e)
-        return {"success": False, "error": str(e)}
+        logger.warning("[ToolExecutor] Tool request failed request_id=%s tool=%s type=%s",
+                       request_id, log_name, type(e).__name__)
+        return {"success": False, "error": "도구 실행 중 오류가 발생했습니다."}

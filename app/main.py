@@ -5,9 +5,8 @@ import sys
 import threading
 from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
 
 from app.api.v1.router import router as api_v1_router
 from app.config.settings import settings
@@ -25,6 +24,10 @@ logging.basicConfig(
     force=True,
 )
 logger = logging.getLogger(__name__)
+for transport_logger in ("httpx", "httpcore", "openai"):
+    logging.getLogger(transport_logger).setLevel(logging.WARNING)
+# The request trace records matched routes without URL parameters or query strings.
+logging.getLogger("uvicorn.access").disabled = True
 
 
 def _run_startup_warmup_tasks() -> None:
@@ -37,7 +40,7 @@ def _run_startup_warmup_tasks() -> None:
         embed_text("warmup")
         logger.info("[Warmup] embedding model warmup finished")
     except Exception as e:
-        logger.warning("[Warmup] embedding model warmup failed (ignored): %s", e)
+        logger.warning("[Warmup] Embedding warmup failed type=%s", type(e).__name__)
 
     # RAG 인덱싱
     try:
@@ -49,7 +52,7 @@ def _run_startup_warmup_tasks() -> None:
             result.get("indexed"),
         )
     except Exception as e:
-        logger.warning("[RAG] reindex failed (ignored): %s", e)
+        logger.warning("[RAG] Reindex failed type=%s", type(e).__name__)
 
     # 건물/상품/공용공간 alias 캐시 초기화 (Spring 연결 필요 — 실패해도 무시)
     try:
@@ -57,7 +60,7 @@ def _run_startup_warmup_tasks() -> None:
         start_refresh_daemon(interval_sec=600)  # 10분마다 갱신
         logger.info("[Startup] alias_registry initialized")
     except Exception as e:
-        logger.debug("[Startup] alias_registry init failed (ignored): %s", e)
+        logger.debug("[Startup] Alias registry initialization failed type=%s", type(e).__name__)
 
 
 @asynccontextmanager
@@ -96,16 +99,10 @@ app.add_middleware(
     expose_headers=[REQUEST_ID_HEADER],
     allow_credentials=True,
 )
-app.add_middleware(RequestTraceMiddleware)
 app.add_middleware(PolicyAccessMiddleware)
+app.add_middleware(RequestTraceMiddleware)
 
 app.include_router(api_v1_router)
-
-
-@app.exception_handler(Exception)
-async def unexpected_error(request: Request, exc: Exception) -> PlainTextResponse:
-    request_id = request.state.request_id
-    return PlainTextResponse("Internal Server Error", status_code=500, headers={REQUEST_ID_HEADER: request_id})
 
 
 @app.get("/health")

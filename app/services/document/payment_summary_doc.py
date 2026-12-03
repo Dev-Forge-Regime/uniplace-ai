@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -16,6 +17,9 @@ from app.services.actions.event_sink import publish_action_event
 from app.services.document.backend_file_uploader import upload_generated_file
 from app.services.document.draft_writer import write_document_draft
 from app.services.document.payment_excel_loader import load_payment_slots_from_excel
+
+
+logger = logging.getLogger(__name__)
 
 
 def make_payment_summary(req: AiRequest, *, enrich_from_excel: bool = True) -> tuple[str, dict]:
@@ -53,9 +57,8 @@ def make_payment_summary(req: AiRequest, *, enrich_from_excel: bool = True) -> t
         payload["xlsx_file_name"] = xlsx_fname
         payload["download_url"] = uploaded["download_url"]
         payload["view_url"] = uploaded["view_url"]
-    except Exception as _e:
-        import logging
-        logging.getLogger(__name__).warning("xlsx 생성 실패: %s", _e)
+    except Exception as exc:
+        logger.warning("Payment summary export failed type=%s", type(exc).__name__)
         xlsx_fname = None
 
     draft_path = write_document_draft("payment_summary_document", payload=payload, user_id=req.user_id)

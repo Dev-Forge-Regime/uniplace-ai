@@ -33,7 +33,7 @@ def publish_action_event(event_type: str, payload: dict[str, Any]) -> dict[str, 
         logger.warning("Action event HTTPError: %s", exc.code)
         return {"status": "failed", "http_status": int(exc.code)}
     except URLError as exc:
-        logger.warning("Action event URLError: %s", exc.reason)
+        logger.warning("Action event transport failure type=%s", type(exc).__name__)
         return {"status": "failed", "reason": exc.reason.__class__.__name__ if hasattr(exc, "reason") else "URLError"}
     except Exception as exc:
         logger.warning("Action event failed: %s", exc.__class__.__name__)

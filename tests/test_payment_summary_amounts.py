@@ -51,11 +51,14 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
 
     def test_legacy_amount_keeps_zero_and_leaves_captured_amount_unknown(self):
         with (
-            patch.object(payment_summary_doc, "_write_summary_xlsx", side_effect=OSError),
+            patch.object(payment_summary_doc, "_write_summary_xlsx", side_effect=OSError("synthetic-private-file.xlsx")),
             patch.object(payment_summary_doc, "write_document_draft", return_value="draft.json"),
             patch.object(payment_summary_doc, "publish_action_event", return_value="published"),
+            self.assertLogs(payment_summary_doc.__name__, level="INFO") as logs,
         ):
             response = self.client.post(self.path, json={"userId": "tenant", "totalPrice": 0})
         self.assertEqual(response.status_code, 200)
         self.assertIn("요청 금액: 0원 | 실결제금액: -", response.json()["answer"])
         self.assertIsNone(response.json()["metadata"]["payment_amounts"]["captured"])
+        self.assertIn("Payment summary export failed type=OSError", logs.output[0])
+        self.assertNotIn("synthetic-private-file.xlsx", logs.output[0])

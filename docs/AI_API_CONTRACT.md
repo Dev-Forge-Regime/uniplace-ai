@@ -263,12 +263,16 @@ takes an `ai_ref` input. For a private AI repository, configure a read-only repo
 
 Spring and FastAPI return `X-Request-ID` in HTTP responses. They accept a single ID of up to 64 ASCII letters,
 digits, underscores, or hyphens. Each generates a UUID when the header is absent, invalid, or repeated.
-Spring forwards the resolved ID to FastAPI on its shared HTTP client.
+Spring forwards the resolved ID to FastAPI on its shared HTTP client. FastAPI forwards it to Spring
+when executing a tool or uploading a generated document.
 
 The Spring `ai_http` log records the ID, method, status and time until response headers arrive.
 The FastAPI `ai_request` log records the same ID, route template, status, total duration, model call
 count and model duration in milliseconds. `non_model_ms` includes all work outside the timed model calls,
-including any tool or retrieval I/O. These timing logs carry no prompts, query strings, or response bodies.
+including any tool or retrieval I/O. Request and diagnostic logs use route templates, known tool names,
+statuses, counts, and exception types. Keep account IDs, prompts, SQL, returned rows, file names,
+document contents, credentials, and upstream error bodies out of these logs. Unexpected FastAPI errors
+before a response starts return a generic 500 with the same request ID.
 Order-form replay uses the `requestId` field in the JSON body.
 
 ## Data access for generated SQL (FastAPI -> Spring)

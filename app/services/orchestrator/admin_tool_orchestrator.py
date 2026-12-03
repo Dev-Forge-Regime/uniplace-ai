@@ -24,6 +24,7 @@ from app.integrations.chat_model_client import (
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.tools.db_schema import DB_SCHEMA
+from app.services.tools.tool_definitions import tool_log_name
 from app.services.tools.tool_executor import execute_tool
 from app.services.tools.tool_result_formatter import format_tool_result
 from app.services.tools.web_search_tool import (
@@ -757,8 +758,6 @@ def run_admin_tool_orchestrator(req: AiRequest) -> AiResponse:
     admin_id = req.user_id or (req.slots or {}).get("userId") or "unknown"
     provider = (settings.llm_provider or "groq").lower()
 
-    logger.info("[AdminOrchestrator] request admin_id=%s", admin_id)
-
     try:
         slots = req.slots or {}
         with chat_model_session() as session:
@@ -766,7 +765,7 @@ def run_admin_tool_orchestrator(req: AiRequest) -> AiResponse:
             response.metadata.update(model_failure_metadata(session.failure))
             return response
     except Exception as e:
-        logger.error("[AdminOrchestrator] 처리 실패: %s", e, exc_info=True)
+        logger.error("[AdminOrchestrator] 처리 실패: type=%s", type(e).__name__)
         return AiResponse(
             answer="일시적인 오류가 발생했습니다. 잠시 후 다시 시도해주세요.",
             confidence=0.0,
@@ -1312,7 +1311,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                 },
             )
         except Exception as _e:
-            logger.error("[AdminOrchestrator] 빌딩 결제 리포트 실패: %s", _e, exc_info=True)
+            logger.error("[AdminOrchestrator] 빌딩 결제 리포트 실패: type=%s", type(_e).__name__)
             return AiResponse(
                 answer="결제 리포트 생성 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.",
                 confidence=0.0,
@@ -1359,7 +1358,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                 },
             )
         except Exception as _e:
-            logger.error("[AdminOrchestrator] 결제 문서화 실패: %s", _e, exc_info=True)
+            logger.error("[AdminOrchestrator] 결제 문서화 실패: type=%s", type(_e).__name__)
             return AiResponse(
                 answer="결제 문서 생성 중 오류가 발생했습니다. 엑셀 파일이 data/payments/raw 폴더에 있는지 확인해 주세요.",
                 confidence=0.0,
@@ -1391,7 +1390,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         _room_no = _room_no_m.group(1) if _room_no_m else None
 
         if _building_nm and _room_no:
-            logger.info("[AdminOrchestrator] ★ 가격추천 강제처리: building=%s room=%s", _building_nm, _room_no)
+            logger.info("[AdminOrchestrator] 가격추천 강제처리")
             _sql = (
                 f"SELECT r.room_id, r.room_no, r.room_type, r.rent_type, r.room_size, "
                 f"r.rent_price, r.deposit, r.floor, b.building_addr, b.building_nm "
@@ -1405,11 +1404,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                 user_id=admin_id,
             )
             _rows = (_db_result.get("data") or []) if _db_result.get("success") else []
-            logger.info("[AdminOrchestrator] 가격추천 DB조회 결과: rows=%d, room_no=%s, building=%s",
-                        len(_rows), _room_no, _building_nm)
-            if _rows:
-                logger.info("[AdminOrchestrator] 조회된 방: room_id=%s room_no=%s",
-                            _rows[0].get("room_id"), _rows[0].get("room_no"))
+            logger.info("[AdminOrchestrator] 가격추천 DB조회 결과: rows=%d", len(_rows))
 
             # ✅ 방이 없는 경우 — LLM으로 넘기지 않고 즉시 명확한 메시지 반환
             if not _rows:
@@ -1677,7 +1672,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     if all(tc.function.name == "rag_search" for tc in tool_calls):
         return policy_answer(retrieve_policy(prompt))
     logger.info("[AdminOrchestrator] tools=%s model=%s",
-                [tc.function.name for tc in tool_calls], used_model)
+                [tool_log_name(tc.function.name) for tc in tool_calls], used_model)
 
     # ── Step 2: Tool 실행 (최대 3라운드 — query_database → nearby_property_search 연속 지원) ──
     messages.append(choice1.message)
@@ -1702,7 +1697,6 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
             if tool_name == "web_search":
                 query = args.get("query", "")
                 topic = args.get("topic", "general")
-                logger.info("[AdminOrchestrator] web_search query=%s", query)
                 search_result = execute_web_search(query, topic)
                 formatted_text = format_web_search_result(search_result)
                 # 검색 결과가 너무 길면 상위 3개만 사용 (입력 토큰 절약 → 출력 잘림 방지)
@@ -1729,8 +1723,8 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                     args["market_data"] = _market_data
                 if _nearby_request and not args.get("address"):
                     args.update(_nearby_request)
-                logger.info("[AdminOrchestrator] nearby_property_search args_keys=%s market_count=%s",
-                            list(args.keys()), len(_market_data) if _market_data else 0)
+                logger.info("[AdminOrchestrator] nearby_property_search market_count=%d",
+                            len(_market_data) if _market_data else 0)
                 property_result = execute_nearby_property_search(args)
                 formatted_text = format_nearby_property_result(property_result)
                 # ★★★ 핵심: nearby_property_search 결과는 LLM에게 넘기지 않고 즉시 반환
@@ -1749,7 +1743,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                 try:
                     tool_msg = _handle_admin_stats(args, admin_id, tc.id)
                 except Exception as e:
-                    logger.error("[AdminOrchestrator] admin_stats 실행 오류: %s", e)
+                    logger.error("[AdminOrchestrator] admin_stats 실행 오류 type=%s", type(e).__name__)
                     tool_msg = {"role": "tool", "tool_call_id": tc.id,
                                 "content": json.dumps({"success": False, "error": str(e)}, ensure_ascii=False)}
                 messages.append(tool_msg)
@@ -1820,7 +1814,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                         row = rows[0]
                         building_addr = row.get("building_addr") or row.get("addr") or ""
                         if building_addr:
-                            logger.info("[AdminOrchestrator] ★ 가격추천 강제실행: building_addr=%s", building_addr)
+                            logger.info("[AdminOrchestrator] 가격추천 강제실행")
                             rent_price_raw = row.get("rent_price") or 0
                             try:
                                 rent_wan = int(float(rent_price_raw)) // 10000 if int(float(rent_price_raw)) > 1000 else int(float(rent_price_raw))
@@ -1846,7 +1840,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                                 metadata={"tools": all_tool_names, "model": used_model},
                             )
 
-            logger.info("[AdminOrchestrator] round=%d tool=%s", _round, tool_name)
+            logger.info("[AdminOrchestrator] round=%d tool=%s", _round, tool_log_name(tool_name))
 
         # ── 다음 라운드: AI가 또 tool을 호출하는지 확인 ───────────────────────
         resp_next, used_model = _call_with_fallback(endpoint, provider, used_model, {
@@ -1920,7 +1914,8 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         # 다음 라운드 tool_calls 준비
         messages.append(choice_next.message)
         tool_calls = choice_next.message.tool_calls
-        logger.info("[AdminOrchestrator] next round tools=%s", [tc.function.name for tc in tool_calls])
+        logger.info("[AdminOrchestrator] next round tools=%s",
+                    [tool_log_name(tc.function.name) for tc in tool_calls])
 
     # MAX_ROUNDS 초과 시 강제 최종 응답
     resp_final, used_model_f = _call_with_fallback(endpoint, provider, used_model, {
@@ -2125,7 +2120,7 @@ def _extract_room_from_context(all_context: list[str]) -> dict | None:
                 "room_id":       row.get("room_id"),
             }
         except Exception as e:
-            logger.debug("[AdminOrchestrator] _extract_room_from_context parse err: %s", e)
+            logger.debug("[AdminOrchestrator] Room context parsing failed type=%s", type(e).__name__)
     return None
 
 

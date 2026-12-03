@@ -174,7 +174,7 @@ def _fetch_all() -> tuple[list, list, list]:
                     "aliases":     _building_aliases(nm),
                 })
     except Exception as e:
-        logger.debug("[AliasRegistry] 건물 조회 실패: %s", e)
+        logger.debug("[AliasRegistry] 건물 조회 실패 type=%s", type(e).__name__)
 
     # 2) 상품 목록
     try:
@@ -191,7 +191,7 @@ def _fetch_all() -> tuple[list, list, list]:
                     "aliases":  [],   # 상품은 LLM이 직접 처리 — 목록만 제공
                 })
     except Exception as e:
-        logger.debug("[AliasRegistry] 상품 조회 실패: %s", e)
+        logger.debug("[AliasRegistry] 상품 조회 실패 type=%s", type(e).__name__)
 
     # 3) 공용공간 목록 (건물명 포함)
     try:
@@ -215,7 +215,7 @@ def _fetch_all() -> tuple[list, list, list]:
                     "aliases":     _space_aliases(nm),
                 })
     except Exception as e:
-        logger.debug("[AliasRegistry] 공용공간 조회 실패: %s", e)
+        logger.debug("[AliasRegistry] 공용공간 조회 실패 type=%s", type(e).__name__)
 
     return buildings, products, spaces
 
@@ -231,7 +231,7 @@ def refresh() -> None:
         else:
             logger.debug("[AliasRegistry] 조회 결과 전부 빈값 — 캐시 유지")
     except Exception as e:
-        logger.debug("[AliasRegistry] refresh 실패 (캐시 유지): %s", e)
+        logger.debug("[AliasRegistry] refresh 실패 (캐시 유지) type=%s", type(e).__name__)
 
 
 def get_buildings() -> list[dict]:
