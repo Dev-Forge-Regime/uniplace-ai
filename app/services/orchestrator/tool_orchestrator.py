@@ -16,12 +16,13 @@ Groq 429 오류 시 TPD 한도가 별도인 모델로 자동 전환:
 """
 import json
 import logging
-import time as _time
-
-from openai import OpenAI, RateLimitError
+from itertools import count
 
 from app.config.settings import settings
-from app.core.request_trace import time_model_call
+from app.integrations.chat_model_client import (
+    ChatEndpoint, chat_model_session, complete_with_fallback, configured_chat_endpoint,
+    gemini_api_keys, model_failure_metadata,
+)
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.tools.db_schema import DB_SCHEMA
@@ -671,7 +672,10 @@ def run_tool_orchestrator(req: AiRequest) -> AiResponse:
     logger.info("[ToolOrchestrator] request user_id=%s slots_userId=%s",
                 user_id, (req.slots or {}).get("userId", "MISSING"))
     try:
-        return _run(prompt, req.get_history(), user_id, provider)
+        with chat_model_session() as session:
+            response = _run(prompt, req.get_history(), user_id, provider)
+            response.metadata.update(model_failure_metadata(session.failure))
+            return response
     except Exception as e:
         logger.error("[ToolOrchestrator] 처리 실패: %s", e, exc_info=True)
         return AiResponse(
@@ -1286,9 +1290,12 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     if not _contract_apply_mode and _is_rag_query(prompt):
         return policy_answer(retrieve_policy(prompt))
 
-    client = _get_client(provider)
-    if client is None:
-        return AiResponse(answer="AI 서비스 설정이 필요합니다.", confidence=0.0)
+    endpoint = _get_chat_endpoint(provider)
+    if endpoint is None:
+        return AiResponse(
+            answer="AI 서비스 설정이 필요합니다.", confidence=0.0,
+            metadata=model_failure_metadata("not_configured"),
+        )
 
     # ── 계약 신청 모드: room_id 이미 확정됐으면 즉시 버튼 반환 ───────────────
     if _contract_apply_mode:
@@ -1362,7 +1369,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
                         "JSON, 코드블록, __METADATA__ 등 태그를 절대 출력하지 마세요. 순수 한국어 텍스트로만 답변하세요."
                     )
                     _tour_resp, _ = _call_with_fallback(
-                        client, provider,
+                        endpoint, provider,
                         {"groq": settings.groq_model, "openai": settings.openai_model, "gemini": settings.gemini_model}.get(provider, settings.groq_model),
                         dict(temperature=0.1, max_tokens=1024, messages=_tour_messages),
                     )
@@ -1476,7 +1483,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     )
 
     resp1, used_model = _call_with_fallback(
-        client, provider, primary_model,
+        endpoint, provider, primary_model,
         _llm_kwargs,
     )
     if resp1 is None:
@@ -1496,7 +1503,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
                        "같은 모델로 1회 재시도.", used_model)
         # 같은 모델 + 다른 API 키로 1회 재시도 (다른 모델로 넘기지 않음)
         _resp_retry, _used_retry = _call_with_fallback(
-            client, provider, used_model, _llm_kwargs,
+            endpoint, provider, used_model, _llm_kwargs,
         )
         if _resp_retry is not None:
             _choice_retry = _resp_retry.choices[0]
@@ -1538,7 +1545,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
                 # 빈 응답 → 같은 모델로 1회 재시도
                 logger.warning("[ToolOrchestrator] stop + 빈 응답 → 1회 재시도")
                 _resp_retry, _ = _call_with_fallback(
-                    client, provider, used_model, _llm_kwargs,
+                    endpoint, provider, used_model, _llm_kwargs,
                 )
                 if _resp_retry and _resp_retry.choices:
                     _retry_choice = _resp_retry.choices[0]
@@ -1819,7 +1826,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     ]
 
     resp3, used_model3 = _call_with_fallback(
-        client, provider, used_model,   # Step1에서 성공한 모델부터 시작
+        endpoint, provider, used_model,   # Step1에서 성공한 모델부터 시작
         dict(temperature=0.1, max_tokens=4096, messages=final_messages),
     )
 
@@ -1854,7 +1861,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
             + _extra_inst
         )
         resp_fb, _ = _call_with_fallback(
-            client, provider, used_model3,
+            endpoint, provider, used_model3,
             dict(temperature=0.1, max_tokens=4096, messages=fallback_messages),
         )
         if resp_fb:
@@ -1970,78 +1977,14 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
 
 # ── Rate Limit Fallback ────────────────────────────────────────────────────────
 
-def _call_with_fallback(client, provider: str, start_model: str, kwargs: dict):
-    """
-    LLM 호출. 429(Rate Limit) 발생 시 fallback 모델로 순서대로 재시도.
-    Gemini는 429 시 다른 API 키로도 재시도.
-    Returns: (completion_response | None, used_model_name)
-    """
-    # 시도할 모델 목록: 시작 모델 + (groq/gemini면 fallback 목록)
+def _call_with_fallback(endpoint, provider: str, start_model: str, kwargs: dict):
     if provider == "groq":
         candidates = _build_groq_candidates(start_model)
     elif provider == "gemini":
         candidates = _build_gemini_candidates(start_model)
     else:
         candidates = [start_model]
-
-    # Gemini 키 목록 (429 시 다른 키로 재시도)
-    _gemini_keys = _get_gemini_api_keys() if provider == "gemini" else []
-    _tried_key_indices: set[int] = set()
-
-    last_error = None
-    for model in candidates:
-        # Gemini: 현재 client의 키 포함 모든 키로 시도
-        _key_attempts = list(range(len(_gemini_keys))) if _gemini_keys else [None]
-        for _ki in _key_attempts:
-            try:
-                # 다른 키면 client 교체
-                _cur_client = client
-                if _ki is not None and _ki not in _tried_key_indices:
-                    _tried_key_indices.add(_ki)
-                    _cur_client = OpenAI(
-                        api_key=_gemini_keys[_ki],
-                        base_url=settings.gemini_base_url,
-                        timeout=30.0,
-                    )
-                elif _ki is not None:
-                    continue  # 이미 시도한 키 스킵
-
-                logger.info("[ToolOrchestrator] LLM 호출 model=%s key_idx=%s", model, _ki)
-                resp = time_model_call(_cur_client.chat.completions.create, model=model, **kwargs)
-                if model != start_model:
-                    logger.warning("[ToolOrchestrator] fallback 성공: %s → %s", start_model, model)
-                return resp, model
-
-            except RateLimitError as e:
-                logger.warning("[ToolOrchestrator] 429 model=%s key_idx=%s → 다음 키/모델 시도", model, _ki)
-                last_error = e
-                _time.sleep(0.25)
-                continue
-
-            except Exception as e:
-                err_str = str(e)
-                err_l = err_str.lower()
-                # 모델 지원 종료(400) 또는 rate limit 계열이면 다음 모델 시도
-                if "decommissioned" in err_l or "model_not_found" in err_l or "400" in err_l:
-                    logger.warning("[ToolOrchestrator] 모델 사용 불가 model=%s → 다음 모델 시도", model)
-                    last_error = e
-                    break  # 이 모델의 모든 키 시도 종료 → 다음 모델로
-                _transient_tokens = [
-                    "timeout", "timed out", "connection reset", "connection aborted",
-                    "temporarily unavailable", "service unavailable", "overloaded",
-                    "upstream", "bad gateway", "502", "503", "504", "429", "rate limit",
-                ]
-                if any(t in err_l for t in _transient_tokens):
-                    logger.warning("[ToolOrchestrator] 일시 오류 model=%s → 재시도/다음 모델: %s", model, e)
-                    last_error = e
-                    _time.sleep(0.45)
-                    continue
-                logger.warning("[ToolOrchestrator] 오류 model=%s: %s", model, e)
-                last_error = e
-                return None, start_model  # 복구 불가 오류는 즉시 중단
-
-    logger.error("[ToolOrchestrator] 모든 모델/키 실패: %s", last_error)
-    return None, start_model
+    return complete_with_fallback(endpoint, provider, candidates, kwargs)
 
 
 def _build_groq_candidates(primary: str) -> list[str]:
@@ -2076,39 +2019,16 @@ def _build_gemini_candidates(primary: str) -> list[str]:
 
 
 # Gemini API 키 라운드로빈 카운터
-_gemini_key_index = 0
+_gemini_key_index = count()
 
-def _get_gemini_api_keys() -> list[str]:
-    """설정된 Gemini API 키 목록 반환 (비어있는 키 제외)."""
-    keys = [
-        settings.gemini_api_key,
-        settings.gemini_api_key_2,
-        settings.gemini_api_key_3,
-    ]
-    return [k for k in keys if k and k.strip()]
-
-
-def _get_client(provider: str):
-    global _gemini_key_index
-    if provider == "gemini":
-        keys = _get_gemini_api_keys()
-        if not keys:
-            return None
-        # 라운드로빈으로 키 선택
-        key = keys[_gemini_key_index % len(keys)]
-        _gemini_key_index = (_gemini_key_index + 1) % len(keys)
-        return OpenAI(api_key=key,
-                      base_url=settings.gemini_base_url, timeout=30.0)
-    if provider == "groq":
-        if not settings.groq_api_key:
-            return None
-        return OpenAI(api_key=settings.groq_api_key,
-                      base_url=settings.groq_base_url, timeout=25.0)
-    if provider == "openai":
-        if not settings.openai_api_key:
-            return None
-        return OpenAI(api_key=settings.openai_api_key, timeout=30.0)
-    return None
+def _get_chat_endpoint(provider: str) -> ChatEndpoint | None:
+    if provider != "gemini":
+        return configured_chat_endpoint(provider)
+    keys = gemini_api_keys()
+    if not keys:
+        return None
+    key = keys[next(_gemini_key_index) % len(keys)]
+    return ChatEndpoint(key, settings.gemini_base_url)
 
 
 # 직전 사용자 메시지에서 진행 중인 의도를 감지하는 키워드 맵

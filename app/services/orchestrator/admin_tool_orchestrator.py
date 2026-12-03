@@ -17,12 +17,10 @@
 import json
 import logging
 import re
-import time as _time
-
-from openai import OpenAI, RateLimitError
-
 from app.config.settings import settings
-from app.core.request_trace import time_model_call
+from app.integrations.chat_model_client import (
+    chat_model_session, complete_with_fallback, configured_chat_endpoint, model_failure_metadata,
+)
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.tools.db_schema import DB_SCHEMA
@@ -738,43 +736,14 @@ def _build_gemini_candidates(start_model: str) -> list[str]:
     return result
 
 
-def _call_with_fallback(client, provider: str, start_model: str, kwargs: dict):
+def _call_with_fallback(endpoint, provider: str, start_model: str, kwargs: dict):
     if provider == "groq":
         candidates = _build_candidates(start_model)
     elif provider == "gemini":
         candidates = _build_gemini_candidates(start_model)
     else:
         candidates = [start_model]
-    last_err = None
-    for model in candidates:
-        try:
-            resp = time_model_call(client.chat.completions.create, model=model, **kwargs)
-            return resp, model
-        except RateLimitError as e:
-            logger.warning("[AdminOrchestrator] RateLimit model=%s: %s", model, e)
-            last_err = e
-            _time.sleep(0.35)
-        except Exception as e:
-            err_l = str(e).lower()
-            if "decommissioned" in err_l or "model_not_found" in err_l or "400" in err_l:
-                logger.warning("[AdminOrchestrator] 모델 사용 불가 model=%s: %s", model, e)
-                last_err = e
-                _time.sleep(0.25)
-                continue
-            _transient_tokens = [
-                "timeout", "timed out", "connection reset", "connection aborted",
-                "temporarily unavailable", "service unavailable", "overloaded",
-                "upstream", "bad gateway", "502", "503", "504", "429", "rate limit",
-            ]
-            if any(t in err_l for t in _transient_tokens):
-                logger.warning("[AdminOrchestrator] 일시 오류 model=%s: %s", model, e)
-                last_err = e
-                _time.sleep(0.45)
-                continue
-            logger.warning("[AdminOrchestrator] 호출 실패 model=%s: %s", model, e)
-            last_err = e
-            break
-    return None, start_model
+    return complete_with_fallback(endpoint, provider, candidates, kwargs)
 
 
 # ── 메인 함수 ─────────────────────────────────────────────────────────────────
@@ -792,7 +761,10 @@ def run_admin_tool_orchestrator(req: AiRequest) -> AiResponse:
 
     try:
         slots = req.slots or {}
-        return _run_admin(prompt, req.get_history(), admin_id, provider, slots=slots, req=req)
+        with chat_model_session() as session:
+            response = _run_admin(prompt, req.get_history(), admin_id, provider, slots=slots, req=req)
+            response.metadata.update(model_failure_metadata(session.failure))
+            return response
     except Exception as e:
         logger.error("[AdminOrchestrator] 처리 실패: %s", e, exc_info=True)
         return AiResponse(
@@ -1602,23 +1574,15 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     if _alias_section:
         system_prompt += _alias_section
 
-    if provider == "gemini":
-        client = OpenAI(
-            api_key=settings.gemini_api_key,
-            base_url=settings.gemini_base_url,
-            timeout=45.0,
+    endpoint = configured_chat_endpoint(provider if provider in {"gemini", "groq"} else "openai")
+    if endpoint is None:
+        return AiResponse(
+            answer="관리자 AI 서비스 설정이 필요합니다.", confidence=0.0,
+            metadata=model_failure_metadata("not_configured"),
         )
-        primary_model = settings.gemini_model
-    elif provider == "groq":
-        client = OpenAI(
-            api_key=settings.groq_api_key,
-            base_url="https://api.groq.com/openai/v1",
-            timeout=40.0,
-        )
-        primary_model = settings.groq_model
-    else:
-        client = OpenAI(api_key=settings.openai_api_key, timeout=45.0)
-        primary_model = settings.openai_model
+    primary_model = {
+        "gemini": settings.gemini_model, "groq": settings.groq_model,
+    }.get(provider, settings.openai_model)
 
     # 히스토리 맥락 강화 — 짧은 후속 답변도 이전 대화와 연결
     context_instruction = ""
@@ -1651,7 +1615,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     tool_definitions = _get_tool_definitions()
 
     # ── Step 1: Tool 선택 ────────────────────────────────────────────────────
-    resp1, used_model = _call_with_fallback(client, provider, primary_model, {
+    resp1, used_model = _call_with_fallback(endpoint, provider, primary_model, {
         "messages": messages,
         "tools": tool_definitions,
         "tool_choice": "auto",
@@ -1667,7 +1631,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     if not (choice1.finish_reason == "tool_calls" and choice1.message.tool_calls):
         answer = (choice1.message.content or "").strip()
         answer, used_model = _sanitize_answer_with_guard(
-            client, provider, used_model, prompt, answer
+            endpoint, provider, used_model, prompt, answer
         )
 
         # ★ LLM이 tool을 호출하는 대신 텍스트로 "admin_stats(...)" 같이 출력한 경우 감지
@@ -1686,7 +1650,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         if _looks_like_tool_text or (_needs_tool and not answer or len(answer) < 20):
             # tool_choice="required"로 강제 재시도
             logger.info("[AdminOrchestrator] ★ LLM이 tool 미호출 → tool_choice=required 재시도")
-            resp1_retry, used_model = _call_with_fallback(client, provider, used_model, {
+            resp1_retry, used_model = _call_with_fallback(endpoint, provider, used_model, {
                 "messages": messages,
                 "tools": tool_definitions,
                 "tool_choice": "required",
@@ -1698,13 +1662,13 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                 # 아래 tool_calls 처리로 fall-through
             else:
                 answer, used_model = _sanitize_answer_with_guard(
-                    client, provider, used_model, prompt, answer
+                    endpoint, provider, used_model, prompt, answer
                 )
                 clean, buttons = _extract_buttons(answer)
                 return AiResponse(answer=clean, confidence=0.9, metadata={"buttons": buttons, "model": used_model})
         else:
             answer, used_model = _sanitize_answer_with_guard(
-                client, provider, used_model, prompt, answer
+                endpoint, provider, used_model, prompt, answer
             )
             clean, buttons = _extract_buttons(answer)
             return AiResponse(answer=clean, confidence=0.9, metadata={"buttons": buttons, "model": used_model})
@@ -1885,7 +1849,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
             logger.info("[AdminOrchestrator] round=%d tool=%s", _round, tool_name)
 
         # ── 다음 라운드: AI가 또 tool을 호출하는지 확인 ───────────────────────
-        resp_next, used_model = _call_with_fallback(client, provider, used_model, {
+        resp_next, used_model = _call_with_fallback(endpoint, provider, used_model, {
             "messages": messages,
             "tools": tool_definitions,
             "tool_choice": "auto",
@@ -1930,7 +1894,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                     )
 
             answer, used_model = _sanitize_answer_with_guard(
-                client, provider, used_model, prompt, answer, all_context
+                endpoint, provider, used_model, prompt, answer, all_context
             )
 
             if not answer:
@@ -1959,7 +1923,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         logger.info("[AdminOrchestrator] next round tools=%s", [tc.function.name for tc in tool_calls])
 
     # MAX_ROUNDS 초과 시 강제 최종 응답
-    resp_final, used_model_f = _call_with_fallback(client, provider, used_model, {
+    resp_final, used_model_f = _call_with_fallback(endpoint, provider, used_model, {
         "messages": messages,
         "max_tokens": 4096,
         "temperature": 0.3,
@@ -1968,7 +1932,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         return AiResponse(answer="응답 생성 오류.", confidence=0.3)
     answer = (resp_final.choices[0].message.content or "").strip()
     answer, used_model_f = _sanitize_answer_with_guard(
-        client, provider, used_model_f, prompt, answer, all_context
+        endpoint, provider, used_model_f, prompt, answer, all_context
     )
     clean, buttons = _extract_buttons(answer)
     metadata = {"buttons": buttons, "tools": all_tool_names, "model": used_model_f}
@@ -2022,7 +1986,7 @@ def _normalize_prod_nm_in_sql(sql: str) -> str:
 
 
 def _regenerate_plain_answer(
-    client,
+    endpoint,
     provider: str,
     model: str,
     prompt: str,
@@ -2050,7 +2014,7 @@ def _regenerate_plain_answer(
         },
     ]
     resp, used_model = _call_with_fallback(
-        client,
+        endpoint,
         provider,
         model,
         {"messages": regen_messages, "temperature": 0.2, "max_tokens": 1200},
@@ -2065,7 +2029,7 @@ def _regenerate_plain_answer(
 
 
 def _sanitize_answer_with_guard(
-    client,
+    endpoint,
     provider: str,
     model: str,
     prompt: str,
@@ -2074,7 +2038,7 @@ def _sanitize_answer_with_guard(
 ) -> tuple[str, str]:
     cleaned = _clean_function_call_text(answer)
     if not cleaned or _is_structured_tool_text(cleaned):
-        regen, regen_model = _regenerate_plain_answer(client, provider, model, prompt, all_context)
+        regen, regen_model = _regenerate_plain_answer(endpoint, provider, model, prompt, all_context)
         if regen:
             return regen, regen_model
     return cleaned, model

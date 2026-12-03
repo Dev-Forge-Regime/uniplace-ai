@@ -1,6 +1,6 @@
 # app/config/settings.py
 from pathlib import Path
-from pydantic import PositiveFloat, PositiveInt
+from pydantic import Field, PositiveFloat, PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -33,6 +33,9 @@ class Settings(BaseSettings):
 
     # ── LLM Provider ──────────────────────────────────────────────
     llm_provider: str = "gemini"
+    chat_model_budget_seconds: PositiveFloat = Field(25.0, allow_inf_nan=False)
+    chat_model_attempt_seconds: PositiveFloat = Field(8.0, allow_inf_nan=False)
+    chat_model_max_attempts: PositiveInt = 5
 
     # ── Gemini (OpenAI 호환 엔드포인트) ───────────────────────────
     gemini_api_key: str = ""

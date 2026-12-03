@@ -228,7 +228,7 @@ class PolicyAccessTest(unittest.TestCase):
     def test_chat_policy_questions_work_without_a_model(self):
         guide = self.source / "반려동물.md"
         guide.write_text("반려동물은 허용으로 표시된 방에서만 동반할 수 있습니다.", encoding="utf-8")
-        with patch("app.services.orchestrator.tool_orchestrator._get_client") as model_client:
+        with patch("app.services.orchestrator.tool_orchestrator._get_chat_endpoint") as endpoint:
             for prompt, expected in (
                 ("반려동물 규정 알려주세요", "반려동물은 허용으로 표시된 방"),
                 ("환불 정책 심야출장", NO_POLICY_EVIDENCE),
@@ -236,7 +236,7 @@ class PolicyAccessTest(unittest.TestCase):
                 response = self.client.post("/api/v1/ai/chat/agent-chatbot", json={"prompt": prompt})
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertIn(expected, response.json()["answer"])
-            model_client.assert_not_called()
+            endpoint.assert_not_called()
 
     def test_korean_policy_questions_keep_the_relevant_section_and_its_exceptions(self):
         root = Path(__file__).resolve().parents[1] / "rag_docs"
@@ -256,7 +256,7 @@ class PolicyAccessTest(unittest.TestCase):
         message = SimpleNamespace(tool_calls=[tool_call])
         completion = SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=message)])
         with (
-            patch.object(admin_tool_orchestrator, "OpenAI"),
+            patch.object(admin_tool_orchestrator, "configured_chat_endpoint"),
             patch.object(admin_tool_orchestrator, "_call_with_fallback", return_value=(completion, "fixture")) as model,
         ):
             response = self.client.post(
