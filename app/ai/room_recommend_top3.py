@@ -96,7 +96,7 @@ def _prefilter_rooms(rooms: list[dict], user_query: str) -> list[dict]:
     if len(result) < 5:
         result = [r for _, r in scored[:5]]
 
-    logger.info("[RoomRecommend] 사전필터: query='%s' → %d/%d개 선별", user_query, len(result), len(rooms))
+    logger.info("[RoomRecommend] Candidate filter selected=%d total=%d", len(result), len(rooms))
     return result
 
 
@@ -231,10 +231,9 @@ def _call_openai_compatible(
             messages=[{"role": "user", "content": prompt}],
         )
         raw_text = resp.choices[0].message.content or ""
-        logger.info(f"[RoomRecommend] LLM RAW 응답: {raw_text[:300]}")  # ✅ 디버그 로그 추가
         return raw_text
     except Exception as e:
-        logger.error(f"[RoomRecommend] LLM 호출 실패: {e}")
+        logger.error("[RoomRecommend] LLM 호출 실패 type=%s", type(e).__name__)
         return ""
 
 
@@ -256,7 +255,7 @@ def _call_watsonx(prompt: str) -> str:
         )
         return time_model_call(model.generate_text, prompt=prompt) or ""
     except Exception as e:
-        logger.error(f"[RoomRecommend] Watsonx 호출 실패: {e}")
+        logger.error("[RoomRecommend] Watsonx 호출 실패 type=%s", type(e).__name__)
         return ""
 
 
@@ -328,7 +327,7 @@ def _parse_result(raw: str, rooms: list[dict], user_query: str = "") -> list[dic
                 if validated:
                     return validated
     except Exception as e:
-        logger.warning(f"[RoomRecommend] JSON 파싱 실패: {e}, raw={raw[:200]}")
+        logger.warning("[RoomRecommend] Invalid model result type=%s", type(e).__name__)
 
     logger.warning("[RoomRecommend] LLM 결과 없음 → 폴백 사용")
     return _fallback_top3(rooms, user_query)

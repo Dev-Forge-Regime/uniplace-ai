@@ -167,7 +167,7 @@ def _parse_result(raw: str) -> tuple[str, dict]:
             intent = str(data.get("intent", "")).strip().upper()
             slots  = data.get("slots", {}) or {}
             if intent in valid:
-                logger.info("[IntentClassifier] 분류 성공: intent=%s slots=%s", intent, slots)
+                logger.info("[IntentClassifier] 분류 성공: intent=%s", intent)
                 return intent, slots
     except (json.JSONDecodeError, AttributeError):
         pass
@@ -178,5 +178,5 @@ def _parse_result(raw: str) -> tuple[str, dict]:
             logger.warning("[IntentClassifier] 폴백 분류: %s", intent)
             return intent, {}
 
-    logger.warning("[IntentClassifier] 분류 실패 (raw=%r)", raw[:100])
+    logger.warning("[IntentClassifier] 분류 실패")
     return "GENERAL_QA", {}

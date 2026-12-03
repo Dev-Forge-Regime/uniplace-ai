@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from app.config.settings import settings
+from app.core.request_trace import request_id_headers
 
 
 def upload_generated_file(
@@ -22,7 +23,7 @@ def upload_generated_file(
     if not internal_token:
         raise RuntimeError("ai_internal_token is not configured")
     if not local_path.exists() or not local_path.is_file():
-        raise RuntimeError(f"generated file not found: {local_path}")
+        raise RuntimeError("generated file not found")
 
     url = f"{base_url}/api/v1/ai/files/upload"
     with local_path.open("rb") as fp:
@@ -41,6 +42,7 @@ def upload_generated_file(
             data["documentOwnerId"] = document_owner_id
         headers = {
             "X-Internal-Token": internal_token,
+            **request_id_headers(),
         }
 
         with httpx.Client(timeout=30.0) as client:
@@ -49,7 +51,7 @@ def upload_generated_file(
             body = resp.json()
 
     if not body.get("success"):
-        raise RuntimeError(body.get("message") or "backend upload failed")
+        raise RuntimeError("backend upload rejected")
 
     upload_data = body.get("data") or {}
     file_list = upload_data.get("files") or []

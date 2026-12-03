@@ -64,21 +64,21 @@ def _geocode(address: str):
         if key:
             r = _geocode_kakao(address, key)
             if r:
-                logger.info("[NearbyProp] geocode kakao: %s → %s", address, r)
+                logger.info("[NearbyProp] kakao geocode matched")
                 return r
     except Exception:
         pass
     # 2) Nominatim
     r = _geocode_nominatim(address)
     if r:
-        logger.info("[NearbyProp] geocode nominatim: %s → %s", address, r)
+        logger.info("[NearbyProp] nominatim geocode matched")
         return r
     # 3) 오프라인 fallback
     r = _geocode_offline(address)
     if r:
-        logger.info("[NearbyProp] geocode offline fallback: %s → %s", address, r)
+        logger.info("[NearbyProp] offline geocode matched")
     else:
-        logger.warning("[NearbyProp] geocode ALL FAILED: %s", address)
+        logger.warning("[NearbyProp] No geocode match")
     return r
 
 
@@ -94,7 +94,7 @@ def _geocode_kakao(address, api_key):
         if docs:
             return float(docs[0]["y"]), float(docs[0]["x"])
     except Exception as e:
-        logger.debug("[NearbyProp] kakao geocode err: %s", e)
+        logger.debug("[NearbyProp] kakao geocode failed type=%s", type(e).__name__)
     return None
 
 
@@ -110,7 +110,7 @@ def _geocode_nominatim(address):
         if results:
             return float(results[0]["lat"]), float(results[0]["lon"])
     except Exception as e:
-        logger.debug("[NearbyProp] nominatim err: %s", e)
+        logger.debug("[NearbyProp] nominatim failed type=%s", type(e).__name__)
     return None
 
 
@@ -268,7 +268,6 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
         return []
 
     lawd_cd = _get_lawd_cd(address)
-    logger.info("[NearbyTool/국토부] address=%s → lawd_cd=%s rent_type=%s size=%s", address, lawd_cd, rent_type, size_sqm)
     now = datetime.now()
     # 최근 3개월
     months = []
@@ -326,7 +325,7 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
         "all":        [_EP_SH, _EP_OFFI, _EP_APT, _EP_RH],
     }
     endpoints = _room_type_ep_map.get(room_type, [_EP_SH, _EP_OFFI, _EP_APT, _EP_RH])
-    logger.info("[NearbyTool/국토부] room_type=%s → 엔드포인트: %s", room_type, [e["label"] for e in endpoints])
+    logger.info("[NearbyTool/국토부] Endpoints=%s", [e["label"] for e in endpoints])
 
     listings: list[dict] = []
 
@@ -354,13 +353,11 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
                 # API 오류 응답 체크
                 result_code = root.findtext(".//resultCode") or root.findtext(".//errMsg") or ""
                 if result_code and result_code not in ("000", "00", "0", ""):
-                    logger.warning("[국토부/%s/%s/%s] API 오류코드: %s", ep["label"], lawd_cd, deal_ymd, result_code)
+                    logger.warning("[국토부/%s] Provider rejected request", ep["label"])
                     continue
 
                 items = root.findall(".//item")
-                logger.info("[국토부/%s/%s/%s] %d건 수신", ep["label"], lawd_cd, deal_ymd, len(items))
-                if len(items) == 0 and not listings:
-                    logger.warning("[국토부/%s/%s/%s] 0건 — XML: %s", ep["label"], lawd_cd, deal_ymd, xml_data[:400])
+                logger.info("[국토부/%s] rows=%d", ep["label"], len(items))
 
                 for item in items:
                     def g(tag): return (item.findtext(tag) or "").strip()
@@ -422,19 +419,19 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
                     })
 
             except urllib.error.HTTPError as e:
-                logger.warning("[국토부/%s/%s/%s] HTTP%s: %s | url=%s", ep["label"], lawd_cd, deal_ymd, e.code, e.reason, url[:120])
+                logger.warning("[국토부/%s] HTTP status=%s", ep["label"], e.code)
                 continue
             except urllib.error.URLError as e:
-                logger.warning("[국토부/%s/%s/%s] 연결실패(아웃바운드차단?): %s | url=%s", ep["label"], lawd_cd, deal_ymd, e.reason, url[:120])
+                logger.warning("[국토부/%s] Connection failed type=%s", ep["label"], type(e).__name__)
                 continue
             except ET.ParseError as e:
-                logger.warning("[국토부/%s/%s/%s] XML파싱오류: %s", ep["label"], lawd_cd, deal_ymd, e)
+                logger.warning("[국토부/%s] Invalid XML type=%s", ep["label"], type(e).__name__)
                 continue
             except Exception as e:
-                logger.warning("[국토부/%s/%s/%s] 기타오류: %s", ep["label"], lawd_cd, deal_ymd, e)
+                logger.warning("[국토부/%s] Request failed type=%s", ep["label"], type(e).__name__)
                 continue
 
-    logger.info("[NearbyTool/국토부] 최종 수집 %d건 (lawd_cd=%s)", len(listings), lawd_cd)
+    logger.info("[NearbyTool/국토부] Total rows=%d", len(listings))
     return listings
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -725,12 +722,12 @@ def execute_nearby_property_search(args: dict) -> dict:
     if not address:
         return {"__type": "error", "error": "address 필수"}
 
-    logger.info("[NearbyTool] 국토부 호출 시작 address=%s room_type=%s capacity=%s", address, room_type, room_capacity)
+    logger.info("[NearbyTool] Starting MOLIT lookup")
     market_data = _fetch_molit(address, rent_type, size_sqm, room_type)
     logger.info("[NearbyTool] 국토부 결과: %d건", len(market_data))
 
     if not market_data:
-        logger.warning("[NearbyTool] 국토부 0건 — address=%s", address)
+        logger.warning("[NearbyTool] MOLIT returned no rows")
         return {
             "__type": "error",
             "error": "국토부 실거래가 데이터를 가져오지 못했습니다. MOLIT_API_KEY 환경변수와 apis.data.go.kr 아웃바운드 연결을 확인하세요.",

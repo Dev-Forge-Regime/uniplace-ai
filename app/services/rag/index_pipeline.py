@@ -43,7 +43,7 @@ def get_rag_status() -> dict[str, Any]:
                     stats = client.get_collection_stats(collection_name=settings.milvus_collection)
                     milvus_doc_count = int((stats or {}).get("row_count", 0))
         except Exception as e:
-            logger.warning("Milvus status check failed: %s", e)
+            logger.warning("Milvus status check failed type=%s", type(e).__name__)
     return {
         "source_dir": str(Path(settings.rag_source_dir).resolve()),
         "manifest_path": str(Path(settings.rag_manifest_path).resolve()),

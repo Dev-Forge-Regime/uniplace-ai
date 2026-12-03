@@ -156,7 +156,7 @@ def _call_openai_compatible(prompt: str, api_key: str, base_url: str | None, mod
         )
         return resp.choices[0].message.content or ""
     except Exception as e:
-        logger.error(f"[COMPLAIN_CLASSIFY] OpenAI/Groq 호출 실패: {e}")
+        logger.error("[COMPLAIN_CLASSIFY] OpenAI/Groq 호출 실패 type=%s", type(e).__name__)
         return ""
 
 
@@ -179,7 +179,7 @@ def _call_watsonx(prompt: str) -> str:
         )
         return time_model_call(model.generate_text, prompt=prompt) or ""
     except Exception as e:
-        logger.error(f"[COMPLAIN_CLASSIFY] Watsonx 호출 실패: {e}")
+        logger.error("[COMPLAIN_CLASSIFY] Watsonx 호출 실패 type=%s", type(e).__name__)
         return ""
 
 
@@ -194,5 +194,5 @@ def _parse_json(raw: str) -> dict:
         if match:
             return json.loads(match.group())
     except Exception as e:
-        logger.warning(f"[COMPLAIN_CLASSIFY] JSON 파싱 실패: {e}, raw={raw[:100]}")
+        logger.warning("[COMPLAIN_CLASSIFY] Invalid model result type=%s", type(e).__name__)
     return {}

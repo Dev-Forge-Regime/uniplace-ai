@@ -118,7 +118,7 @@ def _fetch_weather(location: str) -> dict[str, Any]:
         }
 
     except Exception as e:
-        logger.warning("[WebSearch] wttr.in 날씨 실패 location=%s error=%s", location, e)
+        logger.warning("[WebSearch] Weather lookup failed type=%s", type(e).__name__)
         # fallback: DuckDuckGo 텍스트 검색
         return None
 
@@ -149,7 +149,7 @@ def execute_web_search(query: str, topic: str = "general") -> dict[str, Any]:
 
     if is_weather:
         location = _extract_location_from_query(query)
-        logger.info("[WebSearch] 날씨 검색 location=%s", location)
+        logger.info("[WebSearch] Starting weather lookup")
         weather_result = _fetch_weather(location)
         if weather_result:
             return weather_result
@@ -190,7 +190,7 @@ def execute_web_search(query: str, topic: str = "general") -> dict[str, Any]:
                     for r in raw
                 ]
 
-        logger.info("[WebSearch] DuckDuckGo query=%s results=%d", query, len(results))
+        logger.info("[WebSearch] DuckDuckGo results=%d", len(results))
         return {
             "results": results,
             "answer":  None,
@@ -204,7 +204,7 @@ def execute_web_search(query: str, topic: str = "general") -> dict[str, Any]:
             "error":   "duckduckgo-search 미설치. pip install duckduckgo-search",
         }
     except Exception as e:
-        logger.error("[WebSearch] 오류: %s", e, exc_info=True)
+        logger.error("[WebSearch] Search failed type=%s", type(e).__name__)
         return {
             "results": [],
             "answer":  None,

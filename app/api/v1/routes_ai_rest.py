@@ -44,7 +44,7 @@ def get_voice_pipeline():
             from app.voice.pipeline.voice_pipeline import VoicePipeline
             _voice_pipeline = VoicePipeline()
         except Exception as e:
-            logger.warning(f"VoicePipeline 로드 실패: {e}")
+            logger.warning("VoicePipeline init failed type=%s", type(e).__name__)
     return _voice_pipeline
 
 def _run(payload: Dict[str, Any], *, structured_intent: str | None = None) -> AiResponse | JSONResponse:
@@ -75,10 +75,6 @@ def general_qa(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse
 @router.post("/chat/agent-chatbot", response_model=AiResponse, responses=ERROR_RESPONSES)
 def agent_chatbot(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     _set_intent(payload, "AI_AGENT_CHATBOT")
-    # ★ 디버그: Spring에서 수신한 userId 확인 로그
-    logger.info("[agent-chatbot] received userId=%s slots_keys=%s",
-                payload.get("userId", "MISSING"),
-                list((payload.get("slots") or {}).keys()))
     return _run(payload)
 
 
@@ -274,7 +270,7 @@ def get_stock_alerts(adminId: str = "") -> dict:
         message = get_pending_alert(adminId)
         return {"alert": message}
     except Exception as exc:
-        logger.warning("[stock-alerts] 오류: %s", exc)
+        logger.warning("[stock-alerts] Failed type=%s", type(exc).__name__)
         return {"alert": None}
 
 
@@ -318,8 +314,6 @@ def complaint_priority(payload: Dict[str, Any] = Body(...)):
         title   = payload.get("comp_title") or slots.get("comp_title") or ""
         content = payload.get("comp_ctnt")  or slots.get("comp_ctnt")  or ""
 
-        logger.info(f"[COMPLAIN_CLASSIFY] title={title[:30]!r}")
-
         result = classify_complain(title, content)
         return {
             "importance": result.get("importance", "medium"),
@@ -327,7 +321,7 @@ def complaint_priority(payload: Dict[str, Any] = Body(...)):
         }
 
     except Exception as e:
-        logger.error(f"[COMPLAIN_CLASSIFY] 오류: {e}", exc_info=True)
+        logger.error("[COMPLAIN_CLASSIFY] Classification failed type=%s", type(e).__name__)
         return {"importance": "medium", "ai_reason": ""}
 
 
@@ -364,11 +358,11 @@ def room_recommendation(payload: Dict[str, Any] = Body(...)):
         result = recommend_rooms(payload)
         _recommend_cache[cache_key] = (result, _time.time() + _RECOMMEND_TTL)
 
-        logger.info(f"[ROOM_RECOMMEND] Top3 결과: {result}")
+        logger.info("[ROOM_RECOMMEND] Recommended rooms=%d", len(result))
         return result
 
     except Exception as e:
-        logger.error(f"[ROOM_RECOMMEND] 오류: {e}", exc_info=True)
+        logger.error("[ROOM_RECOMMEND] Recommendation failed type=%s", type(e).__name__)
         return []
 
 
@@ -459,8 +453,6 @@ def inspection_image_compare(req: InspectionImageRequest):
     from app.services.inspection.image_diff import compare_images
     from app.services.inspection.damage_analyzer import analyze_damage
 
-    logger.info(f"[INSPECTION] 점검 요청 - space_type={req.space_type}, space_id={req.space_id}")
-
     # ── 첫 점검 (before 이미지 없음) ────────────────────────────────────────
     if not req.before_image_b64:
         logger.info("[INSPECTION] 첫 점검 → 비교 없이 저장")
@@ -513,8 +505,8 @@ def inspection_image_compare(req: InspectionImageRequest):
         )
 
     except ValueError as e:
-        logger.error(f"[INSPECTION] 이미지 처리 오류: {e}")
+        logger.info("[INSPECTION] Invalid image input")
         raise HTTPException(status_code=400, detail=f"이미지 처리 오류: {str(e)}")
     except Exception as e:
-        logger.error(f"[INSPECTION] 예상치 못한 오류: {e}", exc_info=True)
+        logger.error("[INSPECTION] Inspection failed type=%s", type(e).__name__)
         raise HTTPException(status_code=500, detail="이미지 분석 중 서버 오류가 발생했습니다.")

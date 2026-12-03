@@ -37,7 +37,7 @@ def _voice():
             from app.voice.pipeline.voice_pipeline import VoicePipeline
             _voice_pipeline = VoicePipeline()
         except Exception as e:
-            logger.warning("VoicePipeline 로드 실패: %s", e)
+            logger.warning("VoicePipeline init failed type=%s", type(e).__name__)
     return _voice_pipeline
 
 
@@ -116,20 +116,16 @@ def complaint_priority(payload: Dict[str, Any] = Body(...)) -> dict:
         title   = payload.get("comp_title") or slots.get("comp_title") or ""
         content = payload.get("comp_ctnt")  or slots.get("comp_ctnt")  or ""
 
-        logger.info(f"[COMPLAIN_CLASSIFY] title={title[:30]!r} content={content[:30]!r}")
-
         result = classify_complain(title, content)
         importance = result.get("importance", "medium")
         ai_reason  = result.get("ai_reason", "")
-
-        logger.info(f"[COMPLAIN_CLASSIFY] 결과 → importance={importance}, reason={ai_reason}")
 
         return {
             "importance": importance,
             "ai_reason":  ai_reason,
         }
     except Exception as e:
-        logger.error(f"[COMPLAIN_CLASSIFY] 오류: {e}", exc_info=True)
+        logger.error("[COMPLAIN_CLASSIFY] Classification failed type=%s", type(e).__name__)
         return {"importance": "medium", "ai_reason": ""}
 
 
