@@ -7,6 +7,7 @@ from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
@@ -182,7 +183,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             self.assertNotEqual(fresh.json()["metadata"]["file_name"], filename)
             self.assertEqual(events.call_count, 2)
 
-    def test_replays_from_same_storage_in_a_replacement_process(self):
+    def test_replays_from_restored_storage_in_a_replacement_process(self):
         event_log = self.output.parent / "events.jsonl"
         worker = """
 import json
@@ -208,23 +209,32 @@ print(json.dumps(response.json()))
 """
         env = {
             **os.environ,
-            "PAYMENT_ORDER_OUTPUT_DIR": str(self.output),
             "PAYMENT_ORDER_TEMPLATE_PATH": str(self.template),
         }
 
-        def request_in_new_process():
+        def request_in_new_process(output_directory):
             result = subprocess.run(
                 [sys.executable, "-c", worker, str(event_log)],
-                input=json.dumps(self.payload), text=True, capture_output=True, env=env, timeout=30,
+                input=json.dumps(self.payload), text=True, capture_output=True, timeout=30,
+                env={**env, "PAYMENT_ORDER_OUTPUT_DIR": str(output_directory)},
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 
-        first = request_in_new_process()
-        workbook = self.output / first["metadata"]["file_name"]
+        first = request_in_new_process(self.output)
+        filename = first["metadata"]["file_name"]
+        workbook = self.output / filename
         contents = workbook.read_bytes()
-        replayed = request_in_new_process()
+        restored = copytree(self.output, self.output.with_name("restored-forms"))
+        replayed = request_in_new_process(restored)
         self.assertEqual(replayed, first)
-        self.assertEqual(workbook.read_bytes(), contents)
-        self.assertEqual(len(list(self.output.glob("*.xlsx"))), 1)
+        with patch.object(settings, "payment_order_output_dir", str(restored)):
+            download = self.client.get(self.path + "/downloads/" + filename, headers={
+                "X-Internal-Token": "synthetic-download-token",
+            })
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.content, contents)
+        self.assertEqual((restored / ".expirations" / filename).read_bytes(),
+                         (self.output / ".expirations" / filename).read_bytes())
+        self.assertEqual(len(list(restored.glob("*.xlsx"))), 1)
         self.assertEqual(len(event_log.read_text(encoding="utf-8").splitlines()), 1)
