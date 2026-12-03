@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import unittest
@@ -12,7 +13,9 @@ from fastapi.testclient import TestClient
 from app.config.settings import settings
 from app.integrations import milvus_client
 from app.main import app
+from app.services.orchestrator import admin_tool_orchestrator
 from app.services.rag import generator, index_pipeline
+from app.services.rag.policy_search import NO_POLICY_EVIDENCE
 
 
 class PolicyAccessTest(unittest.TestCase):
@@ -40,19 +43,23 @@ class PolicyAccessTest(unittest.TestCase):
             milvus_collection=f"uniplace_policy_test_{uuid4().hex}", top_k=10,
             rag_reindex_strategy="incremental",
         ))
-        self.start_patch(patch.object(generator, "_generate_with_llm", side_effect=lambda req, docs: "\n".join(docs)))
+        self.model = self.start_patch(patch.object(generator, "_generate_with_llm"))
 
     def start_patch(self, override):
         self.addCleanup(override.stop)
         return override.start()
 
-    def search(self, headers=()):
+    def search_reply(self, headers=(), *, prompt="정책검증", extra_slots=None):
         response = self.client.post("/api/v1/ai/search/rag", headers=list(headers), json={
-            "userId": "fixture", "prompt": "정책검증", "userRole": "admin",
-            "slots": {"role": "admin", "policy_audience": "admin"},
+            "userId": "fixture", "prompt": prompt, "userRole": "admin", "intent": "GENERAL_QA",
+            "slots": {"role": "admin", "policy_audience": "admin", **(extra_slots or {})},
         })
         self.assertEqual(response.status_code, 200, response.text)
-        return response.json()["answer"]
+        self.model.assert_not_called()
+        return response.json()
+
+    def search(self, headers=()):
+        return self.search_reply(headers)["answer"]
 
     def authorized(self, role):
         return [("X-Policy-Role", role), ("X-Internal-Token", self.token)]
@@ -74,6 +81,13 @@ class PolicyAccessTest(unittest.TestCase):
         self.assert_visible(self.search(self.authorized("tenant")), tenant=True)
         self.assert_visible(self.search(self.authorized("admin")), tenant=True, admin=True)
         self.assert_visible(self.search())
+        guest = self.search_reply()["metadata"]
+        self.assertEqual(guest["policy_status"], "source_found")
+        self.assertEqual(guest["policy_sources"], [{
+            "path": "public.txt", "title": "public", "version": hashlib.sha256(self.public.encode()).hexdigest()[:12],
+        }])
+        tenant = self.search_reply(self.authorized("tenant"))["metadata"]
+        self.assertEqual({source["path"] for source in tenant["policy_sources"]}, {"public.txt", "tenant/residents.txt"})
         with patch.object(settings, "ai_internal_token", ""):
             self.assert_visible(self.search(self.authorized("admin")))
 
@@ -81,7 +95,7 @@ class PolicyAccessTest(unittest.TestCase):
         real_uri = os.environ.get("UNIPLACE_RAG_TEST_MILVUS_URI")
         self.start_patch(patch.object(settings, "milvus_uri", real_uri or "http://fixture.invalid"))
         self.start_patch(patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]))
-        self.start_patch(patch("app.services.rag.retriever.search_policy_files", return_value=[]))
+        self.start_patch(patch("app.services.rag.policy_search._policy_files", return_value=[]))
         if real_uri:
             client = index_pipeline._milvus_client()
             self.addCleanup(client.close)
@@ -112,8 +126,73 @@ class PolicyAccessTest(unittest.TestCase):
                 client.search.call_args.kwargs["filter"], 'policy_audience in ["public", "tenant", "admin"]',
             )
         self.assertNotIn("이전 인덱스", self.search(self.authorized("admin")))
+        sources = self.search_reply(self.authorized("admin"))["metadata"]["policy_sources"]
+        self.assertEqual({source["path"] for source in sources}, {"public.txt", "tenant/residents.txt", "admin/operations.txt"})
 
         (self.source / "public.txt").rename(self.source / "admin/reclassified.txt")
         (self.source / "tenant/residents.txt").write_text("정책검증 개정된 입주 안내", encoding="utf-8")
         self.assertNotIn(self.public, self.search())
         self.assertNotIn(self.tenant, self.search(self.authorized("tenant")))
+
+    def test_policy_response_defers_unknown_and_inaccessible_questions(self):
+        for prompt, slots in (
+            ("정책검증 외부인 심야출입", {}),
+            ("정책검증 관리자 전용 기준", {}),
+            ("수영장 이용 규정", {"items": [{"title": "수영장", "content": "수영장 이용은 무료입니다."}]}),
+        ):
+            with self.subTest(prompt=prompt):
+                reply = self.search_reply(prompt=prompt, extra_slots=slots)
+                self.assertEqual(reply["answer"], NO_POLICY_EVIDENCE)
+                self.assertEqual(reply["metadata"], {"policy_status": "no_evidence", "policy_sources": [], "docs": 0})
+
+    def test_embedding_failure_uses_current_authorized_file_evidence(self):
+        with (
+            patch.object(settings, "milvus_uri", "http://fixture.invalid"),
+            patch.object(milvus_client, "_embed_query", side_effect=RuntimeError),
+        ):
+            reply = self.search_reply()
+        self.assert_visible(reply["answer"])
+        self.assertEqual(reply["metadata"]["policy_sources"][0]["path"], "public.txt")
+
+    def test_chat_policy_questions_work_without_a_model(self):
+        guide = self.source / "반려동물.md"
+        guide.write_text("반려동물은 허용으로 표시된 방에서만 동반할 수 있습니다.", encoding="utf-8")
+        with patch("app.services.orchestrator.tool_orchestrator._get_client") as model_client:
+            for prompt, expected in (
+                ("반려동물 규정 알려주세요", "반려동물은 허용으로 표시된 방"),
+                ("환불 정책 심야출장", NO_POLICY_EVIDENCE),
+            ):
+                response = self.client.post("/api/v1/ai/chat/agent-chatbot", json={"prompt": prompt})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertIn(expected, response.json()["answer"])
+            model_client.assert_not_called()
+
+    def test_korean_policy_questions_keep_the_relevant_section_and_its_exceptions(self):
+        root = Path(__file__).resolve().parents[1] / "rag_docs"
+        with patch.object(settings, "rag_source_dir", str(root)):
+            for prompt, expected_source, passage in (
+                ("반려동물에 대한 규정이 뭐야?", "반려동물규정.txt", "반려동물"),
+                ("월세 환불 기준이 어떻게 되나요?", "결제환불정책.txt", "남은 기간 월세 일할 환불"),
+                ("투어 예약 취소 방법", "투어예약안내.txt", "24시간 전까지 무료 취소 가능"),
+            ):
+                with self.subTest(prompt=prompt):
+                    reply = self.search_reply(prompt=prompt)
+                    self.assertEqual(reply["metadata"]["policy_sources"][0]["path"], expected_source)
+                    self.assertIn(passage, reply["answer"])
+
+    def test_admin_policy_tool_returns_sources_without_second_model_call(self):
+        tool_call = SimpleNamespace(function=SimpleNamespace(name="rag_search"))
+        message = SimpleNamespace(tool_calls=[tool_call])
+        completion = SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=message)])
+        with (
+            patch.object(admin_tool_orchestrator, "OpenAI"),
+            patch.object(admin_tool_orchestrator, "_call_with_fallback", return_value=(completion, "fixture")) as model,
+        ):
+            response = self.client.post(
+                "/api/v1/ai/chat/admin-chatbot", json={"prompt": "정책검증"}, headers=self.authorized("admin"),
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        reply = response.json()
+        self.assertIn(self.admin, reply["answer"])
+        self.assertIn("admin/operations.txt", {source["path"] for source in reply["metadata"]["policy_sources"]})
+        model.assert_called_once()

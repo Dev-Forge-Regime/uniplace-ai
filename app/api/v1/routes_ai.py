@@ -83,16 +83,6 @@ def execute(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     return run_tool_orchestrator(_req(payload, "GENERAL_QA"))
 
 
-# ── RAG ───────────────────────────────────────────────────────────────────────
-
-@router.post("/search/rag", response_model=AiResponse, responses=ERROR_RESPONSES)
-def rag_search(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    req = _req(payload, "AI_AGENT_RAG_SEARCH")
-    docs = retrieve_context(req)
-    answer = generate_answer(req, docs)
-    return AiResponse(answer=answer, confidence=min(0.9, 0.6 + 0.1 * len(docs)))
-
-
 # ── 커뮤니티 ──────────────────────────────────────────────────────────────────
 
 @router.post("/community/content-search", response_model=AiResponse, responses=ERROR_RESPONSES)

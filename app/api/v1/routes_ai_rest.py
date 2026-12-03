@@ -103,8 +103,7 @@ def voice_assistant(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONRes
 # ── search/rag ────────────────────────────────────────────────────────────────
 @router.post("/search/rag", response_model=AiResponse, responses=ERROR_RESPONSES)
 def rag_search(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    _set_intent(payload, "AI_AGENT_RAG_SEARCH")
-    return _run(payload)
+    return _run(payload, structured_intent="AI_AGENT_RAG_SEARCH")
 
 # ── community ─────────────────────────────────────────────────────────────────
 @router.post("/community/content-search", response_model=AiResponse, responses=ERROR_RESPONSES)

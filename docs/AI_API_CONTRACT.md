@@ -200,6 +200,17 @@ Deploy these search changes to every instance that reads the collection before a
 Run `python -m unittest discover -s tests -p 'test_rag_policy_access.py'` to verify policy access. Set
 `UNIPLACE_RAG_TEST_MILVUS_URI` to run the vector cases against an isolated Milvus instance.
 
+The policy search endpoint and policy-only chat quote relevant passages from up to three authorized
+documents. The search checks the meaningful terms in the question and keeps policy sections together
+where they fit in the returned excerpt. If no passage matches, the answer says that the policy could
+not be verified and `metadata.policy_status` is `no_evidence`.
+
+With matching passages, `metadata.policy_status` is `source_found` and `metadata.policy_sources` contains
+`path` relative to the corpus root, `title`, and `version`. The list is empty when the lookup has no
+evidence. A version from an indexed JSON document is preserved. Text files use a content hash. The
+chat UI displays the title and version. On requests that also use other tools, the source list records
+the verified policy documents supplied to the model.
+
 ### Contract verification
 
 With JDK 21 and the Python dependencies from `requirements.txt`, run this from the AI repository:

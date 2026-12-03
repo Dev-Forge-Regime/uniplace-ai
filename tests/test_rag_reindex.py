@@ -8,7 +8,6 @@ from uuid import uuid4
 
 from app.config.settings import settings
 from app.integrations import milvus_client
-from app.schemas.ai_request import AiRequest
 from app.services.rag import index_pipeline
 
 
@@ -64,7 +63,7 @@ class RagReindexTest(unittest.TestCase):
         payment = self.source / "결제.json"
         payment.write_text(json.dumps({"documents": [{"text": "결제 안내", "version": "v1"}]}), encoding="utf-8")
         guest = self.source / "방문.jsonl"
-        guest.write_text(json.dumps({"body": "방문 규정", "source": "계약.md"}) + "\n", encoding="utf-8")
+        guest.write_text(json.dumps({"body": "방문 규정", "source": "계약.md", "version": "v7"}) + "\n", encoding="utf-8")
 
         first = index_pipeline.reindex_rag()
         indexed = self.rows()
@@ -92,8 +91,11 @@ class RagReindexTest(unittest.TestCase):
 
         if self.real_uri:
             with patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]):
-                req = AiRequest(intent="AI_AGENT_RAG_SEARCH", prompt="계약 기간을 알려 주세요")
-                self.assertEqual(set(milvus_client.search_vectors(req)), set(remaining))
+                excerpts = milvus_client.search_policy_vectors("계약 기간을 알려 주세요")
+                self.assertEqual({excerpt.text for excerpt in excerpts}, set(remaining))
+                guest_source = next(excerpt for excerpt in excerpts if excerpt.text == "방문 규정")
+                self.assertEqual(guest_source.path, "방문.jsonl")
+                self.assertEqual(guest_source.version, "v7")
 
         contract.unlink()
         guest.unlink()

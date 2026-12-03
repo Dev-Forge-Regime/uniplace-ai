@@ -13,6 +13,7 @@ from typing import Any
 from app.config.settings import settings
 from app.integrations.milvus_client import embed_text
 from app.services.rag.policy_access import policy_audience
+from app.services.rag.policy_document import chunk_policy_text
 
 logger = logging.getLogger(__name__)
 _BATCH_SIZE = 512
@@ -172,7 +173,7 @@ def _load_source_documents(source_dir: Path) -> list[dict[str, Any]]:
         content = raw.decode("utf-8")
         meta = _source_meta(path, source_dir, raw)
         if suffix in {".md", ".txt"}:
-            chunks = _chunk_text(content, max_chars=max(400, settings.rag_chunk_size))
+            chunks = chunk_policy_text(content, max_chars=max(400, settings.rag_chunk_size))
             rows = [{"text": chunk} for chunk in chunks]
         elif suffix == ".jsonl":
             rows = [json.loads(line) for line in content.splitlines() if line.strip()]
@@ -227,33 +228,6 @@ def _source_meta(path: Path, base_dir: Path, raw: bytes) -> dict[str, str]:
         "source": relative.as_posix(), "updated_at": updated_at, "version": revision[:12],
         "policy_audience": policy_audience(relative), "policy_revision": revision,
     }
-
-
-def _chunk_text(text: str, *, max_chars: int) -> list[str]:
-    paragraphs = [line.strip() for line in text.splitlines() if line.strip()]
-    if not paragraphs:
-        return []
-    chunks: list[str] = []
-    buf = ""
-    for paragraph in paragraphs:
-        candidate = paragraph if not buf else f"{buf}\n{paragraph}"
-        if len(candidate) <= max_chars:
-            buf = candidate
-            continue
-        if buf:
-            chunks.append(buf)
-        if len(paragraph) <= max_chars:
-            buf = paragraph
-            continue
-        start = 0
-        while start < len(paragraph):
-            part = paragraph[start:start + max_chars]
-            chunks.append(part)
-            start += max_chars
-        buf = ""
-    if buf:
-        chunks.append(buf)
-    return chunks
 
 
 def _text_field(item: dict[str, Any], *keys: str) -> str:
