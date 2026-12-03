@@ -40,7 +40,7 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "CONTRACT_RENEWAL_RECOMMEND": {
         "endpoint": "/api/v1/ai/contracts/renewal-recommendations",
         "required": [],
-        "optional": ["userId", "contractEnd", "roomId", "rentPrice", "buildingId", "slots.*"],
+        "optional": ["userId", "contractEnd", "asOfDate", "roomId", "rentPrice", "buildingId", "items", "slots.*"],
     },
     "CONTRACT_ANOMALY_DETECTION": {
         "endpoint": "/api/v1/ai/contracts/anomaly-detections",

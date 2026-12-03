@@ -136,11 +136,6 @@ def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
-@router.post("/contracts/renewal-recommendations", response_model=AiResponse, responses=ERROR_RESPONSES)
-def contract_renewal(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    return run_tool_orchestrator(_req(payload, "CONTRACT_RENEWAL_RECOMMEND"))
-
-
 # ── 음성 STT/TTS ──────────────────────────────────────────────────────────────
 
 @router.post("/voice/stt")

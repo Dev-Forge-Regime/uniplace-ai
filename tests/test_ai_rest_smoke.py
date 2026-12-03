@@ -125,6 +125,41 @@ class AiRestSmokeTest(unittest.TestCase):
         self.assertEqual(response.json()["metadata"], {"required_orders": 0})
         self.assertFalse(self.draft_dir.exists())
 
+    def test_contract_renewal_filters_supplied_candidates_without_a_prompt_or_model(self) -> None:
+        endpoint = "/api/v1/ai/contracts/renewal-recommendations"
+        with (
+            patch("app.api.v1.routes_ai.run_tool_orchestrator", side_effect=AssertionError),
+            patch("app.services.orchestrator.workflow_graph.run_tool_orchestrator", side_effect=AssertionError),
+        ):
+            response = self.client.post(endpoint, json={
+                "intent": "GENERAL_QA", "contractEnd": "2026-12-04", "asOfDate": "2026-12-03T15:00:00Z",
+                "roomId": 1, "buildingId": 4, "rentPrice": 0,
+                "items": [
+                    {"roomId": 1, "buildingId": 4, "rentPrice": 0},
+                    {"room_id": 2, "building_id": 4, "rent_price": "200000", "name": "경계 금액 방"},
+                    {"roomId": 3, "buildingId": 4, "rentPrice": 200001},
+                    {"roomId": 4, "buildingId": 4, "rentPrice": None},
+                    {"roomId": 5, "buildingId": 3, "rentPrice": 0},
+                    {"roomId": 6, "buildingId": 4, "rentPrice": 0, "roomSt": "reserved"},
+                    {"roomId": 7, "buildingId": 4, "rentPrice": 0, "name": "0원 방"},
+                ],
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertIn("계약 만료일은 오늘입니다. (D-0)", result["answer"])
+        self.assertIn("0원 방 | 월세 0원", result["answer"])
+        choices = result["metadata"]["recommendations"]
+        self.assertEqual([(r["room_id"], r["rent_difference"]) for r in choices], [(7, 0), (2, 200000)])
+
+        without_rent = self.client.post(endpoint, json={
+            "items": [{"roomId": 9, "rentPrice": 987654321012}],
+        }).json()
+        self.assertIsNone(without_rent["metadata"]["recommendations"][0]["rent_difference"])
+        self.assertEqual(without_rent["metadata"]["recommendations"][0]["rent_price"], 987654321012)
+        empty = self.client.post(endpoint, json={"slots": {"items": []}})
+        self.assertEqual(empty.status_code, 200, empty.text)
+        self.assertEqual(empty.json()["metadata"]["recommendations"], [])
+
     def test_daily_stock_alert_retries_a_failed_lookup_and_expires_at_seoul_midnight(self) -> None:
         stock = stock_alert_service
         path = "/api/v1/ai/admin/stock-alerts"

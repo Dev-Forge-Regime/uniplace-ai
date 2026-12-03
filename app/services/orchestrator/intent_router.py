@@ -95,9 +95,9 @@ class IntentRouter:
 
         # ── 계약 만료 기반 방 추천 ────────────────────────────────────
         if intent == "CONTRACT_RENEWAL_RECOMMEND":
-            items = req.get_slot("items") or []
-            answer = generate_answer(req, _items_to_docs(items)) if items else recommend_contract_rooms(req)
-            return AiResponse(answer=answer, confidence=_conf_result(answer, 0.80))
+            answer, options = recommend_contract_rooms(req)
+            return AiResponse(answer=answer, confidence=0.80 if options else 0.55,
+                              metadata={"recommendations": options})
 
         # ── 공용시설 추천 ─────────────────────────────────────────────
         if intent == "COMMON_SPACE_RECOMMEND":
@@ -348,10 +348,6 @@ def _fmt_price(value) -> str:
         return f"{n:,}"
     except (ValueError, TypeError):
         return str(value)
-
-def _items_to_docs(items: list) -> list[str]:
-    return [", ".join(f"{k}: {v}" for k, v in item.items() if v is not None)
-            for item in items[:50] if isinstance(item, dict)]
 
 def _conf_docs(docs: list[str]) -> float:
     return min(0.9, 0.6 + 0.1 * len(docs))

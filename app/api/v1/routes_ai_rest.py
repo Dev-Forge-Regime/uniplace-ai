@@ -120,10 +120,9 @@ def community_content_moderation(payload: Dict[str, Any] = Body(...)) -> AiRespo
     return _run(payload)
 
 # ── contracts ─────────────────────────────────────────────────────────────────
-@compatibility_router.post("/contracts/renewal-recommendations", response_model=AiResponse, responses=ERROR_RESPONSES)
+@router.post("/contracts/renewal-recommendations", response_model=AiResponse, responses=ERROR_RESPONSES)
 def contract_renewal(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    _set_intent(payload, "CONTRACT_RENEWAL_RECOMMEND")
-    return _run(payload)
+    return _run(payload, structured_intent="CONTRACT_RENEWAL_RECOMMEND")
 
 @compatibility_router.post("/contracts/anomaly-detections", response_model=AiResponse, responses=ERROR_RESPONSES)
 def contract_anomaly(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
