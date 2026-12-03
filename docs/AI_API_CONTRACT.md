@@ -228,6 +228,22 @@ and the file search finds no match, `metadata.policy_status` is `temporarily_una
 answer asks the user to retry. A successful lookup with no relevant evidence keeps the
 `no_evidence` status.
 
+### Chat model deadlines
+
+General and administrator chat share one model budget per request. The default is 25 seconds from the
+first model call, with a limit of eight seconds per attempt and five attempts across fallback models,
+alternate Gemini keys, and follow-up calls after tool results. The client enforces each deadline
+through the response body and disables SDK retries. Set `CHAT_MODEL_BUDGET_SECONDS`,
+`CHAT_MODEL_ATTEMPT_SECONDS`, or `CHAT_MODEL_MAX_ATTEMPTS` to tune these limits.
+
+When model access fails or the budget runs out, the chat response includes the fallback message,
+`metadata.error_kind: "AI_MODEL_UNAVAILABLE"`, and a `model_failure` reason. Policy lookups that
+answer from verified documents can complete without calling a chat model.
+
+Run `python -m unittest discover -s tests -p 'test_chat_model_limits.py'` to check with a local
+HTTP fixture that rate limits do not add SDK retries and that a slowly streaming response is
+interrupted at the deadline.
+
 ### Contract verification
 
 With JDK 21 and the Python dependencies from `requirements.txt`, run this from the AI repository:
