@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -7,6 +8,15 @@ class PolicyExcerpt:
     path: str
     title: str
     version: str
+
+
+VectorError = Literal["timeout", "busy", "unavailable"]
+
+
+@dataclass(frozen=True)
+class PolicyLookup:
+    excerpts: list[PolicyExcerpt]
+    vector_error: VectorError | None = None
 
 
 def chunk_policy_text(text: str, *, max_chars: int) -> list[str]:

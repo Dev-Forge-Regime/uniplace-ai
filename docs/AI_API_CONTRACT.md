@@ -51,6 +51,12 @@ capacity below `srNoPeople` before sending candidates to FastAPI. A missing capa
 limit, following the booking API. When both `srStartAt` and `date` are absent, the default is tomorrow
 in Asia/Seoul.
 The booking form waits up to five seconds for a recommendation while keeping its time slots usable.
+Spring uses a separate timeout for the recommendation call. It defaults to one second to connect and
+three seconds to read. Configure these with `AI_FASTAPI_RECOMMENDATION_CONNECT_TIMEOUT_MILLIS` and
+`AI_FASTAPI_RECOMMENDATION_READ_TIMEOUT_MILLIS`. A connection failure, timeout, or upstream service
+error returns HTTP 503 (`AI_RECOMMEND_503`). The booking form leaves the selected time usable for
+manual booking. Run `BOOKING_E2E_AI_OFFLINE=1 bash e2e/run-booking-conflict.sh` from the frontend to
+verify the fallback and check the resulting booking and cancellation in MySQL.
 The tenant chat form sends the chosen date and party size with the recommendation request. Spring applies capacity before paging through a building's spaces and continues through later pages
 when earlier candidates have no available slot. FastAPI also filters supplied slots by their Korean
 calendar date and checks known capacity.
@@ -210,6 +216,17 @@ With matching passages, `metadata.policy_status` is `source_found` and `metadata
 evidence. A version from an indexed JSON document is preserved. Text files use a content hash. The
 chat UI displays the title and version. On requests that also use other tools, the source list records
 the verified policy documents supplied to the model.
+
+Policy search waits up to `RAG_VECTOR_TIMEOUT_SECONDS` for query embedding and Milvus together. The
+default is three seconds. Each process runs up to `RAG_VECTOR_CONCURRENCY` vector searches, four by
+default. A timed-out call occupies its slot until it finishes. When slots are full, the request starts
+the authorized file lookup immediately. Set the concurrency value before starting FastAPI.
+
+If vector lookup fails, `metadata.policy_vector_error` records `timeout`, `busy`, or `unavailable`.
+The answer still quotes authorized files when they contain matching evidence. When the lookup fails
+and the file search finds no match, `metadata.policy_status` is `temporarily_unavailable` and the
+answer asks the user to retry. A successful lookup with no relevant evidence keeps the
+`no_evidence` status.
 
 ### Contract verification
 

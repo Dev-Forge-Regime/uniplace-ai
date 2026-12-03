@@ -91,7 +91,7 @@ class RagReindexTest(unittest.TestCase):
 
         if self.real_uri:
             with patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]):
-                excerpts = milvus_client.search_policy_vectors("계약 기간을 알려 주세요")
+                excerpts = milvus_client.search_policy_vectors("계약 기간을 알려 주세요").excerpts
                 self.assertEqual({excerpt.text for excerpt in excerpts}, set(remaining))
                 guest_source = next(excerpt for excerpt in excerpts if excerpt.text == "방문 규정")
                 self.assertEqual(guest_source.path, "방문.jsonl")

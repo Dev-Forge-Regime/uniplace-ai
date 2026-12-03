@@ -8,9 +8,10 @@ from app.integrations.milvus_client import search_policy_vectors
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.rag.policy_access import can_read_policy_file
-from app.services.rag.policy_document import PolicyExcerpt, chunk_policy_text
+from app.services.rag.policy_document import PolicyExcerpt, PolicyLookup, VectorError, chunk_policy_text
 
 NO_POLICY_EVIDENCE = "확인할 수 있는 정책 문서를 찾지 못했습니다. 자세한 내용은 고객센터에 문의해 주세요."
+POLICY_SEARCH_UNAVAILABLE = "정책 검색을 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요."
 _QUESTION_WORDS = {
     "궁금", "궁금해요", "해요", "알려", "알려줘", "주세요", "싶어요", "있나요", "없나요",
     "뭐야", "뭔가요", "인가요", "인지", "어떻게", "어떤", "하나요", "되나요", "확인", "대해", "대한", "관한",
@@ -27,45 +28,53 @@ def policy_query(req: AiRequest) -> str:
     return " ".join(part for part in (prompt, topic, keyword) if part)
 
 
-def retrieve_policy(query: str) -> list[PolicyExcerpt]:
+def retrieve_policy(query: str) -> PolicyLookup:
     words = re.findall(r"[가-힣a-zA-Z0-9]{2,}", query.lower())
     terms = {
         stripped for word in words if word not in _QUESTION_WORDS
         if len(stripped := _PARTICLE.sub("", word)) >= 2 and stripped not in _QUESTION_WORDS
     }
     if not terms:
-        return []
-    return _relevant_excerpts(search_policy_vectors(query), terms) or _relevant_excerpts(_policy_files(), terms)
+        return PolicyLookup([])
+    vector = search_policy_vectors(query)
+    excerpts = _relevant_excerpts(vector.excerpts, terms) or _relevant_excerpts(_policy_files(), terms)
+    return PolicyLookup(excerpts, vector.vector_error)
 
 
-def policy_metadata(excerpts: list[PolicyExcerpt]) -> dict:
+def policy_metadata(excerpts: list[PolicyExcerpt], vector_error: VectorError | None = None) -> dict:
     sources = {
         (excerpt.path, excerpt.version): {
             "path": excerpt.path, "title": excerpt.title, "version": excerpt.version,
         }
         for excerpt in excerpts
     }
-    return {
-        "policy_status": "source_found" if sources else "no_evidence",
-        "policy_sources": list(sources.values()),
-    }
+    empty_status = "temporarily_unavailable" if vector_error else "no_evidence"
+    metadata = {"policy_status": "source_found" if sources else empty_status, "policy_sources": list(sources.values())}
+    if vector_error:
+        metadata["policy_vector_error"] = vector_error
+    return metadata
 
 
-def policy_answer(excerpts: list[PolicyExcerpt]) -> AiResponse:
-    answer = NO_POLICY_EVIDENCE
+def empty_policy_message(vector_error: VectorError | None) -> str:
+    return POLICY_SEARCH_UNAVAILABLE if vector_error else NO_POLICY_EVIDENCE
+
+
+def policy_answer(lookup: PolicyLookup) -> AiResponse:
+    excerpts = lookup.excerpts
+    answer = empty_policy_message(lookup.vector_error)
     if excerpts:
         lines = [f"{excerpt.title}\n{excerpt.text}" for excerpt in excerpts]
         answer = "정책 문서에서 찾은 내용입니다.\n\n" + "\n\n".join(lines)
     return AiResponse(
         answer=answer,
         confidence=0.85 if excerpts else 0.0,
-        metadata={**policy_metadata(excerpts), "docs": len(excerpts)},
+        metadata={**policy_metadata(excerpts, lookup.vector_error), "docs": len(excerpts)},
     )
 
 
-def policy_tool_context(excerpts: list[PolicyExcerpt]) -> list[str]:
-    return [f"{excerpt.title}\n{excerpt.text}" for excerpt in excerpts] or [
-        NO_POLICY_EVIDENCE + " 확인되지 않은 정책을 추정하지 마세요."
+def policy_tool_context(lookup: PolicyLookup) -> list[str]:
+    return [f"{excerpt.title}\n{excerpt.text}" for excerpt in lookup.excerpts] or [
+        empty_policy_message(lookup.vector_error) + " 확인되지 않은 정책을 추정하지 마세요."
     ]
 
 

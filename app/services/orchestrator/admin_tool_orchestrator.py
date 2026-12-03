@@ -34,7 +34,7 @@ from app.services.tools.web_search_tool import (
     format_web_search_result,
 )
 from app.services.rag.policy_search import (
-    NO_POLICY_EVIDENCE, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
+    empty_policy_message, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
 )
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
@@ -1722,6 +1722,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
 
     all_tool_names: list[str] = []
     policy_matches = []
+    policy_vector_error = None
 
     for _round in range(MAX_ROUNDS):
         # 이번 라운드에서 실행할 tool_calls
@@ -1751,7 +1752,8 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
             # ── RAG 검색 ────────────────────────────────────────────────────
             elif tool_name == "rag_search":
                 found = retrieve_policy(str(args.get("query") or prompt))
-                policy_matches.extend(found)
+                policy_matches.extend(found.excerpts)
+                policy_vector_error = policy_vector_error or found.vector_error
                 context_docs = policy_tool_context(found)
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": "\n".join(context_docs)})
                 all_context.extend(context_docs)
@@ -1942,9 +1944,9 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
             clean, buttons = _extract_buttons(answer)
             metadata = {"buttons": buttons, "tools": all_tool_names, "model": used_model}
             if "rag_search" in all_tool_names:
-                metadata.update(policy_metadata(policy_matches))
+                metadata.update(policy_metadata(policy_matches, policy_vector_error))
                 if not policy_matches:
-                    clean = f"{NO_POLICY_EVIDENCE}\n\n{clean}"
+                    clean = f"{empty_policy_message(policy_vector_error)}\n\n{clean}"
             return AiResponse(
                 answer=clean,
                 confidence=0.95,
@@ -1971,9 +1973,9 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     clean, buttons = _extract_buttons(answer)
     metadata = {"buttons": buttons, "tools": all_tool_names, "model": used_model_f}
     if "rag_search" in all_tool_names:
-        metadata.update(policy_metadata(policy_matches))
+        metadata.update(policy_metadata(policy_matches, policy_vector_error))
         if not policy_matches:
-            clean = f"{NO_POLICY_EVIDENCE}\n\n{clean}"
+            clean = f"{empty_policy_message(policy_vector_error)}\n\n{clean}"
     return AiResponse(
         answer=clean,
         confidence=0.9,

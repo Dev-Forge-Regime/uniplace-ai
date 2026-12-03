@@ -35,7 +35,7 @@ def retrieve_context(req: AiRequest) -> list[str]:
             candidates.extend(_search_popular_posts())
     if not is_popular:
         # Milvus RAG 검색
-        candidates.extend(excerpt.text for excerpt in retrieve_policy(query))
+        candidates.extend(excerpt.text for excerpt in retrieve_policy(query).excerpts)
         candidates.extend(_lookup_static_context(req, query))
     unique_docs: list[str] = []
     for doc in candidates:
