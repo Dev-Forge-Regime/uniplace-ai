@@ -259,6 +259,20 @@ The Spring PR workflow checks against the AI repository's `main` branch by defau
 takes an `ai_ref` input. For a private AI repository, configure a read-only repository secret named
 `UNIPLACE_AI_READ_TOKEN` in the Spring repository.
 
+For a compatibility check, run the same command with the previous AI checkout and the current
+Spring checkout, then with the current AI checkout and the previous Spring checkout.
+
+### Order form restore check
+
+```bash
+python -m unittest discover -s tests -p 'test_order_form_retries.py'
+```
+
+The restore test copies the entire order form directory, including `.requests` and `.expirations`,
+into a fresh location. A replacement process reads that copy and returns the original result on retry.
+The test downloads the workbook by its existing link, compares its bytes and expiration, and verifies
+that the retry produces no additional event.
+
 ### Request tracing
 
 Spring and FastAPI return `X-Request-ID` in HTTP responses. They accept a single ID of up to 64 ASCII letters,
