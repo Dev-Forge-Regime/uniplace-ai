@@ -223,10 +223,10 @@ def payment_order_form(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSON
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
-def _require_internal_document_token(provided: str | None) -> None:
+def _require_internal_token(provided: str | None, unavailable: str) -> None:
     internal_token = (settings.ai_internal_token or "").strip()
     if not internal_token:
-        raise HTTPException(503, "Internal document access is unavailable")
+        raise HTTPException(503, unavailable)
     if not compare_digest(internal_token.encode(), (provided or "").encode()):
         raise HTTPException(401, "Unauthorized internal caller")
 
@@ -238,7 +238,7 @@ def payment_order_form_status(
 ) -> JSONResponse:
     from app.services.document.order_form_requests import OrderFormRequestInvalid, get_order_form_status
 
-    _require_internal_document_token(x_internal_token)
+    _require_internal_token(x_internal_token, "Internal document access is unavailable")
     headers = {"Cache-Control": "no-store"}
     try:
         owner = b64decode(x_order_owner or "", altchars=b"-_", validate=True).decode("utf-8")
@@ -260,7 +260,7 @@ def _require_active_order_form(form: Path) -> None:
 def download_payment_order_form(
     file_name: str, x_internal_token: str | None = Header(default=None),
 ) -> StreamingResponse:
-    _require_internal_document_token(x_internal_token)
+    _require_internal_token(x_internal_token, "Internal document access is unavailable")
 
     safe_name = Path(file_name).name
     if safe_name != file_name or not safe_name.lower().startswith("purchase_order_") or not safe_name.lower().endswith(".xlsx"):
@@ -307,11 +307,12 @@ def download_payment_order_form(
 
 # ── admin stock alerts ───────────────────────────────────────────────────────
 @router.get("/admin/stock-alerts")
-def get_stock_alerts(adminId: str = "") -> dict:
+def get_stock_alerts(adminId: str = "", x_internal_token: str | None = Header(default=None)) -> dict:
     """
     챗봇 open 시 호출 — 오늘 재고 부족 알림 반환.
     부족 상품 없으면 {"alert": null} 반환.
     """
+    _require_internal_token(x_internal_token, "Internal stock alerts are unavailable")
     try:
         from app.services.monitor.stock_alert_service import get_pending_alert
         message = get_pending_alert(adminId)

@@ -3,6 +3,7 @@ import os
 import unittest
 import warnings
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -15,6 +16,7 @@ os.environ.setdefault("LEGACY_EXECUTE_ENABLED", "true")
 
 from app.main import app
 from app.config.settings import settings
+from app.services.monitor import stock_alert_service
 
 
 class AiRestSmokeTest(unittest.TestCase):
@@ -122,6 +124,37 @@ class AiRestSmokeTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["metadata"], {"required_orders": 0})
         self.assertFalse(self.draft_dir.exists())
+
+    def test_daily_stock_alert_retries_a_failed_lookup_and_expires_at_seoul_midnight(self) -> None:
+        stock = stock_alert_service
+        path = "/api/v1/ai/admin/stock-alerts"
+        first = datetime(2026, 12, 3, 0, 5, tzinfo=timezone.utc)
+        midnight = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+        rows = [{"building_nm": "합성 건물", "prod_nm": "테스트 물품", "stock": 0}]
+        headers = {"X-Internal-Token": "synthetic-alert-token"}
+        with (
+            patch.object(settings, "ai_internal_token", headers["X-Internal-Token"]),
+            patch.object(stock, "_last_alert", None),
+            patch.object(stock, "datetime") as clock,
+            patch.object(stock, "execute_tool", side_effect=[{"success": False}, {"success": True, "data": rows}]) as tool,
+            patch.object(stock.time, "sleep", side_effect=[None, None, InterruptedError]),
+        ):
+            clock.now.side_effect = first.astimezone
+            with self.assertRaises(InterruptedError):
+                stock._loop()
+            self.assertEqual(tool.call_count, 2)
+            tool.assert_called_with("list_low_stock_alerts", {})
+            self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(self.client.get(path, headers={"X-Internal-Token": "incorrect"}).status_code, 401)
+            with patch.object(settings, "ai_internal_token", ""):
+                self.assertEqual(self.client.get(path, headers=headers).status_code, 503)
+            result = self.client.get(path, headers=headers).json()["alert"]
+            self.assertIn("2026-12-03", result)
+            self.assertIn("테스트 물품", result)
+            self.assertIn("품절", result)
+
+            clock.now.side_effect = midnight.astimezone
+            self.assertEqual(self.client.get(path, headers=headers).json(), {"alert": None})
 
     def test_rag_admin_endpoints(self) -> None:
         endpoints = [
