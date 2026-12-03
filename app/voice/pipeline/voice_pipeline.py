@@ -94,13 +94,11 @@ class VoicePipeline:
             tts_speed: TTS 속도
             output_format: 출력 포맷 (wav/mp3/ogg)
         """
-        logger.info(f"[Pipeline] 시작: {audio_input}")
-
         # 1. STT
         logger.info("[Pipeline] STT 처리 중...")
         transcription = self.stt.transcribe(audio_input, language=language)
         detected_lang = transcription.language
-        logger.info(f"[Pipeline] STT 완료: '{transcription.text[:80]}' ({detected_lang})")
+        logger.info("[Pipeline] STT completed language=%s", detected_lang)
 
         # 2. 텍스트 후처리 (선택)
         processed_text = transcription.text

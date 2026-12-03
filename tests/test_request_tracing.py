@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import unittest
 from time import sleep
@@ -14,9 +15,81 @@ from app.core.request_trace import REQUEST_ID_HEADER, RequestTraceMiddleware, ti
 from app.main import app
 from app.services.orchestrator import tool_orchestrator
 from app.services.tools import tool_executor
+from app.voice.stt.whisper_stt import WhisperSTT
 
 
 class RequestTracingTest(unittest.TestCase):
+    def test_property_provider_health_only_exposes_configuration_flags(self):
+        client = TestClient(app)
+        with (
+            patch.object(settings, "molit_api_key", ""),
+            patch.object(settings, "kakao_map_api_key", "synthetic-kakao-key"),
+            patch.dict(os.environ, {"MOLIT_API_KEY": "synthetic-molit-key"}),
+        ):
+            result = client.get("/health/molit")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {"molit_key_loaded": True, "kakao_key_loaded": True})
+        with (
+            patch.object(settings, "molit_api_key", ""),
+            patch.object(settings, "kakao_map_api_key", ""),
+            patch.dict(os.environ, {"MOLIT_API_KEY": ""}),
+        ):
+            self.assertEqual(client.get("/health/molit").json(), {
+                "molit_key_loaded": False, "kakao_key_loaded": False,
+            })
+
+    def test_voice_responses_keep_audio_and_transcripts_out_of_logs(self):
+        transcript = "합성 비공개 음성 전사"
+        segment = SimpleNamespace(start=0, end=1, text=transcript)
+        info = SimpleNamespace(language="ko", language_probability=0.9, duration=1)
+        whisper = WhisperSTT()
+        whisper._model = SimpleNamespace(transcribe=lambda *args, **kwargs: ([segment], info))
+        pipeline = SimpleNamespace(
+            stt_only=whisper.transcribe,
+            tts_only=lambda *args, **kwargs: SimpleNamespace(audio_bytes=b"synthetic-waveform"),
+        )
+        client = TestClient(app)
+        with (
+            patch("app.api.v1.routes_ai_rest.get_voice_pipeline", return_value=pipeline),
+            self.assertLogs(level="INFO") as logs,
+        ):
+            speech = client.post("/api/v1/ai/voice/stt", files={"file": ("sample.wav", b"sample")})
+            audio = client.post("/api/v1/ai/voice/tts", data={"text": transcript})
+        self.assertEqual(speech.status_code, 200)
+        self.assertEqual(speech.json(), {"text": transcript, "language": "ko"})
+        self.assertEqual(audio.status_code, 200)
+        self.assertEqual(audio.headers["content-type"], "audio/wav")
+        self.assertEqual(audio.content, b"synthetic-waveform")
+        self.assertIn("STT completed language=ko", "\n".join(logs.output))
+        self.assertNotIn(transcript, "\n".join(logs.output))
+
+    def test_failed_voice_requests_return_generic_errors_and_remove_temporary_files(self):
+        private_error = "synthetic voice provider diagnostic"
+        temporary_files = []
+
+        def fail_stt(path, **kwargs):
+            temporary_files.append(path)
+            raise OSError(private_error)
+
+        def fail_tts(*args, **kwargs):
+            raise ValueError(private_error)
+
+        client = TestClient(app)
+        pipeline = SimpleNamespace(stt_only=fail_stt, tts_only=fail_tts)
+        with (
+            patch("app.api.v1.routes_ai_rest.get_voice_pipeline", return_value=pipeline),
+            self.assertLogs(level="INFO") as logs,
+        ):
+            speech = client.post("/api/v1/ai/voice/stt", files={"file": ("sample.wav", b"sample")})
+            audio = client.post("/api/v1/ai/voice/tts", data={"text": "fixture"})
+        self.assertEqual(speech.status_code, 500)
+        self.assertEqual(audio.status_code, 500)
+        self.assertEqual(speech.json(), {"detail": "음성 인식 중 오류가 발생했습니다."})
+        self.assertEqual(audio.json(), {"detail": "음성 합성 중 오류가 발생했습니다."})
+        self.assertEqual(len(temporary_files), 1)
+        self.assertFalse(temporary_files[0].exists())
+        self.assertNotIn(private_error, "\n".join(logs.output))
+
     def test_echoes_a_valid_id_and_logs_the_route_without_query_data(self):
         with self.assertLogs("app.core.request_trace", level="INFO") as logs:
             response = TestClient(app).get(
