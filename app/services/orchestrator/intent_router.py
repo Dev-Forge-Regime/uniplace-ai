@@ -50,7 +50,7 @@ class IntentRouter:
                         f"제목: {r.get('title','')} | "
                         f"조회수: {r.get('read_count',0)} | 좋아요: {r.get('like_count',0)}"
                     )
-                answer = generate_answer(req, docs)
+                answer = _lookup_answer(req, docs, structured)
             else:
                 answer = "리뷰 데이터를 찾을 수 없습니다."
             return AiResponse(answer=answer, confidence=0.85, metadata={"count": len(items)})
@@ -141,7 +141,7 @@ class IntentRouter:
             available  = [s for s in slots_data if s.get("available")]
             docs = [f"{s.get('date')} {s.get('start_time','').split('T')[-1][:5]} 예약 가능" for s in available[:6]]
             docs.insert(0, guide)
-            answer = generate_answer(req, docs)
+            answer = _lookup_answer(req, docs, structured)
             return AiResponse(answer=answer, confidence=0.88, metadata={"available_slots": len(available)})
 
         # ── 회사 정보/연락처 ──────────────────────────────────────────
@@ -157,7 +157,7 @@ class IntentRouter:
                 ]
             else:
                 docs = ["회사 정보를 불러오는 중 오류가 발생했습니다."]
-            answer = generate_answer(req, docs)
+            answer = _lookup_answer(req, docs, structured)
             return AiResponse(answer=answer, confidence=0.95)
 
         # ── 전체 빌딩 목록 ────────────────────────────────────────────
@@ -173,7 +173,7 @@ class IntentRouter:
                         f"[등록된 빌딩 목록 — 총 {len(available_building_names)}개]",
                         *[f"빌딩명: {nm}" for nm in available_building_names],
                     ]
-                    answer = generate_answer(req, docs)
+                    answer = _lookup_answer(req, docs, structured)
                     return AiResponse(answer=answer, confidence=0.7,
                                       metadata={"building_count": len(available_building_names)})
                 return AiResponse(answer="등록된 빌딩 정보를 찾을 수 없습니다.", confidence=0.5)
@@ -210,7 +210,7 @@ class IntentRouter:
             if available_building_names:
                 docs.append(f"[전체 등록 빌딩명: {', '.join(available_building_names)}]")
 
-            answer = generate_answer(req, docs)
+            answer = _lookup_answer(req, docs, structured)
             return AiResponse(answer=answer, confidence=0.95, metadata={"building_count": len(items)})
 
         # ── 내 계약 조회 ──────────────────────────────────────────────
@@ -234,7 +234,7 @@ class IntentRouter:
                     f" | 관리비: {_fmt_price(i.get('manage_fee'))}원"
                     f" | 납부일: {i.get('payment_day','')}일"
                 )
-            answer = generate_answer(req, docs)
+            answer = _lookup_answer(req, docs, structured)
             return AiResponse(answer=answer, confidence=0.92, metadata={"count": len(items)})
 
         # ── 내 공용시설 예약 ──────────────────────────────────────────
@@ -251,7 +251,7 @@ class IntentRouter:
                 f" | 상태: {_reservation_st_ko(i.get('status',''))}"
                 for i in items
             ]
-            answer = generate_answer(req, docs)
+            answer = _lookup_answer(req, docs, structured)
             return AiResponse(answer=answer, confidence=0.92, metadata={"count": len(items)})
 
         # ── 내 투어 예약 ──────────────────────────────────────────────
@@ -268,7 +268,7 @@ class IntentRouter:
                 f" | 상태: {_tour_st_ko(i.get('tour_st',''))}"
                 for i in items
             ]
-            answer = generate_answer(req, docs)
+            answer = _lookup_answer(req, docs, structured)
             return AiResponse(answer=answer, confidence=0.92, metadata={"count": len(items)})
 
         # ── 내 민원 현황 ──────────────────────────────────────────────
@@ -290,7 +290,7 @@ class IntentRouter:
                     f" | 중요도: {_importance_ko(i.get('importance',''))}"
                     f" | 접수일: {i.get('created_at','')[:10] if i.get('created_at') else ''}"
                 )
-            answer = generate_answer(req, docs)
+            answer = _lookup_answer(req, docs, structured)
             return AiResponse(answer=answer, confidence=0.92, metadata={"count": len(items)})
 
         # ── 커뮤니티 콘텐츠 모더레이션 ───────────────────────────────
@@ -303,6 +303,10 @@ class IntentRouter:
 
 
 # ── 한국어 변환 헬퍼 ──────────────────────────────────────────────────────────
+
+def _lookup_answer(req: AiRequest, docs: list[str], structured: bool) -> str:
+    return "\n".join(docs) if structured else generate_answer(req, docs)
+
 
 def _room_type_ko(value: str) -> str:
     return {

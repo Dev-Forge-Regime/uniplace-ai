@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from app.config.settings import resolve_runtime_path, settings
+from app.api.v1.contract import CONTRACT_VERSION, INTENT_CONTRACT
 from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
@@ -26,6 +27,7 @@ from app.services.rag.reindex_daemon import trigger_reindex
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
+compatibility_router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
 
 _voice_pipeline = None
 
@@ -59,26 +61,31 @@ def _set_intent(payload: Dict[str, Any], default_intent: str) -> None:
     if not payload.get("intent"):
         payload["intent"] = default_intent
 
+
+@router.get("/contract")
+def get_contract() -> dict:
+    return {"version": CONTRACT_VERSION, "intents": INTENT_CONTRACT}
+
 # ── fallback ──────────────────────────────────────────────────────────────────
-@router.post("/execute", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/execute", response_model=AiResponse, responses=ERROR_RESPONSES)
 def execute(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     _set_intent(payload, "GENERAL_QA")
     return _run(payload)
 
 # ── chat/general-qa ───────────────────────────────────────────────────────────
-@router.post("/chat/general-qa", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/chat/general-qa", response_model=AiResponse, responses=ERROR_RESPONSES)
 def general_qa(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     _set_intent(payload, "GENERAL_QA")
     return _run(payload)
 
 # ── chat/agent-chatbot ────────────────────────────────────────────────────────
-@router.post("/chat/agent-chatbot", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/chat/agent-chatbot", response_model=AiResponse, responses=ERROR_RESPONSES)
 def agent_chatbot(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     _set_intent(payload, "AI_AGENT_CHATBOT")
     return _run(payload)
 
 
-@router.post("/chat/admin-chatbot", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/chat/admin-chatbot", response_model=AiResponse, responses=ERROR_RESPONSES)
 def admin_chatbot(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     # Keep parity with legacy route: admin path uses admin_tool_orchestrator.
     if not payload.get("intent"):
@@ -87,7 +94,7 @@ def admin_chatbot(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     return run_admin_tool_orchestrator(req)
 
 # ── chat/voice-assistant ──────────────────────────────────────────────────────
-@router.post("/chat/voice-assistant", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/chat/voice-assistant", response_model=AiResponse, responses=ERROR_RESPONSES)
 def voice_assistant(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     if not payload.get("prompt"):
         slots = payload.get("slots") or {}
@@ -102,23 +109,23 @@ def rag_search(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse
     return _run(payload, structured_intent="AI_AGENT_RAG_SEARCH")
 
 # ── community ─────────────────────────────────────────────────────────────────
-@router.post("/community/content-search", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/community/content-search", response_model=AiResponse, responses=ERROR_RESPONSES)
 def community_content_search(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     _set_intent(payload, "COMMUNITY_CONTENT_SEARCH")
     return _run(payload)
 
-@router.post("/community/content-moderation", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/community/content-moderation", response_model=AiResponse, responses=ERROR_RESPONSES)
 def community_content_moderation(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     _set_intent(payload, "COMMUNITY_CONTENT_MODERATION")
     return _run(payload)
 
 # ── contracts ─────────────────────────────────────────────────────────────────
-@router.post("/contracts/renewal-recommendations", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/contracts/renewal-recommendations", response_model=AiResponse, responses=ERROR_RESPONSES)
 def contract_renewal(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     _set_intent(payload, "CONTRACT_RENEWAL_RECOMMEND")
     return _run(payload)
 
-@router.post("/contracts/anomaly-detections", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/contracts/anomaly-detections", response_model=AiResponse, responses=ERROR_RESPONSES)
 def contract_anomaly(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     _set_intent(payload, "CONTRACT_ANOMALY_DETECTION")
     return _run(payload)
@@ -127,6 +134,46 @@ def contract_anomaly(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONRe
 @router.post("/rooms/availability-searches", response_model=AiResponse, responses=ERROR_RESPONSES)
 def room_availability(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     return _run(payload, structured_intent="ROOM_AVAILABILITY_SEARCH")
+
+
+@router.post("/rooms/list", response_model=AiResponse, responses=ERROR_RESPONSES)
+def building_list(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    return _run(payload, structured_intent="BUILDING_LIST")
+
+
+@router.post("/reviews/info", response_model=AiResponse, responses=ERROR_RESPONSES)
+def review_info(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    return _run(payload, structured_intent="REVIEW_INFO")
+
+
+@router.post("/tours/info", response_model=AiResponse, responses=ERROR_RESPONSES)
+def tour_info(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    return _run(payload, structured_intent="TOUR_INFO")
+
+
+@router.post("/company/info", response_model=AiResponse, responses=ERROR_RESPONSES)
+def company_info(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    return _run(payload, structured_intent="COMPANY_INFO")
+
+
+@router.post("/my/contract", response_model=AiResponse, responses=ERROR_RESPONSES)
+def my_contract(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    return _run(payload, structured_intent="MY_CONTRACT")
+
+
+@router.post("/my/reservation", response_model=AiResponse, responses=ERROR_RESPONSES)
+def my_reservation(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    return _run(payload, structured_intent="MY_RESERVATION")
+
+
+@router.post("/my/tour", response_model=AiResponse, responses=ERROR_RESPONSES)
+def my_tour(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    return _run(payload, structured_intent="MY_TOUR")
+
+
+@router.post("/my/complain", response_model=AiResponse, responses=ERROR_RESPONSES)
+def my_complain(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    return _run(payload, structured_intent="MY_COMPLAIN")
 
 # ── common-spaces ─────────────────────────────────────────────────────────────
 @router.post("/common-spaces/recommendations", response_model=AiResponse, responses=ERROR_RESPONSES)
@@ -142,7 +189,7 @@ def payment_summary(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONRes
 def payment_status(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     return _run(payload, structured_intent="PAYMENT_STATUS_SUMMARY")
 
-@router.post("/payments/order-suggestions", response_model=AiResponse, responses=ERROR_RESPONSES)
+@compatibility_router.post("/payments/order-suggestions", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     from app.services.document.payment_order_suggestion import suggest_order_from_payment
     parsed = parse_ai_request({**payload, "intent": "PAYMENT_ORDER_SUGGESTION"})
@@ -296,7 +343,7 @@ def roomservice_stock(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONR
     return _run(payload, structured_intent="ROOMSERVICE_STOCK_MONITOR")
 
 
-@router.post("/operations/complaint-priority-classification")
+@compatibility_router.post("/operations/complaint-priority-classification")
 def complaint_priority(payload: Dict[str, Any] = Body(...)):
     """
     Java ComplainAiClient 전용 엔드포인트.
@@ -367,7 +414,7 @@ def room_recommendation(payload: Dict[str, Any] = Body(...)):
 
 
 # ── voice STT/TTS ─────────────────────────────────────────────────────────────
-@router.post("/voice/stt")
+@compatibility_router.post("/voice/stt")
 async def speech_to_text(
     file: UploadFile = File(...),
     language: Optional[str] = Form(None),
@@ -388,7 +435,7 @@ async def speech_to_text(
         tmp_path.unlink(missing_ok=True)
     return {"text": result.text, "language": result.language}
 
-@router.post("/voice/tts")
+@compatibility_router.post("/voice/tts")
 async def text_to_speech(
     text: str = Form(...),
     lang: Optional[str] = Form(None),
