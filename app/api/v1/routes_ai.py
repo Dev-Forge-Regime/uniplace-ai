@@ -6,13 +6,10 @@ AI 라우터 — UNI PLACE FastAPI
 관리자용 분석 기능(anomaly detection 등)만 별도 유지.
 """
 import logging
-from pathlib import Path
-import tempfile
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
-from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
-##
+from fastapi import APIRouter, Body
+
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
@@ -26,20 +23,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
 
 ERROR_RESPONSES = {400: {"description": "Bad Request"}, 500: {"description": "Internal Server Error"}}
-
-_voice_pipeline = None
-
-
-def _voice():
-    global _voice_pipeline
-    if _voice_pipeline is None:
-        try:
-            from app.voice.pipeline.voice_pipeline import VoicePipeline
-            _voice_pipeline = VoicePipeline()
-        except Exception as e:
-            logger.warning("VoicePipeline init failed type=%s", type(e).__name__)
-    return _voice_pipeline
-
 
 def _req(payload: Dict[str, Any], intent: str = "AI_AGENT_CHATBOT") -> AiRequest:
     if not payload.get("intent"):
@@ -134,40 +117,3 @@ def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     req = _req(payload, "PAYMENT_ORDER_SUGGESTION")
     answer, metadata = suggest_order_from_payment(req)
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
-
-
-# ── 음성 STT/TTS ──────────────────────────────────────────────────────────────
-
-@router.post("/voice/stt")
-async def speech_to_text(file: UploadFile = File(...), language: Optional[str] = Form(None)):
-    pipeline = _voice()
-    if not pipeline:
-        raise HTTPException(503, "STT 서비스 미준비")
-    content = await file.read()
-    suffix = Path(file.filename or "audio.wav").suffix or ".wav"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = Path(tmp.name)
-    try:
-        result = pipeline.stt_only(tmp_path, language=language)
-    except Exception as e:
-        raise HTTPException(500, str(e))
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    return {"text": result.text, "language": result.language}
-
-
-@router.post("/voice/tts")
-async def text_to_speech(
-    text: str = Form(...), lang: Optional[str] = Form(None),
-    speed: float = Form(1.0), output_format: str = Form("wav"),
-):
-    pipeline = _voice()
-    if not pipeline:
-        raise HTTPException(503, "TTS 서비스 미준비")
-    try:
-        result = pipeline.tts_only(text, lang=lang, speed=speed, output_format=output_format)
-    except Exception as e:
-        raise HTTPException(500, str(e))
-    media = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
-    return Response(content=result.audio_bytes, media_type=media.get(output_format, "audio/wav"))

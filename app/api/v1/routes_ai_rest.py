@@ -414,7 +414,7 @@ def room_recommendation(payload: Dict[str, Any] = Body(...)):
 
 
 # ── voice STT/TTS ─────────────────────────────────────────────────────────────
-@compatibility_router.post("/voice/stt")
+@router.post("/voice/stt")
 async def speech_to_text(
     file: UploadFile = File(...),
     language: Optional[str] = Form(None),
@@ -429,13 +429,14 @@ async def speech_to_text(
         tmp_path = Path(tmp.name)
     try:
         result = pipeline.stt_only(tmp_path, language=language)
-    except Exception as e:
-        raise HTTPException(500, str(e))
+    except Exception as exc:
+        logger.warning("Speech recognition failed type=%s", type(exc).__name__)
+        raise HTTPException(500, "음성 인식 중 오류가 발생했습니다.") from None
     finally:
         tmp_path.unlink(missing_ok=True)
     return {"text": result.text, "language": result.language}
 
-@compatibility_router.post("/voice/tts")
+@router.post("/voice/tts")
 async def text_to_speech(
     text: str = Form(...),
     lang: Optional[str] = Form(None),
@@ -447,8 +448,9 @@ async def text_to_speech(
         raise HTTPException(503, "TTS 서비스 미준비")
     try:
         result = pipeline.tts_only(text, lang=lang, speed=speed, output_format=output_format)
-    except Exception as e:
-        raise HTTPException(500, str(e))
+    except Exception as exc:
+        logger.warning("Speech synthesis failed type=%s", type(exc).__name__)
+        raise HTTPException(500, "음성 합성 중 오류가 발생했습니다.") from None
     media_types = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
     return Response(content=result.audio_bytes, media_type=media_types.get(output_format, "audio/wav"))
 

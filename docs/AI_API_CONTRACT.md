@@ -320,6 +320,11 @@ document contents, credentials, and upstream error bodies out of these logs. Une
 before a response starts return a generic 500 with the same request ID.
 Order-form replay uses the `requestId` field in the JSON body.
 
+`GET /health/molit` reports `molit_key_loaded` and `kakao_key_loaded` as booleans. Both flags
+describe provider configuration. Speech-to-text and text-to-speech use the same routes in both
+legacy modes. They return transcripts and audio on success, and a short generic message on a
+processing error. Speech diagnostics record language, timing and error type.
+
 ## Data access for generated SQL (FastAPI -> Spring)
 
 The chatbot's text-to-SQL tools send SQL to Spring's `/v1/ai/tools/execute`, which runs it. What that SQL may read is

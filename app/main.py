@@ -111,23 +111,8 @@ def health() -> dict[str, str]:
 
 
 @app.get("/health/molit")
-def health_molit() -> dict:
-    settings_key = getattr(settings, "molit_api_key", "") or ""
-    env_key = os.environ.get("MOLIT_API_KEY", "")
-    final_key = settings_key or env_key
-
-    def preview(key: str) -> str:
-        if not key:
-            return "not_set"
-        if len(key) <= 8:
-            return "set"
-        return f"{key[:4]}****{key[-4:]}"
-
+def health_molit() -> dict[str, bool]:
     return {
-        "molit_key_loaded": bool(final_key),
-        "molit_key_preview": preview(final_key),
-        "source": "settings/.env" if settings_key else ("os.environ" if env_key else "none"),
-        "env_file": str(settings.model_config.get("env_file", "unknown")),
-        "kakao_key_loaded": bool(getattr(settings, "kakao_map_api_key", "")),
-        "tip": ".env set MOLIT_API_KEY then restart uvicorn",
+        "molit_key_loaded": bool(settings.molit_api_key or os.getenv("MOLIT_API_KEY")),
+        "kakao_key_loaded": bool(settings.kakao_map_api_key),
     }

@@ -137,10 +137,8 @@ class WhisperSTT:
             processing_time_s=processing_time,
         )
 
-        logger.info(
-            f"STT 완료 | 언어: {result.language} ({result.language_probability:.0%}) | "
-            f"RTF: {result.rtf:.2f} | 텍스트: {result.text[:60]}..."
-        )
+        logger.info("STT completed language=%s confidence=%.0f%% rtf=%.2f",
+                    result.language, result.language_probability * 100, result.rtf)
         return result
 
     def transcribe_stream(
