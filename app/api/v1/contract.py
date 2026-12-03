@@ -12,6 +12,11 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
         "required": ["prompt"],
         "optional": ["userId", "userSegment", "topic", "keyword", "slots.*"],
     },
+    "ADMIN_CHATBOT": {
+        "endpoint": "/api/v1/ai/chat/admin-chatbot",
+        "required": ["prompt"],
+        "optional": ["userId", "slots.*"],
+    },
     "VOICE_CHATBOT": {
         "endpoint": "/api/v1/ai/chat/voice-assistant",
         "required": [],
@@ -97,5 +102,45 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
         "endpoint": "/api/v1/ai/operations/complaint-priority-classification",
         "required": [],
         "optional": ["userId", "compId", "compTitle", "compCtnt", "compSt", "keyword", "priorityScore", "items", "slots.*"],
+    },
+    "BUILDING_LIST": {
+        "endpoint": "/api/v1/ai/rooms/list",
+        "required": [],
+        "optional": ["items", "availableBuildingNames", "appliedFilters", "slots.*"],
+    },
+    "REVIEW_INFO": {
+        "endpoint": "/api/v1/ai/reviews/info",
+        "required": [],
+        "optional": ["items", "sortBy", "slots.*"],
+    },
+    "TOUR_INFO": {
+        "endpoint": "/api/v1/ai/tours/info",
+        "required": [],
+        "optional": ["items", "tourGuide", "slots.*"],
+    },
+    "COMPANY_INFO": {
+        "endpoint": "/api/v1/ai/company/info",
+        "required": [],
+        "optional": ["companyInfo", "slots.*"],
+    },
+    "MY_CONTRACT": {
+        "endpoint": "/api/v1/ai/my/contract",
+        "required": [],
+        "optional": ["userId", "items", "authRequired", "sortBy", "slots.*"],
+    },
+    "MY_RESERVATION": {
+        "endpoint": "/api/v1/ai/my/reservation",
+        "required": [],
+        "optional": ["userId", "items", "authRequired", "slots.*"],
+    },
+    "MY_TOUR": {
+        "endpoint": "/api/v1/ai/my/tour",
+        "required": [],
+        "optional": ["userId", "items", "guide", "slots.*"],
+    },
+    "MY_COMPLAIN": {
+        "endpoint": "/api/v1/ai/my/complain",
+        "required": [],
+        "optional": ["userId", "items", "authRequired", "sortBy", "slots.*"],
     },
 }

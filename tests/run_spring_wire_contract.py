@@ -45,7 +45,7 @@ def run(backend: Path, gradle_options: list[str]) -> int:
                "LLM_PROVIDER": "openai",
                "OPENAI_API_KEY": "",
                "RAG_SOURCE_DIR": str(policies),
-               "LEGACY_EXECUTE_ENABLED": "true",
+               "LEGACY_EXECUTE_ENABLED": os.environ.get("LEGACY_EXECUTE_ENABLED", "true"),
                "DOCUMENT_OUTPUT_DIR": str(Path(scratch) / "drafts"),
                "PAYMENT_ORDER_OUTPUT_DIR": str(Path(scratch) / "workbooks")}
         app = subprocess.Popen(

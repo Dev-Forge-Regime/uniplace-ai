@@ -10,6 +10,7 @@ This document is the single source of truth for intent-to-endpoint mapping.
 |---|---|---|---|
 | `GENERAL_QA` | `/ai/chat` | `/api/v1/ai/chat/general-qa` | `prompt` required |
 | `AI_AGENT_CHATBOT` | `/ai/chat/agent-chatbot` | `/api/v1/ai/chat/agent-chatbot` | chatbot mode |
+| `ADMIN_CHATBOT` | `/ai/chat/admin-chatbot` | `/api/v1/ai/chat/admin-chatbot` | current administrator |
 | `VOICE_CHATBOT` | `/ai/chat/voice` | `/api/v1/ai/chat/voice-assistant` | faster-whisper + melotts |
 | `AI_AGENT_RAG_SEARCH` | `/ai/search/rag` | `/api/v1/ai/search/rag` | rag search mode |
 | `COMMUNITY_CONTENT_SEARCH` | `/ai/community/search` | `/api/v1/ai/community/content-search` | topic/keyword/search |
@@ -21,8 +22,17 @@ This document is the single source of truth for intent-to-endpoint mapping.
 | `PAYMENT_SUMMARY_DOCUMENT` | `/ai/payment/summary` | `/api/v1/ai/payments/summary-documents` | summary document text |
 | `PAYMENT_STATUS_SUMMARY` | `/ai/payment/status` | `/api/v1/ai/payments/status-summaries` | payment status text |
 | `PAYMENT_ORDER_SUGGESTION` | `/ai/payment/order-suggestion` | `/api/v1/ai/payments/order-suggestions` | payment-based purchase draft |
+| `PAYMENT_ORDER_FORM_CREATE` | `/ai/payment/order-form` | `/api/v1/ai/payments/order-forms` | administrator workbook and retry key |
 | `ROOMSERVICE_STOCK_MONITOR` | `/ai/roomservice/stock` | `/api/v1/ai/operations/roomservice-stock-monitoring` | stock shortage detection |
 | `COMPLAIN_PRIORITY_CLASSIFY` | `/ai/complain/priority` | `/api/v1/ai/operations/complaint-priority-classification` | priority scoring |
+| `BUILDING_LIST` | `/ai/chat/agent-chatbot` | `/api/v1/ai/rooms/list` | buildings selected by Spring |
+| `REVIEW_INFO` | `/ai/chat/agent-chatbot` | `/api/v1/ai/reviews/info` | reviews selected by Spring |
+| `TOUR_INFO` | `/ai/chat/agent-chatbot` | `/api/v1/ai/tours/info` | availability computed by Spring |
+| `COMPANY_INFO` | `/ai/chat/agent-chatbot` | `/api/v1/ai/company/info` | company contact details |
+| `MY_CONTRACT` | `/ai/chat/agent-chatbot` | `/api/v1/ai/my/contract` | current account's contracts |
+| `MY_RESERVATION` | `/ai/chat/agent-chatbot` | `/api/v1/ai/my/reservation` | current account's space bookings |
+| `MY_TOUR` | `/ai/chat/agent-chatbot` | `/api/v1/ai/my/tour` | tour credentials checked in Spring |
+| `MY_COMPLAIN` | `/ai/chat/agent-chatbot` | `/api/v1/ai/my/complain` | current account's complaints |
 
 ## Payload compatibility rules
 
@@ -31,6 +41,10 @@ This document is the single source of truth for intent-to-endpoint mapping.
 3. FastAPI normalizes slot names by snake_case/camelCase (`get_slot`).
 4. Spring sends `X-AI-Contract-Version` header for version tracking.
 5. FastAPI exposes `/api/v1/ai/contract` for contract introspection.
+
+The building, review, tour, company and account lookups format the records supplied by Spring
+without a model call. For `MY_TOUR`, Spring sends only the matching records or the instructions
+for a lookup. It keeps the lookup phone number and password on the Spring side.
 
 ### Structured common-space recommendations
 
@@ -250,6 +264,7 @@ With JDK 21 and the Python dependencies from `requirements.txt`, run this from t
 
 ```bash
 python tests/run_spring_wire_contract.py /path/to/IBM-1st-Project/uni-place-backend --no-daemon
+LEGACY_EXECUTE_ENABLED=false python tests/run_spring_wire_contract.py /path/to/IBM-1st-Project/uni-place-backend --no-daemon
 ```
 
 The runner starts FastAPI on a local port and exercises the Spring gateway over HTTP. It checks OpenAPI

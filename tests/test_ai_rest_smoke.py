@@ -1,10 +1,13 @@
 import json
 import os
 import unittest
+import warnings
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("AI_ADMIN_API_KEY", "test-admin-key")
@@ -77,6 +80,40 @@ class AiRestSmokeTest(unittest.TestCase):
                 self.assertEqual(200, response.status_code, msg=f"{path} -> {response.status_code} {response.text}")
                 if path in draft_kinds:
                     self._assert_draft(response, draft_kinds[path])
+
+    def test_openapi_and_live_routes_agree_on_the_intent_contract(self) -> None:
+        routes = Counter(
+            (route.path, method.lower())
+            for route in app.routes if isinstance(route, APIRoute)
+            for method in route.methods
+        )
+        self.assertEqual([key for key, count in routes.items() if count > 1], [])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="Duplicate Operation ID")
+            response = self.client.get("/openapi.json")
+        self.assertEqual(response.status_code, 200, response.text)
+        paths = response.json()["paths"]
+        operations = [details["operationId"] for methods in paths.values() for details in methods.values()]
+        self.assertEqual(len(operations), len(set(operations)))
+
+        contract = self.client.get("/api/v1/ai/contract").json()
+        self.assertEqual(contract["version"], "2026-03-08.3")
+        for intent, endpoint in contract["intents"].items():
+            with self.subTest(intent=intent):
+                self.assertIn("post", paths[endpoint["endpoint"]])
+                self.assertEqual(routes[(endpoint["endpoint"], "post")], 1)
+
+    def test_lookup_uses_the_fixed_intent_and_all_supplied_rows_without_a_model(self) -> None:
+        with patch("app.services.orchestrator.intent_router.generate_answer", side_effect=AssertionError):
+            response = self.client.post("/api/v1/ai/my/reservation", json={
+                "intent": "GENERAL_QA", "userId": "synthetic-tenant",
+                "items": [{"space_nm": "회의실"}, {"space_nm": "라운지"}],
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertIn("회의실", result["answer"])
+        self.assertIn("라운지", result["answer"])
+        self.assertEqual(result["metadata"]["count"], 2)
 
     def test_healthy_roomservice_stock_has_no_order_draft(self) -> None:
         response = self.client.post("/api/v1/ai/operations/roomservice-stock-monitoring", json={
