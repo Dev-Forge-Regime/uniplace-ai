@@ -79,7 +79,7 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         source = {"source": "payment", "as_of": "2026-12-01T01:02:03Z"}
         payload = {"userId": "tenant", "slots": {
             "payment_id": 34, "payment_amounts": amounts, "payment_source": source, "total_price": 2147483648,
-            "payment_st": "paid", "service_goods_nm": "=1+1",
+            "payment_st": "paid", "service_goods_nm": "=1+1", "paid_at": "2026-11-30T15:00:01Z",
         }}
 
         def upload(path, **kwargs):
@@ -90,6 +90,8 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                 self.assertEqual(cells["결제 요청 금액"], "2,147,483,648원")
                 self.assertEqual(cells["실결제금액"], "0원")
                 self.assertEqual(cells["결제 상태"], "결제완료")
+                self.assertEqual(cells["결제 일자"], "2026-12-01 00:00:01 (KST)")
+                self.assertIn("(KST)", workbook.active["A2"].value)
                 service_label = next(row[1] for row in workbook.active if row[0].value == "결제 항목")
                 self.assertEqual(service_label.value, "=1+1")
                 self.assertEqual(service_label.data_type, "s")
@@ -111,6 +113,7 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         result = response.json()
         self.assertIn("요청 금액: 2,147,483,648원 | 실결제금액: 0원", result["answer"])
+        self.assertIn("결제일: 2026-12-01 00:00:01 (KST)", result["answer"])
         self.assertEqual(result["metadata"]["payment_amounts"], amounts)
         self.assertEqual(result["metadata"]["payment_source"], source)
         self.assertEqual(result["metadata"]["file_id"], 34)
@@ -203,9 +206,11 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
             answer = response.json()["answer"]
             self.assertIn("요청 금액: 2,147,483,648원 | 실결제금액: 0원", answer)
             self.assertIn("납부 완료", answer)
+            self.assertIn("결제일: 2026-12-01 00:00:00 (KST)", answer)
             self.assertNotIn("연체", answer)
             summary = response.json()["metadata"]["payment_status_summary"]
             self.assertEqual(summary["payment_id"], 42)
+            self.assertEqual(summary["paid_at"], "2026-12-01T00:00:00")
             self.assertEqual(summary["payment_amounts"], amounts)
             self.assertEqual(draft.call_args.kwargs["payload"], summary)
             self.assertNotIn("payment_amounts", event.call_args.args[1]["summary"])
