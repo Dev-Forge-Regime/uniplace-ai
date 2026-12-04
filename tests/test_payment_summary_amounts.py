@@ -1,5 +1,6 @@
 import unittest
 from base64 import urlsafe_b64encode
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -10,7 +11,8 @@ from openpyxl import load_workbook
 from app.config.settings import settings
 from app.main import app
 from app.schemas.ai_response import AiResponse
-from app.services.document import payment_summary_doc
+from app.services.document import order_form_generator, payment_summary_doc
+from app.services.orchestrator import admin_tool_orchestrator
 
 
 class PaymentSummaryAmountsTest(unittest.TestCase):
@@ -113,6 +115,63 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         self.assertEqual(result["metadata"]["payment_source"], source)
         self.assertEqual(result["metadata"]["file_id"], 34)
         self.assertIn("결제 요약서가 준비되었습니다.", result["answer"])
+
+    def test_billing_report_uses_seoul_month_and_keeps_charge_and_capture_totals_separate(self):
+        endpoint = "/api/v1/ai/chat/admin-chatbot"
+        headers = {**self.headers("fixture-admin"), "X-Policy-Role": "admin"}
+        charges = [
+            {"building_nm": "Uniplace A", "user_nm": "resident", "price": "2147483648", "charge_st": "unpaid"},
+        ]
+        payments = [
+            {"building_nm": "Uniplace A", "service_goods_nm": "sample order", "total_price": "10",
+             "captured_price": "0", "currency": "KRW"},
+            {"building_nm": "Uniplace A", "service_goods_nm": "older order", "total_price": "20",
+             "captured_price": None, "currency": "KRW"},
+            {"building_nm": "Uniplace A", "service_goods_nm": "another order", "total_price": "25",
+             "captured_price": "23", "currency": "KRW"},
+        ]
+
+        def upload(path, **kwargs):
+            self.assertEqual(kwargs["file_parent_type"], "AI_DOCUMENT")
+            workbook = load_workbook(path)
+            try:
+                zero, missing, paid = list(workbook["기타 결제"].values)[2:5]
+                self.assertEqual((zero[5], zero[6]), (10, 0))
+                self.assertEqual((missing[5], missing[6]), (20, None))
+                self.assertEqual((paid[5], paid[6]), (25, 23))
+                summary = list(workbook["전체 상세 내역"].values)
+                self.assertEqual(summary[-1][6:8], (2147483648, 23))
+                self.assertEqual(summary[-2][6:8], (2147483648, 23))
+            finally:
+                workbook.close()
+            return {"file_id": 34, "file_name": "billing.xlsx", "download_url": "/api/files/34/download", "view_url": "/view"}
+
+        boundary = datetime(2026, 12, 31, 15, 0, tzinfo=timezone.utc)
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(admin_tool_orchestrator, "datetime") as clock,
+            patch.object(admin_tool_orchestrator, "get_buildings", return_value=[{"building_nm": "Uniplace A"}]),
+            patch.object(order_form_generator, "resolve_runtime_path", return_value=Path(directory)),
+            patch.object(order_form_generator, "upload_generated_file", side_effect=upload),
+            patch.object(order_form_generator, "execute_tool", return_value={
+                "success": True, "meta": {"charges": charges, "payments": payments},
+            }) as read,
+        ):
+            clock.now.side_effect = lambda zone: boundary.astimezone(zone)
+            body = {"userId": "fixture-admin", "prompt": "A동 지난 달 결제 리포트"}
+            response = self.client.post(endpoint, json=body, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            read.assert_called_once_with("read_billing_report", {"month": "2026-12", "buildingName": "Uniplace A"}, "fixture-admin")
+            result = response.json()
+            self.assertIn("월세·관리비 청구: 1건 / 2,147,483,648원", result["answer"])
+            self.assertIn("기타 실결제: 3건 / 23원", result["answer"])
+            self.assertEqual(result["metadata"]["download_url"], "/api/files/34/download")
+            for error, message in (("AUTH_REQUIRED", "오류"), ("BILLING_REPORT_TOO_LARGE", "건물을 지정")):
+                read.return_value = {"success": False, "error": error}
+                failed = self.client.post(endpoint, json=body, headers=headers).json()
+                self.assertIn(message, failed["answer"])
+                self.assertIsNone(failed["metadata"].get("file_id"))
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_legacy_amount_keeps_zero_and_leaves_captured_amount_unknown(self):
         with (

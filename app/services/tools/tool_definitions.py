@@ -146,7 +146,7 @@ TOOL_DEFINITIONS = [
 # tool name → definition 빠른 조회용
 TOOL_MAP = {t["name"]: t for t in TOOL_DEFINITIONS}
 _INTERNAL_TOOL_NAMES = {
-    "query_database_admin", "list_rooms_for_embedding", "list_low_stock_alerts",
+    "query_database_admin", "list_rooms_for_embedding", "list_low_stock_alerts", "read_billing_report",
     "admin_stats", "nearby_property_search", "web_search",
 }
 
