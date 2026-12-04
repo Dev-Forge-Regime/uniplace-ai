@@ -31,3 +31,20 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         result = self.client.post(self.path, json={"slots": {"items": rooms, "rentPrice": 0}})
         self.assertEqual(result.status_code, 200)
         self.assertEqual([room["room_id"] for room in result.json()["metadata"]["recommendations"]], [12])
+
+    def test_requires_confirmed_availability_parking_size_and_capacity(self):
+        matching = {"roomId": 1, "roomType": "one_room", "roomSize": "22.10", "floor": 2,
+                    "roomCapacity": 2, "parkingCapacity": 3, "rentPrice": 0, "roomSt": "available"}
+        rejected = [{**matching, "roomId": number, **override} for number, override in enumerate((
+            {"roomSt": "contracted"}, {"parkingCapacity": 1}, {"parkingCapacity": None, "parking": True},
+            {"roomSize": "22.09"}, {"roomCapacity": None}, {"floor": 3}, {"rentPrice": None},
+        ), 2)]
+        response = self.client.post(self.path, json={
+            "roomType": "원룸", "minRoomSize": "22.10", "minParkingCapacity": 2, "roomCapacity": 2,
+            "maxRentPrice": None, "rentPrice": 0, "floor": 2, "matchedRoomCount": 50,
+            "items": [matching, *rejected],
+        })
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual([room["room_id"] for room in result["metadata"]["recommendations"]], [1])
+        self.assertIn("총 1개", result["answer"])
