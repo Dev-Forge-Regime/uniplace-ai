@@ -261,7 +261,8 @@ sets access. Symbolic-link files are excluded.
 Milvus filters by audience before selecting search results. FastAPI verifies the source file and revision
 before returning a vector hit, so moving or editing a file takes effect for access even while indexing
 catches up. Reindex existing rows to add audience and revision metadata. When vector search returns no
-verified results, keyword search over local Markdown and text files applies the same audience rules.
+verified results, keyword search reads authorized Markdown, text, JSON and JSONL sources. It skips
+unreadable or malformed files and the indexing manifest.
 Deploy these search changes to every instance that reads the collection before adding restricted documents.
 
 Run `python -m unittest discover -s tests -p 'test_rag_policy_access.py'` to verify policy access. Set
@@ -274,8 +275,9 @@ not be verified and `metadata.policy_status` is `no_evidence`.
 
 With matching passages, `metadata.policy_status` is `source_found` and `metadata.policy_sources` contains
 `path` relative to the corpus root, `title`, and `version`. The list is empty when the lookup has no
-evidence. A version from an indexed JSON document is preserved. Text files use a content hash. The
-chat UI displays the title and version. On requests that also use other tools, the source list records
+evidence. An explicit JSON or JSONL document version is preserved during vector or file search.
+Sources without a version use a content hash. The chat UI displays the title and version.
+On requests that also use other tools, the source list records
 the verified policy documents supplied to the model.
 
 Policy search waits up to `RAG_VECTOR_TIMEOUT_SECONDS` for query embedding and Milvus together. The

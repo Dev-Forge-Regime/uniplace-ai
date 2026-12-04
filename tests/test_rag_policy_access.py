@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import sys
 import unittest
@@ -135,6 +136,42 @@ class PolicyAccessTest(unittest.TestCase):
         (self.source / "tenant/residents.txt").write_text("정책검증 개정된 입주 안내", encoding="utf-8")
         self.assertNotIn(self.public, self.search())
         self.assertNotIn(self.tenant, self.search(self.authorized("tenant")))
+
+    def test_structured_policy_files_keep_versions_and_permissions_during_vector_failure(self):
+        public = self.source / "rules.json"
+        tenant = self.source / "tenant" / "rules.jsonl"
+        administrator = self.source / "admin" / "rules.json"
+        public.write_text(json.dumps({"documents": [
+            {"title": "공개 시설", "version": "public-7", "body": "구조정책검증 방문 시간은 오전 10시입니다."},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        tenant.write_text(json.dumps({
+            "title": "입주자 시설", "version": "tenant-4", "content": "구조정책검증 입주자 시설은 밤 10시까지 운영합니다.",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        administrator.write_text(json.dumps([{"chunk": "구조정책검증 관리자 승인 내역입니다."}], ensure_ascii=False), encoding="utf-8")
+        (self.source / "broken.jsonl").write_text('{"text":"구조정책검증 미완료 문서"}\n{', encoding="utf-8")
+        (self.source / "manifest.json").write_text('{"documents":[{"text":"구조정책검증 내부 기록"}]}', encoding="utf-8")
+
+        with (
+            patch.object(settings, "milvus_uri", "http://fixture.invalid"),
+            patch.object(milvus_client, "_embed_query", side_effect=RuntimeError),
+        ):
+            for headers, visible in (
+                ([], {"rules.json": "public-7"}),
+                (self.authorized("tenant"), {"rules.json": "public-7", "tenant/rules.jsonl": "tenant-4"}),
+                (self.authorized("admin"), {
+                    "rules.json": "public-7", "tenant/rules.jsonl": "tenant-4",
+                    "admin/rules.json": hashlib.sha256(administrator.read_bytes()).hexdigest()[:12],
+                }),
+            ):
+                reply = self.search_reply(headers, prompt="구조정책검증")
+                self.assertEqual(reply["metadata"]["policy_status"], "source_found")
+                self.assertEqual(reply["metadata"]["policy_vector_error"], "unavailable")
+                sources = {source["path"]: source["version"] for source in reply["metadata"]["policy_sources"]}
+                self.assertEqual(sources, visible)
+                self.assertNotIn("미완료 문서", reply["answer"])
+                self.assertNotIn("내부 기록", reply["answer"])
+                self.assertEqual("승인 내역" in reply["answer"], "admin/rules.json" in visible)
+                self.assertEqual("밤 10시" in reply["answer"], "tenant/rules.jsonl" in visible)
 
     def test_policy_response_defers_unknown_and_inaccessible_questions(self):
         for prompt, slots in (

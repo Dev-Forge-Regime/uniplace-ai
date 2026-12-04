@@ -1,5 +1,6 @@
 """Run the Spring/FastAPI JSON contract test against an isolated local FastAPI process."""
 
+import json
 import os
 from pathlib import Path
 import socket
@@ -28,7 +29,9 @@ def run(backend: Path, gradle_options: list[str]) -> int:
         policies = Path(scratch) / "policies"
         for name, text in {
             "공개.txt": "공개정책검증 공개된 이용 기준",
-            "tenant/입주.txt": "입주정책검증 입주자 전용 기준",
+            "tenant/입주.json": json.dumps({"documents": [{
+                "content": "입주정책검증 입주자 전용 기준", "version": "wire-tenant-1",
+            }]}, ensure_ascii=False),
             "admin/운영.txt": "운영정책검증 제한된 운영 기준",
         }.items():
             document = policies / name

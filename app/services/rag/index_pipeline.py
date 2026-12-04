@@ -13,7 +13,9 @@ from typing import Any
 from app.config.settings import settings
 from app.integrations.milvus_client import embed_text
 from app.services.rag.policy_access import policy_audience
-from app.services.rag.policy_document import chunk_policy_text
+from app.services.rag.policy_document import (
+    POLICY_SOURCE_SUFFIXES, chunk_policy_text, policy_row_text, structured_policy_rows,
+)
 
 logger = logging.getLogger(__name__)
 _BATCH_SIZE = 512
@@ -167,7 +169,7 @@ def _load_source_documents(source_dir: Path) -> list[dict[str, Any]]:
     manifest = Path(settings.rag_manifest_path).resolve()
     for path in files:
         suffix = path.suffix.lower()
-        if suffix not in {".md", ".txt", ".json", ".jsonl"} or path.is_symlink() or path.resolve() == manifest:
+        if suffix not in POLICY_SOURCE_SUFFIXES or path.is_symlink() or path.resolve() == manifest:
             continue
         raw = path.read_bytes()
         content = raw.decode("utf-8")
@@ -175,23 +177,16 @@ def _load_source_documents(source_dir: Path) -> list[dict[str, Any]]:
         if suffix in {".md", ".txt"}:
             chunks = chunk_policy_text(content, max_chars=max(400, settings.rag_chunk_size))
             rows = [{"text": chunk} for chunk in chunks]
-        elif suffix == ".jsonl":
-            rows = [json.loads(line) for line in content.splitlines() if line.strip()]
         else:
-            rows = json.loads(content)
-            if isinstance(rows, dict):
-                rows = rows.get("documents")
-        if isinstance(rows, list):
-            docs.extend(_rows_to_docs(rows, path.stem, meta))
+            rows = structured_policy_rows(content, suffix)
+        docs.extend(_rows_to_docs(rows, path.stem, meta))
     return docs
 
 
 def _rows_to_docs(rows: list[Any], file_title: str, default_meta: dict[str, str]) -> list[dict[str, Any]]:
     docs: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
-        if not isinstance(row, dict):
-            continue
-        text = _text_field(row, "text", "content", "chunk", "body")
+        text = policy_row_text(row)
         if not text:
             continue
         source = str(row.get("source") or default_meta["source"])
@@ -228,14 +223,6 @@ def _source_meta(path: Path, base_dir: Path, raw: bytes) -> dict[str, str]:
         "source": relative.as_posix(), "updated_at": updated_at, "version": revision[:12],
         "policy_audience": policy_audience(relative), "policy_revision": revision,
     }
-
-
-def _text_field(item: dict[str, Any], *keys: str) -> str:
-    for key in keys:
-        value = item.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
 
 
 def _fingerprint(docs: list[dict[str, Any]]) -> str:
