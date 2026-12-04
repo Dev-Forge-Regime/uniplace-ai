@@ -8,7 +8,10 @@ from app.integrations.milvus_client import search_policy_vectors
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.rag.policy_access import can_read_policy_file
-from app.services.rag.policy_document import PolicyExcerpt, PolicyLookup, VectorError, chunk_policy_text
+from app.services.rag.policy_document import (
+    POLICY_SOURCE_SUFFIXES, PolicyExcerpt, PolicyLookup, VectorError, chunk_policy_text,
+    policy_row_text, structured_policy_rows,
+)
 
 NO_POLICY_EVIDENCE = "확인할 수 있는 정책 문서를 찾지 못했습니다. 자세한 내용은 고객센터에 문의해 주세요."
 POLICY_SEARCH_UNAVAILABLE = "정책 검색을 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요."
@@ -107,19 +110,29 @@ def _policy_sections(text: str) -> list[str]:
 
 def _policy_files() -> list[PolicyExcerpt]:
     root = Path(settings.rag_source_dir)
+    manifest = Path(settings.rag_manifest_path).resolve()
     results = []
     for path in sorted(root.rglob("*")):
-        if path.suffix.lower() not in {".txt", ".md"}:
+        suffix = path.suffix.lower()
+        if suffix not in POLICY_SOURCE_SUFFIXES:
             continue
         try:
-            if not path.is_file() or not can_read_policy_file(path, root):
+            if not path.is_file() or not can_read_policy_file(path, root) or path.resolve() == manifest:
                 continue
             raw = path.read_bytes()
             content = raw.decode("utf-8")
+            if suffix in {".txt", ".md"}:
+                rows = [{"text": content}]
+            else:
+                rows = structured_policy_rows(content, suffix)
         except (OSError, ValueError):
             continue
-        results.append(PolicyExcerpt(
-            text=content, path=path.relative_to(root).as_posix(), title=path.stem,
-            version=hashlib.sha256(raw).hexdigest()[:12],
-        ))
+        relative = path.relative_to(root).as_posix()
+        revision = hashlib.sha256(raw).hexdigest()[:12]
+        for row in rows:
+            if text := policy_row_text(row):
+                results.append(PolicyExcerpt(
+                    text=text, path=relative, title=str(row.get("title") or path.stem),
+                    version=str(row.get("version") or revision),
+                ))
     return results
