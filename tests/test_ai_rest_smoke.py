@@ -2,6 +2,7 @@ import json
 import os
 import unittest
 import warnings
+from base64 import urlsafe_b64encode
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,7 +32,7 @@ class AiRestSmokeTest(unittest.TestCase):
         overrides = patch.multiple(
             settings, document_output_dir=str(self.draft_dir),
             payment_order_output_dir=str(Path(directory.name) / "workbooks"),
-            action_webhook_url="", spring_base_url="",
+            action_webhook_url="", spring_base_url="", ai_internal_token="synthetic-smoke-token",
         )
         overrides.start()
         self.addCleanup(overrides.stop)
@@ -226,7 +227,13 @@ class AiRestSmokeTest(unittest.TestCase):
 
     def _request(self, method: str, path: str, payload: dict) -> object:
         if method == "post":
-            return self.client.post(path, json=payload)
+            headers = None
+            if path == "/api/v1/ai/payments/order-suggestions":
+                headers = {
+                    "X-Internal-Token": "synthetic-smoke-token",
+                    "X-Order-Owner": urlsafe_b64encode(payload["userId"].encode()).decode(),
+                }
+            return self.client.post(path, json=payload, headers=headers)
         if method == "get":
             return self.client.get(path, params=payload)
         raise AssertionError(f"Unsupported method: {method}")

@@ -15,7 +15,6 @@ from app.schemas.ai_response import AiResponse
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
 from app.services.anomaly.contract_anomaly import detect_contract_anomaly
-from app.services.document.payment_order_suggestion import suggest_order_from_payment
 from app.services.rag.retriever import retrieve_context
 from app.services.rag.generator import generate_answer
 
@@ -59,11 +58,6 @@ def voice_assistant(payload: Dict[str, Any] = Body(...)) -> AiResponse:
         slots = payload.get("slots") or {}
         payload["prompt"] = slots.get("transcribed_text") or payload.get("transcribed_text", "")
     return run_tool_orchestrator(_req(payload, "VOICE_CHATBOT"))
-
-
-@router.post("/execute", response_model=AiResponse, responses=ERROR_RESPONSES)
-def execute(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    return run_tool_orchestrator(_req(payload, "GENERAL_QA"))
 
 
 # ── 커뮤니티 ──────────────────────────────────────────────────────────────────
@@ -110,10 +104,3 @@ def complaint_priority(payload: Dict[str, Any] = Body(...)) -> dict:
     except Exception as e:
         logger.error("[COMPLAIN_CLASSIFY] Classification failed type=%s", type(e).__name__)
         return {"importance": "medium", "ai_reason": ""}
-
-
-@router.post("/payments/order-suggestions", response_model=AiResponse, responses=ERROR_RESPONSES)
-def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    req = _req(payload, "PAYMENT_ORDER_SUGGESTION")
-    answer, metadata = suggest_order_from_payment(req)
-    return AiResponse(answer=answer, confidence=0.85, metadata=metadata)

@@ -159,6 +159,11 @@ LEGACY_EXECUTE_ENABLED=false python -m unittest discover -s tests -p 'test_ai_re
 ### Retrying purchase order forms
 
 Spring's purchase order suggestion, form generation, and form download routes require an administrator.
+Before forwarding suggestions and generation, Spring rechecks the account's current administrator role
+and sends `X-Internal-Token` plus the authenticated account ID as Base64url-encoded UTF-8 in `X-Order-Owner`.
+FastAPI requires both and verifies that the order owner matches the request. Explicit purchase order
+intents at `/api/v1/ai/execute` use the same checks in both routing modes. Browser callers continue to use
+the Spring routes with their application session.
 The generation request accepts an optional `requestId` consisting of 32 lowercase hexadecimal characters.
 New requests with a `requestId` require `approved: true` and at least one named item. An explicit
 `order_qty` or legacy `qty` must be a positive whole number of up to 15 digits. Approved unit prices,
