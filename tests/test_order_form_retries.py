@@ -113,6 +113,24 @@ class OrderFormRetriesTest(unittest.TestCase):
                 finally:
                     workbook.close()
 
+    def test_bundled_template_uses_order_total_in_the_header(self):
+        template = Path(__file__).resolve().parents[1] / "data/payments/raw/purchase_order_form.xlsx"
+        with (
+            patch.object(settings, "payment_order_template_path", str(template)),
+            patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}),
+        ):
+            created = self.client.post(self.path, json=self.payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        filename = created.json()["metadata"]["file_name"]
+        workbook = load_workbook(self.output / filename)
+        self.addCleanup(workbook.close)
+        sheet = workbook["발주서"]
+        self.assertEqual(sheet["F12"].value, "=X12")
+        self.assertEqual(sheet["X12"].value, '=IF(COUNTA(C15:C34)=0,"",SUM(AB15:AJ34))')
+        self.assertEqual(sheet["AB15"].value, '=IF(C15="","",U15*X15)')
+        self.assertEqual(sheet["AB34"].value, '=IF(C34="","",U34*X34)')
+        self.assertEqual(sheet["AB35"].value, '=IF(COUNTA(C15:C34)=0,"",SUM(AB15:AF34))')
+
     def test_status_reads_the_request_without_waiting_for_generation(self):
         started, release = Event(), Event()
         generate = order_form_requests.create_order_form_from_suggestion
