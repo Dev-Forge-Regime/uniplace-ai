@@ -12,7 +12,6 @@ from app.services.recommendation.common_space_recommend import recommend_common_
 from app.services.anomaly.contract_anomaly import detect_contract_anomaly
 from app.services.classify.complain_priority import classify_complain_priority
 from app.services.monitor.roomservice_stock import monitor_roomservice_stock
-from app.services.document.payment_summary_doc import make_payment_summary
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +104,8 @@ class IntentRouter:
 
         # ── 결제 ──────────────────────────────────────────────────────
         if intent in {"PAYMENT_SUMMARY_DOCUMENT", "PAYMENT_STATUS_SUMMARY"}:
+            from app.services.document.payment_summary_doc import make_payment_summary
+
             answer, metadata = make_payment_summary(req, enrich_from_excel=False)
             return AiResponse(answer=answer, confidence=_conf_result(answer, 0.85), metadata=metadata)
 

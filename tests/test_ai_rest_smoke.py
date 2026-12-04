@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import unittest
 import warnings
 from base64 import urlsafe_b64encode
@@ -38,6 +40,45 @@ class AiRestSmokeTest(unittest.TestCase):
         )
         overrides.start()
         self.addCleanup(overrides.stop)
+
+    def test_health_and_structured_recommendations_do_not_load_model_or_workbook_clients(self) -> None:
+        probe = """
+import sys
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+client.get("/health").raise_for_status()
+client.get("/openapi.json").raise_for_status()
+client.post("/api/v1/ai/common-spaces/recommendations", json={"userId": "fixture-tenant"}).raise_for_status()
+loaded = {"openai", "openpyxl", "numpy"}.intersection(sys.modules)
+if loaded:
+    raise RuntimeError(f"Unexpected dependencies on model-free routes: {sorted(loaded)}")
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "MILVUS_URI": "", "SPRING_BASE_URL": ""},
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_startup_only_warms_embeddings_for_a_configured_vector_store(self) -> None:
+        from app.main import _run_startup_warmup_tasks
+
+        with (
+            patch("app.integrations.milvus_client.embed_text") as embed,
+            patch("app.main.trigger_reindex", return_value={"status": "skipped"}),
+            patch("app.main.alias_refresh"),
+            patch("app.main.start_refresh_daemon"),
+            patch.object(settings, "milvus_collection", "fixture"),
+        ):
+            with patch.object(settings, "milvus_uri", ""):
+                _run_startup_warmup_tasks()
+            embed.assert_not_called()
+            with patch.object(settings, "milvus_uri", "http://fixture.invalid"):
+                _run_startup_warmup_tasks()
+            embed.assert_called_once_with("warmup")
 
     def test_payment_drafts_keep_the_original_expiration_when_settings_change(self) -> None:
         initial = datetime(2026, 12, 1, tzinfo=timezone.utc)

@@ -2,8 +2,6 @@
 import logging
 import random
 
-from openai import OpenAI
-
 from app.config.settings import settings
 from app.core.request_trace import time_model_call
 from app.schemas.ai_request import AiRequest
@@ -136,6 +134,8 @@ def chat_with_gemini(req: AiRequest, docs: list[str]) -> str:
     messages.append({"role": "user", "content": user_content})
 
     try:
+        from openai import OpenAI
+
         client = OpenAI(
             api_key=api_key,
             base_url=settings.gemini_base_url,
