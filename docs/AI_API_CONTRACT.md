@@ -104,7 +104,7 @@ The booking service checks availability again on submission. This response does 
 | Spring operation | Access |
 |---|---|
 | Availability and new bookings | An active tenant with an active contract for that building on the requested day, including both contract boundary dates. |
-| Own bookings and cancellation | An active account can list and cancel its own bookings after its contract ends. Cancellation returns `SPACE_RSV_403` when there is no booking belonging to that account. |
+| Own bookings and cancellation | An active account can list, recover and cancel its own bookings after its contract ends. `GET /api/space-reservations/requests/{key}` looks up a completed submission by its existing key and returns `SPACE_RSV_404` if the account has no matching booking. Cancellation returns `SPACE_RSV_403` when there is no booking belonging to that account. |
 | Administrative list, detail and status changes | An active administrator. The service checks the current account role in addition to the request's role. |
 | Structured recommendations | Spring obtains the account from authentication and sends current eligible slots. For example, a tenant requesting the day after contract expiry or requesting another building receives `metadata.recommendations: []`. |
 
@@ -122,7 +122,8 @@ The payment history and summary expose `paymentAmounts` with `currency`, `unit: 
 `requested`, and `captured`. Payment amounts are exact decimal strings, and unavailable amounts
 are null. Spring reads the signed-in account's payment and sends `payment_amounts` and
 `payment_source` to FastAPI. The summary answer and generated workbook use those values.
-Specifying a billing month with no matching paid record produces `PAYMENT_NOT_FOUND`.
+For a month-only export, Spring uses the same history window as the payment screen. It matches the
+payment date, or the creation date before payment. An empty month returns `PAYMENT_404`.
 The room price fields and payment `totalPrice` / `capturedPrice` remain available to legacy consumers.
 FastAPI also accepts the legacy `totalPrice` slot for summary generation and leaves the captured amount unknown.
 
@@ -201,6 +202,11 @@ process can read the same files. When migrating from container-local storage, co
 
 Payment summaries keep the `/api/files/{id}/download` URL and use the authenticated owner recorded
 at generation. Older summaries without an owner must be regenerated to get a downloadable copy.
+Before requesting a workbook, Spring checks the selected payment belongs to the current account and
+sends `X-Internal-Token` with its Base64url-encoded UTF-8 user ID in `X-Document-Owner`. FastAPI
+requires a matching owner on `/api/v1/ai/payments/summary-documents` and its explicit `/execute` alias.
+The administrator chatbot can also create reports. It requires the same owner proof and a verified
+`X-Policy-Role: admin`. Spring checks the account's current administrator role before sending it.
 Purchase order forms keep `/api/ai/payment/order-form/download/{fileName}` for active administrators.
 Spring checks the current account role and forwards the download request to FastAPI using the shared
 `AI_INTERNAL_TOKEN`. Both application download responses use `Cache-Control: no-store`.
@@ -214,8 +220,9 @@ request returns HTTP 410. An explicit new request with a fresh `requestId` gener
 
 Run `bash gradlew test --tests '*AiDownloadAccessMySqlTest'` from `uni-place-backend` with Docker and
 JDK 21 to verify the account checks. From the AI repository, run
-`python -m unittest discover -s tests -p 'test_order_form_retries.py'` to verify status lookup,
-process replacement, and replay on the same storage.
+`python -m unittest discover -s tests -p 'test_payment_summary_amounts.py'` to verify ownership checks
+and workbook facts. Run `python -m unittest discover -s tests -p 'test_order_form_retries.py'` to verify
+order status lookup, process replacement, and replay on the same storage.
 
 ### Policy index administration
 

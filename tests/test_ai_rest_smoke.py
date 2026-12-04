@@ -228,10 +228,14 @@ class AiRestSmokeTest(unittest.TestCase):
     def _request(self, method: str, path: str, payload: dict) -> object:
         if method == "post":
             headers = None
-            if path == "/api/v1/ai/payments/order-suggestions":
+            owner_header = {
+                "/api/v1/ai/payments/order-suggestions": "X-Order-Owner",
+                "/api/v1/ai/payments/summary-documents": "X-Document-Owner",
+            }.get(path)
+            if owner_header:
                 headers = {
                     "X-Internal-Token": "synthetic-smoke-token",
-                    "X-Order-Owner": urlsafe_b64encode(payload["userId"].encode()).decode(),
+                    owner_header: urlsafe_b64encode(payload["userId"].encode()).decode(),
                 }
             return self.client.post(path, json=payload, headers=headers)
         if method == "get":
