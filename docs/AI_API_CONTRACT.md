@@ -142,6 +142,10 @@ reads that account's payment and supplies the workbook facts. The workbook ident
 payment, its status and amounts. Worksheet labels and other string values are stored as text. When the
 file is ready, the screen downloads it from `downloadUrl` with the signed-in session. It reuses that
 link while the detail is open and can generate a new workbook when the link expires.
+Payment dates in the history, summary answer, and workbook are shown in Seoul time. A Spring
+`LocalDateTime` is already in Seoul time. An offset-bearing date is converted for display without
+changing the `paid_at` field in status metadata. When no payment time is available, the workbook
+leaves the payment date unspecified and the history labels the creation time as a request time.
 
 The administrator's building billing report reads charges by billing month and paid room-service
 orders by payment date in Korea. It uses the delivery building, or the contract on the order date

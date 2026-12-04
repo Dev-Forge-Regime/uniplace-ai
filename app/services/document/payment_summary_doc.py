@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -93,7 +93,8 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
     out = resolve_runtime_path(settings.payment_order_output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    ts = datetime.now().strftime("%Y%m%dT%H%M%SZ")
+    generated_at = datetime.now(timezone.utc)
+    ts = generated_at.strftime("%Y%m%dT%H%M%SZ")
     safe_user = _safe(user_id)
     month_tag = _safe(str(payload.get("month") or payload.get("billing_month") or "")).replace("-", "")
     fname = f"payment_summary_{month_tag}_{safe_user}_{ts}_{uuid4().hex[:6]}.xlsx"
@@ -129,7 +130,7 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
     ws["A1"].alignment = CENTER
 
     ws.merge_cells("A2:H2")
-    ws["A2"].value = f"생성: {datetime.now().strftime('%Y-%m-%d %H:%M')}  |  담당: {user_id}"
+    ws["A2"].value = f"생성: {generated_at.astimezone(_SEOUL):%Y-%m-%d %H:%M} (KST)  |  담당: {user_id}"
     ws["A2"].alignment = CENTER
     ws["A2"].font = Font(size=9, color="666666")
 
@@ -147,7 +148,7 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
         ("결제 ID",    payload.get("payment_id") or "-"),
         ("결제 상태",  payload.get("payment_status_label") or "미확인"),
         ("결제 항목",  payload.get("service_goods_name") or "-"),
-        ("결제 일자",  payload.get("paid_at") or "-"),
+        ("결제 일자",  _format_paid_at(payload.get("paid_at"))),
         ("결제 요청 금액", _format_amount(amounts.get("requested"), currency)),
         ("실결제금액", _format_amount(amounts.get("captured"), currency)),
         ("공급업체",   payload.get("supplier_name") or "-"),
@@ -242,7 +243,7 @@ def _build_payment_document_summary(req: AiRequest) -> tuple[str, dict]:
     answer = (
         f"📅 정산월: {month} | 🔖 결제ID: {payment_id}\n"
         f"결제 상태: {status_label}\n"
-        f"요청 금액: {requested_text} | 실결제금액: {captured_text} | 결제일: {paid_at}"
+        f"요청 금액: {requested_text} | 실결제금액: {captured_text} | 결제일: {_format_paid_at(paid_at)}"
         + (f" | 🏢 공급업체: {supplier}" if supplier else "")
         + (f"\n📦 품목 수: {len(items)}건" if items else "")
     )
@@ -270,6 +271,19 @@ def _format_amount(value: object, currency: object) -> str:
         return "-"
     formatted = f"{amount:,f}"
     return f"{formatted}원" if currency == "KRW" else f"{formatted} {currency}"
+
+
+def _format_paid_at(value: object) -> str:
+    if not isinstance(value, str):
+        return "-"
+    try:
+        if len(value) == 10:
+            return date.fromisoformat(value).isoformat()
+        timestamp = datetime.fromisoformat(value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value)
+        seoul_time = timestamp.astimezone(_SEOUL) if timestamp.tzinfo is not None else timestamp
+        return f"{seoul_time:%Y-%m-%d %H:%M:%S} (KST)"
+    except (ValueError, OverflowError):
+        return "-"
 
 
 def _payment_amounts(req: AiRequest, total_price: int | None) -> dict:
@@ -303,8 +317,9 @@ def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:
     parts = [f"결제 현황 요약: 조회월={billing_month}, 결제상태={payment_st}."]
     if charge_status != "UNKNOWN":
         parts.append(f"연결 청구 상태: {charge_status}")
-    if paid_at:
-        parts.append(f"결제일: {paid_at}")
+    paid_at_text = _format_paid_at(paid_at)
+    if paid_at_text != "-":
+        parts.append(f"결제일: {paid_at_text}")
     if due_date is not None:
         parts.append(f"납부 마감: {due_text}")
     parts.append(f"요청 금액: {requested} | 실결제금액: {captured}")
