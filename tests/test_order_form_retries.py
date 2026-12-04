@@ -6,6 +6,8 @@ import unittest
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
@@ -13,11 +15,11 @@ from threading import Event
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from app.config.settings import settings
 from app.main import app
-from app.services.document import order_form_requests, order_form_retention
+from app.services.document import order_form_generator, order_form_requests, order_form_retention
 
 
 class OrderFormRetriesTest(unittest.TestCase):
@@ -48,6 +50,68 @@ class OrderFormRetriesTest(unittest.TestCase):
             "X-Internal-Token": "synthetic-download-token",
             "X-Order-Owner": urlsafe_b64encode(owner.encode()).decode(),
         })
+
+    def test_download_writes_literal_text_and_preserves_zero_amounts(self):
+        workbook = load_workbook(self.template)
+        sheet = workbook.active
+        sheet["F1"] = "세액"
+        sheet["G1"] = "비고"
+        sheet["E4"] = "=C4*D4"
+        workbook.save(self.template)
+        workbook.close()
+        self.payload["slots"].update({
+            "building_nm": "=1+1",
+            "approvedItems": [
+                {"prod_nm": "=2+2", "order_qty": 2, "unit_price": 0, "prod_price": 3000, "note": "=3+3"},
+                {"prod_nm": "공급가 0원", "order_qty": 1, "unit_price": 3000, "supply_amount": 0, "amount": 3000},
+                {"prod_nm": "이전 금액 필드", "order_qty": 2, "prod_price": 3500, "amount": 7500},
+                {"prod_nm": "정수 금액", "order_qty": 1, "unit_price": 9007199254740999},
+            ],
+        })
+
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}):
+            created = self.client.post(self.path, json=self.payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        filename = created.json()["metadata"]["file_name"]
+        download = self.client.get(f"{self.path}/downloads/{filename}", headers={
+            "X-Internal-Token": "synthetic-download-token",
+        })
+        self.assertEqual(download.status_code, 200, download.text if not download.is_success else "")
+        result = load_workbook(BytesIO(download.content))
+        self.addCleanup(result.close)
+        sheet = result.active
+        for address, value in (("W7", "=1+1"), ("B2", "=2+2"), ("G2", "=3+3")):
+            self.assertEqual((sheet[address].value, sheet[address].data_type), (value, "s"))
+        for address in ("D2", "E2", "F2", "E3", "F3"):
+            self.assertEqual((sheet[address].value, sheet[address].data_type), (0, "n"))
+        self.assertEqual(sheet["D4"].value, 3500)
+        self.assertEqual((sheet["E4"].value, sheet["E4"].data_type), ("=C4*D4", "f"))
+        self.assertEqual(sheet["F4"].value, 750)
+        self.assertEqual(sheet["F5"].value, 900719925474099)
+
+    def test_order_date_uses_seoul_midnight_and_keeps_an_explicit_date(self):
+        examples = (
+            ("2026-12-01T14:59:59+00:00", None, "2026-12-01"),
+            ("2026-12-01T15:00:00+00:00", None, "2026-12-02"),
+            ("2026-12-01T15:00:00+00:00", "2026-11-30", "2026-11-30"),
+        )
+        for index, (instant, order_date, expected) in enumerate(examples):
+            with (
+                self.subTest(instant=instant, order_date=order_date),
+                patch.object(order_form_generator, "datetime") as clock,
+                patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}),
+            ):
+                utc_time = datetime.fromisoformat(instant)
+                clock.now.side_effect = lambda tz=None: utc_time.astimezone(tz) if tz else utc_time
+                self.payload["slots"].update({"requestId": str(index) * 32, "orderDate": order_date})
+                created = self.client.post(self.path, json=self.payload)
+                self.assertEqual(created.status_code, 200, created.text)
+                filename = created.json()["metadata"]["file_name"]
+                workbook = load_workbook(self.output / filename)
+                try:
+                    self.assertEqual(workbook.active["B6"].value, f"발 주 일 :  {expected}")
+                finally:
+                    workbook.close()
 
     def test_status_reads_the_request_without_waiting_for_generation(self):
         started, release = Event(), Event()

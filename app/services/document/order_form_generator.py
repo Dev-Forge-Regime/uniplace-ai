@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -19,6 +20,7 @@ from app.services.document.backend_file_uploader import upload_generated_file
 from app.services.tools.tool_executor import execute_tool
 
 logger = logging.getLogger(__name__)
+_SEOUL = ZoneInfo("Asia/Seoul")
 
 # ════════════════════════════════════════════════════════════════════════════
 # 빌딩별 결제 내역 리포트 (DB → xlsx)
@@ -437,20 +439,20 @@ def _select_sheet(sheets: list[Worksheet]) -> Worksheet:
 
 
 def _fill_header(ws: Worksheet, req: AiRequest) -> None:
-    today = str(req.get_slot("order_date") or datetime.now().date().isoformat())
+    today = str(req.get_slot("order_date") or datetime.now(_SEOUL).date().isoformat())
     building_nm = str(req.get_slot("building_nm") or "")
     building_addr = str(req.get_slot("building_addr") or "")
     lessor_nm = str(req.get_slot("lessor_nm") or "")
     lessor_tel = str(req.get_slot("lessor_tel") or "")
 
     # "발주서" 시트 — 직접 셀 좌표 기입 (병합 유지)
-    ws.cell(6, 2).value = f"발 주 일 :  {today}"                          # 발주일 (병합 첫셀에 라벨+값)
-    ws.cell(7, 23).value = building_nm or "유니플레이스"                   # 상호명
-    ws.cell(7, 34).value = lessor_nm                                      # 대표자
-    ws.cell(8, 23).value = building_addr                                  # 주소
-    ws.cell(9, 23).value = "코리빙 주거 서비스업"                          # 업태
-    ws.cell(9, 34).value = "주거임대 및 생활서비스"                         # 종목
-    ws.cell(10, 23).value = lessor_tel                                    # 연락처
+    _set_cell(ws, 6, 2, f"발 주 일 :  {today}")
+    _set_cell(ws, 7, 23, building_nm or "유니플레이스")
+    _set_cell(ws, 7, 34, lessor_nm)
+    _set_cell(ws, 8, 23, building_addr)
+    _set_cell(ws, 9, 23, "코리빙 주거 서비스업")
+    _set_cell(ws, 9, 34, "주거임대 및 생활서비스")
+    _set_cell(ws, 10, 23, lessor_tel)
 
 
 def _fill_items(ws: Worksheet, items: list[dict[str, Any]]) -> None:
@@ -472,13 +474,17 @@ def _fill_items(ws: Worksheet, items: list[dict[str, Any]]) -> None:
     total_amount = 0
     for idx, item in enumerate(items, start=1):
         qty = _to_int(item.get("order_qty") or item.get("qty")) or _suggest_order_qty(item)
-        unit_price = _to_int(item.get("unit_price") or item.get("prod_price")) or 0
-        supply = _to_int(item.get("supply_amount") or item.get("amount"))
+        unit_price = item.get("unit_price")
+        if unit_price is None:
+            unit_price = _to_int(item.get("prod_price")) or 0
+        supply = item.get("supply_amount")
+        if supply is None:
+            supply = item.get("amount")
         if supply is None:
             supply = qty * unit_price
         tax = _to_int(item.get("tax_amount"))
         if tax is None:
-            tax = int(supply * 0.1)
+            tax = abs(supply) // 10 * (-1 if supply < 0 else 1)
         amount = supply + tax
 
         # NO는 이미 채워져 있으면 건너뜀
@@ -590,6 +596,8 @@ def _set_cell(ws: Worksheet, row: int, col: int | None, value: Any) -> None:
         logger.warning("[OrderForm] Merged cell skipped: row=%d col=%d", row, col)
         return
     cell.value = value
+    if isinstance(value, str):
+        cell.data_type = "s"
 
 
 def _suggest_order_qty(item: dict[str, Any]) -> int:
