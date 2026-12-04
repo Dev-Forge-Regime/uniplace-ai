@@ -198,11 +198,16 @@ def payment_order_suggest(payload: Dict[str, Any] = Body(...)) -> AiResponse | J
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
-_ORDER_FORM_RESPONSES = {**ERROR_RESPONSES, 410: {"description": "Order form has expired"}}
+_ORDER_FORM_RESPONSES = {
+    **ERROR_RESPONSES,
+    410: {"description": "Order form has expired"},
+    503: {"description": "Order form template unavailable"},
+}
 
 
 @router.post("/payments/order-forms", response_model=AiResponse, responses=_ORDER_FORM_RESPONSES)
 def payment_order_form(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
+    from app.services.document.order_form_generator import OrderFormTemplateInvalid
     from app.services.document.order_form_requests import (
         OrderFormExpired, OrderFormRequestConflict, OrderFormRequestInvalid, generate_order_form,
     )
@@ -219,6 +224,8 @@ def payment_order_form(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSON
         return response
     except OrderFormRequestInvalid as exc:
         return error_response(400, "AI_ORDER_REQUEST_INVALID", str(exc), {})
+    except OrderFormTemplateInvalid as exc:
+        return error_response(503, "FILE_AI_503", str(exc), {})
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
 
 
