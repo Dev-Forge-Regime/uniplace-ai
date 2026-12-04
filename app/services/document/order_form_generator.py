@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from zipfile import BadZipFile
 from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import Cell, MergedCell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet.worksheet import Worksheet
+from openpyxl.xml.constants import MAX_ROW
 
 from app.config.settings import resolve_runtime_path, settings
 from app.services.document.order_form_retention import register_order_form_expiration
@@ -21,6 +27,17 @@ from app.services.tools.tool_executor import execute_tool
 
 logger = logging.getLogger(__name__)
 _SEOUL = ZoneInfo("Asia/Seoul")
+_MAX_EXCEL_INTEGER = 999_999_999_999_999
+_SUBTOTAL_LABELS = {"합계"}
+_ORDER_TOTAL_LABELS = {"발주금액", "총액", "합계금액"}
+
+
+class OrderFormRequestInvalid(ValueError):
+    pass
+
+
+class OrderFormTemplateInvalid(ValueError):
+    pass
 
 # ════════════════════════════════════════════════════════════════════════════
 # 빌딩별 결제 내역 리포트 (DB → xlsx)
@@ -346,14 +363,14 @@ def create_order_form_from_suggestion(
     output_path = request_path if request_path is not None else _build_output_path(req)
     if request_path is None or not output_path.is_file():
         template_path = Path(settings.payment_order_template_path).resolve()
-        if not template_path.exists():
-            return "Order template not found.", {"approved": True, "items": items}
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        wb = load_workbook(template_path)
+        try:
+            wb = load_workbook(template_path)
+        except (OSError, BadZipFile, InvalidFileException):
+            raise OrderFormTemplateInvalid("The purchase order template could not be opened.") from None
         try:
             ws = _select_sheet(wb.worksheets)
-            _fill_header(ws, req)
-            _fill_items(ws, items)
+            _fill_order_sheet(ws, req, items)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
             if request_path is None:
                 wb.save(output_path)
             else:
@@ -411,27 +428,12 @@ def _build_output_path(req: AiRequest) -> Path:
 
 def _select_sheet(sheets: list[Worksheet]) -> Worksheet:
     if not sheets:
-        raise ValueError("No worksheet in template")
+        raise OrderFormTemplateInvalid("The purchase order template has no worksheet.")
     # "발주서" 시트 (상세 양식) 우선 사용
     for ws in sheets:
         if ws.title == "발주서":
             return ws
     return sheets[0]
-    best = sheets[0]
-    best_score = -1
-    for ws in sheets:
-        score = 0
-        for row in ws.iter_rows(min_row=1, max_row=25, max_col=40, values_only=True):
-            for value in row:
-                text = str(value or "").replace(" ", "")
-                if "발주서" in text:
-                    score += 2
-                if text in {"품명", "수량", "단가", "공급가액"}:
-                    score += 1
-        if score > best_score:
-            best = ws
-            best_score = score
-    return best
 
 
 def _fill_header(ws: Worksheet, req: AiRequest) -> None:
@@ -451,38 +453,17 @@ def _fill_header(ws: Worksheet, req: AiRequest) -> None:
     _set_cell(ws, 10, 23, lessor_tel)
 
 
-def _fill_items(ws: Worksheet, items: list[dict[str, Any]]) -> None:
+def _fill_order_sheet(ws: Worksheet, req: AiRequest, items: list[dict[str, Any]]) -> None:
     header_row, cols = _find_item_header(ws)
     if header_row == 0:
-        return
+        raise OrderFormTemplateInvalid("The purchase order template has no item table.")
 
-    # 헤더 아래에서 실제 쓰기 가능한 첫 행 찾기 (병합 셀 건너뜀)
-    name_col = cols.get("name", 3)
-    row_idx = header_row + 1
-    for r in range(header_row + 1, header_row + 5):
-        cell = ws.cell(r, name_col)
-        if cell.__class__.__name__ != 'MergedCell':
-            row_idx = r
-            break
-    logger.info("[OrderForm] _fill_items: header_row=%d, data_start_row=%d, items=%d", header_row, row_idx, len(items))
-    total_supply = 0
-    total_tax = 0
+    item_rows = _order_item_rows(ws, header_row, cols, len(items))
+    total_cells = [_find_total_cell(ws, labels, item_rows) for labels in (_SUBTOTAL_LABELS, _ORDER_TOTAL_LABELS)]
+    _fill_header(ws, req)
     total_amount = 0
-    for idx, item in enumerate(items, start=1):
-        qty = _to_int(item.get("order_qty") or item.get("qty")) or _suggest_order_qty(item)
-        unit_price = item.get("unit_price")
-        if unit_price is None:
-            unit_price = _to_int(item.get("prod_price")) or 0
-        supply = item.get("supply_amount")
-        if supply is None:
-            supply = item.get("amount")
-        has_approved_supply = supply is not None
-        if supply is None:
-            supply = qty * unit_price
-        tax = _to_int(item.get("tax_amount"))
-        if tax is None:
-            tax = abs(supply) // 10 * (-1 if supply < 0 else 1)
-        amount = supply + tax
+    for idx, (row_idx, item) in enumerate(zip(item_rows, items), start=1):
+        qty, unit_price, supply, tax, has_approved_supply = _order_item_amounts(item)
 
         # NO는 이미 채워져 있으면 건너뜀
         no_col = cols.get("no")
@@ -501,13 +482,92 @@ def _fill_items(ws: Worksheet, items: list[dict[str, Any]]) -> None:
         _set_cell(ws, row_idx, cols.get("tax_amount"), tax)
         _set_cell(ws, row_idx, cols.get("note"), item.get("note") or "")
 
-        total_supply += supply
-        total_tax += tax
-        total_amount += amount
-        row_idx += 1
+        total_amount += supply + tax
 
-    _put_after_label(ws, {"합계", "합 계", "합      계"}, total_amount)
-    _put_after_label(ws, {"발주금액", "총액", "합계금액", "총 액"}, total_amount)
+    for cell in total_cells:
+        if cell is not None:
+            cell.value = total_amount
+
+
+def _order_item_rows(ws: Worksheet, header_row: int, cols: dict[str, int], count: int) -> range:
+    footer_labels = _SUBTOTAL_LABELS | _ORDER_TOTAL_LABELS | {"소계", "특기사항"}
+    width = min(ws.max_column, 70)
+    item_cols = [
+        col for key, col in cols.items()
+        if key != "no" and (key != "amount" or "supply_amount" not in cols)
+    ]
+    available = 0
+    last_row = min(MAX_ROW, header_row + count + 3)
+    for row in range(header_row + 1, last_row + 1):
+        if any(_order_label(ws.cell(row, col).value) in footer_labels for col in range(1, width + 1)):
+            break
+        if any(isinstance(ws.cell(row, col), MergedCell) for col in item_cols):
+            if available or row == header_row + 4:
+                break
+            continue
+        available += 1
+        if available == count:
+            return range(row - count + 1, row + 1)
+    if not available:
+        raise OrderFormTemplateInvalid("The purchase order template has no writable item rows.")
+    raise OrderFormRequestInvalid(f"The purchase order template has room for only {available} items.")
+
+
+def validate_order_amounts(items: list[dict[str, Any]]) -> None:
+    total = 0
+    for item in items:
+        qty, _, supply, tax, _ = _order_item_amounts(item, strict=True)
+        if qty > _MAX_EXCEL_INTEGER:
+            raise OrderFormRequestInvalid("An order quantity exceeds Excel's 15-digit limit.")
+        total += supply + tax
+        if total > _MAX_EXCEL_INTEGER:
+            raise OrderFormRequestInvalid("The order total exceeds Excel's 15-digit limit.")
+
+
+def _order_item_amounts(item: dict[str, Any], *, strict: bool = False) -> tuple[int, int, int, int, bool]:
+    if strict:
+        raw_qty = item.get("order_qty")
+        if raw_qty is None:
+            raw_qty = item.get("qty")
+        qty = _approved_integer(raw_qty, minimum=1)
+    else:
+        qty = _to_int(item.get("order_qty")) or _to_int(item.get("qty"))
+    qty = qty or _suggest_order_qty(item)
+
+    integer = _approved_integer if strict else _to_int
+    unit_price = integer(item.get("unit_price"))
+    if unit_price is None:
+        unit_price = integer(item.get("prod_price")) or 0
+    supply = integer(item.get("supply_amount"))
+    if supply is None:
+        supply = integer(item.get("amount"))
+    has_approved_supply = supply is not None
+    if supply is None:
+        supply = qty * unit_price
+    tax = integer(item.get("tax_amount"))
+    if tax is None:
+        tax = abs(supply) // 10 * (-1 if supply < 0 else 1)
+    return qty, unit_price, supply, tax, has_approved_supply
+
+
+def _approved_integer(value: Any, *, minimum: int = 0) -> int | None:
+    if value is None:
+        return None
+    message = (
+        "An explicit order quantity must be a positive whole number of up to 15 digits."
+        if minimum == 1 else
+        "Approved prices, supply amounts and taxes must be nonnegative whole amounts of up to 15 digits."
+    )
+    raw = str(value).strip()
+    if "," in raw and not re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw):
+        raise OrderFormRequestInvalid(message)
+    try:
+        amount = Decimal(raw.replace(",", ""))
+    except InvalidOperation:
+        raise OrderFormRequestInvalid(message) from None
+    if not amount.is_finite() or not minimum <= amount <= _MAX_EXCEL_INTEGER or amount != amount.to_integral_value():
+        raise OrderFormRequestInvalid(message)
+    return int(amount)
 
 
 def _collect_items(req: AiRequest) -> list[dict[str, Any]]:
@@ -564,32 +624,39 @@ def _find_item_header(ws: Worksheet) -> tuple[int, dict[str, int]]:
     return 0, {}
 
 
-def _put_after_label(ws: Worksheet, labels: set[str], value: Any) -> None:
-    normalized_labels = {label.replace(" ", "") for label in labels}
+def _order_label(value: Any) -> str:
+    return "".join(value.split()).rstrip(":：") if isinstance(value, str) else ""
+
+
+def _find_total_cell(ws: Worksheet, labels: set[str], item_rows: range) -> Cell | None:
+    width = ws.max_column
     for row in range(1, min(ws.max_row, 80) + 1):
-        for col in range(1, min(ws.max_column, 80) + 1):
-            cell_value = str(ws.cell(row, col).value or "").replace(" ", "")
-            if cell_value not in normalized_labels:
+        if row in item_rows:
+            continue
+        for col in range(1, min(width, 80) + 1):
+            if _order_label(ws.cell(row, col).value) not in labels:
                 continue
             for step in range(1, 8):
                 target_col = col + step
-                if target_col > ws.max_column:
+                if target_col > width:
                     break
                 target = ws.cell(row, target_col)
                 # Skip merged cells (read-only)
-                if hasattr(target, 'column') and target.__class__.__name__ == 'MergedCell':
+                if isinstance(target, MergedCell):
                     continue
+                if target.data_type == "f":
+                    return None
                 # Write to first writable cell.
                 if step == 1 or target.value in (None, "", "(", ")"):
-                    target.value = value
-                    return
+                    return target
+    return None
 
 
 def _set_cell(ws: Worksheet, row: int, col: int | None, value: Any) -> None:
     if col is None:
         return
     cell = ws.cell(row=row, column=col)
-    if cell.__class__.__name__ == 'MergedCell':
+    if isinstance(cell, MergedCell):
         logger.warning("[OrderForm] Merged cell skipped: row=%d col=%d", row, col)
         return
     cell.value = value
@@ -609,10 +676,10 @@ def _to_int(value: Any) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         try:
             return int(float(str(value).replace(",", "").strip()))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
 

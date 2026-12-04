@@ -67,7 +67,7 @@ class OrderFormRetriesTest(unittest.TestCase):
                 {"prod_nm": "=2+2", "order_qty": 2, "unit_price": 0, "prod_price": 3000, "note": "=3+3"},
                 {"prod_nm": "공급가 0원", "order_qty": 1, "unit_price": 3000, "supply_amount": 0, "amount": 3000},
                 {"prod_nm": "이전 금액 필드", "order_qty": 2, "prod_price": 3500, "amount": 7500},
-                {"prod_nm": "정수 금액", "order_qty": 1, "unit_price": 9007199254740999},
+                {"prod_nm": "정수 금액", "order_qty": 1, "unit_price": 900719925474099},
             ],
         })
 
@@ -90,7 +90,7 @@ class OrderFormRetriesTest(unittest.TestCase):
         self.assertEqual((sheet["E4"].value, sheet["E4"].data_type), (7500, "n"))
         self.assertEqual(sheet["F4"].value, 750)
         self.assertEqual((sheet["E5"].value, sheet["E5"].data_type), ("=C5*D5", "f"))
-        self.assertEqual(sheet["F5"].value, 900719925474099)
+        self.assertEqual(sheet["F5"].value, 90071992547409)
 
     def test_rejected_approval_can_be_corrected_without_reserving_the_request(self):
         valid = self.payload["slots"]
@@ -101,7 +101,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             {"approvedItems": [{"prod_nm": " ", "order_qty": 1}]},
             {"approvedItems": [{"prod_nm": {"name": "테스트 품목"}, "order_qty": 1}]},
             *({"approvedItems": [{"prod_nm": "테스트 품목", "order_qty": quantity}]}
-              for quantity in (0, -1, 1.5, "1.5", "", True, 1_000_000_000_000_000)),
+              for quantity in (0, -1, 1.5, "1.5", "1,2", "", True, 1_000_000_000_000_000)),
         ):
             with self.subTest(changes=changes):
                 with patch.object(order_form_requests, "publish_action_event") as events:
@@ -117,6 +117,81 @@ class OrderFormRetriesTest(unittest.TestCase):
         self.assertEqual(created.status_code, 200, created.text)
         self.assertEqual(self.order_status().json()["status"], "ready")
         events.assert_called_once()
+
+    def test_rejects_amounts_that_cannot_be_written_exactly(self):
+        item = {"prod_nm": "테스트 품목", "order_qty": 1, "unit_price": 0}
+        invalid_items = (
+            [{**item, "unit_price": 1_000_000_000_000_000}],
+            [{**item, "unit_price": "1.25"}],
+            [{**item, "unit_price": "1,2"}],
+            [{**item, "unit_price": "NaN"}],
+            [{**item, "unit_price": -1}],
+            [{**item, "tax_amount": "잘못된 세액"}],
+            [{**item, "amount": 0.5}],
+            [{**item, "unit_price": 900_000_000_000_000, "order_qty": 2}],
+            [{**item, "unit_price": 500_000_000_000_000}] * 2,
+        )
+        with patch.object(order_form_requests, "publish_action_event") as events:
+            for items in invalid_items:
+                with self.subTest(items=items):
+                    slots = {**self.payload["slots"], "approvedItems": items}
+                    response = self.client.post(self.path, json={**self.payload, "slots": slots})
+                    self.assertEqual(response.status_code, 400, response.text)
+                    self.assertEqual(response.json()["error"]["code"], "AI_ORDER_REQUEST_INVALID")
+                    self.assertEqual(self.order_status().json(), {"status": "missing"})
+            events.assert_not_called()
+
+        self.payload["slots"]["approvedItems"] = [{**item, "supply_amount": "999,999,999,999,999", "tax_amount": 0}]
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}):
+            response = self.client.post(self.path, json=self.payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        workbook = load_workbook(self.output / response.json()["metadata"]["file_name"])
+        self.addCleanup(workbook.close)
+        self.assertEqual(workbook.active["E2"].value, 999_999_999_999_999)
+
+    def test_repairs_a_missing_item_table_and_retries_with_the_same_request(self):
+        valid_template = self.template.read_bytes()
+        workbook = Workbook()
+        workbook.active["A1"] = "품목표가 없는 양식"
+        workbook.save(self.template)
+        workbook.close()
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            unavailable = self.client.post(self.path, json=self.payload)
+            self.assertEqual(unavailable.status_code, 503, unavailable.text)
+            self.assertEqual(unavailable.json()["error"]["code"], "FILE_AI_503")
+            self.assertEqual(self.order_status().json(), {"status": "retryable"})
+            self.assertFalse(list(self.output.glob("*.xlsx")))
+            events.assert_not_called()
+
+            self.template.write_bytes(valid_template)
+            created = self.client.post(self.path, json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            events.assert_called_once()
+
+    def test_preserves_a_product_named_total_and_respects_merged_item_rows(self):
+        workbook = load_workbook(self.template)
+        sheet = workbook.active
+        sheet["A4"] = "합 계"
+        sheet.merge_cells("A3:E3")
+        workbook.save(self.template)
+        workbook.close()
+        item = {"prod_nm": "합계", "order_qty": 2, "unit_price": 3500}
+        self.payload["slots"]["approvedItems"] = [item, item]
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            overflow = self.client.post(self.path, json=self.payload)
+            self.assertEqual(overflow.status_code, 400, overflow.text)
+            self.assertEqual(self.order_status().json(), {"status": "missing"})
+            events.assert_not_called()
+
+            self.payload["slots"]["approvedItems"] = [item]
+            created = self.client.post(self.path, json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            events.assert_called_once()
+        workbook = load_workbook(self.output / created.json()["metadata"]["file_name"])
+        self.addCleanup(workbook.close)
+        sheet = workbook.active
+        self.assertEqual((sheet["B2"].value, sheet["C2"].value), ("합계", 2))
+        self.assertEqual((sheet["A4"].value, sheet["B4"].value), ("합 계", 7700))
 
     def test_replays_an_existing_receipt_from_before_approval_validation(self):
         self.payload["slots"].pop("approved")
@@ -159,12 +234,24 @@ class OrderFormRetriesTest(unittest.TestCase):
 
     def test_bundled_template_uses_order_total_in_the_header(self):
         template = Path(__file__).resolve().parents[1] / "data/payments/raw/purchase_order_form.xlsx"
+        items = [{"prod_nm": f"테스트 품목 {index}", "order_qty": 1, "unit_price": 3500} for index in range(1, 22)]
+        self.payload["slots"]["approvedItems"] = items
         with (
             patch.object(settings, "payment_order_template_path", str(template)),
-            patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}),
+            patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
         ):
+            overflow = self.client.post(self.path, json=self.payload)
+            self.assertEqual(overflow.status_code, 400, overflow.text)
+            self.assertIn("only 20 items", overflow.json()["error"]["message"])
+            self.assertEqual(self.order_status().json(), {"status": "missing"})
+            self.assertFalse(list(self.output.glob("*.xlsx")))
+            events.assert_not_called()
+
+            self.payload["slots"]["approvedItems"] = items[:20]
             created = self.client.post(self.path, json=self.payload)
+            events.assert_called_once()
         self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(created.json()["metadata"]["item_count"], 20)
         filename = created.json()["metadata"]["file_name"]
         workbook = load_workbook(self.output / filename)
         self.addCleanup(workbook.close)
@@ -174,6 +261,9 @@ class OrderFormRetriesTest(unittest.TestCase):
         self.assertEqual(sheet["AB15"].value, '=IF(C15="","",U15*X15)')
         self.assertEqual(sheet["AB34"].value, '=IF(C34="","",U34*X34)')
         self.assertEqual(sheet["AB35"].value, '=IF(COUNTA(C15:C34)=0,"",SUM(AB15:AF34))')
+        self.assertEqual(sheet["C34"].value, "테스트 품목 20")
+        self.assertEqual(sheet["A35"].value, "합      계")
+        self.assertEqual(sheet["A36"].value, "1. 납      기 :")
 
     def test_status_reads_the_request_without_waiting_for_generation(self):
         started, release = Event(), Event()

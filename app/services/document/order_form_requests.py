@@ -5,7 +5,6 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -14,15 +13,15 @@ import fcntl
 from app.config.settings import resolve_runtime_path, settings
 from app.schemas.ai_request import AiRequest
 from app.services.actions.event_sink import publish_action_event
-from app.services.document.order_form_generator import create_order_form_from_suggestion
+from app.services.document.order_form_generator import (
+    OrderFormRequestInvalid,
+    create_order_form_from_suggestion,
+    validate_order_amounts,
+)
 from app.services.document.order_form_retention import order_form_expired
 
 
 class OrderFormRequestConflict(Exception):
-    pass
-
-
-class OrderFormRequestInvalid(Exception):
     pass
 
 
@@ -49,6 +48,7 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
     with paths.lock.open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         receipt = _read_receipt(paths.receipt)
+        new_request = receipt is None
         if receipt is not None:
             if receipt["fingerprint"] != fingerprint:
                 raise OrderFormRequestConflict
@@ -61,7 +61,12 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
             receipt = {"fingerprint": fingerprint}
             _save_receipt(paths.receipt, receipt)
 
-        answer, metadata = create_order_form_from_suggestion(req, request_path=paths.workbook)
+        try:
+            answer, metadata = create_order_form_from_suggestion(req, request_path=paths.workbook)
+        except OrderFormRequestInvalid:
+            if new_request:
+                paths.receipt.unlink(missing_ok=True)
+            raise
         if not metadata.get("file_name"):
             return answer, metadata
         metadata.update({"request_id": request_id, "event_status": {"status": "unconfirmed"}})
@@ -88,18 +93,7 @@ def _validate_approval(req: AiRequest) -> None:
         name = item.get("prod_nm") if isinstance(item, dict) else None
         if not isinstance(name, str) or not name.strip():
             raise OrderFormRequestInvalid("Every approved item must have a product name.")
-        quantity = item.get("order_qty")
-        if quantity is None:
-            quantity = item.get("qty")
-        if quantity is None:
-            continue
-        message = "An explicit order quantity must be a positive whole number of up to 15 digits."
-        try:
-            value = Decimal(str(quantity).replace(",", ""))
-        except InvalidOperation:
-            raise OrderFormRequestInvalid(message) from None
-        if not value.is_finite() or not 0 < value <= 999_999_999_999_999 or value != value.to_integral_value():
-            raise OrderFormRequestInvalid(message)
+    validate_order_amounts(items)
 
 
 def get_order_form_status(owner: str, request_id: str) -> dict:
