@@ -1,5 +1,6 @@
 import json
 import unittest
+from base64 import urlsafe_b64encode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from time import monotonic
@@ -123,10 +124,15 @@ class ChatModelLimitsTest(unittest.TestCase):
         self.addCleanup(client.close)
         with patch.multiple(
             settings, llm_provider="groq", groq_api_key=self.endpoint.api_key,
-            groq_base_url=self.endpoint.base_url, chat_model_max_attempts=1,
+            groq_base_url=self.endpoint.base_url, chat_model_max_attempts=1, ai_internal_token="synthetic-chat-token",
         ):
             for path in ("/chat/agent-chatbot", "/chat/admin-chatbot"):
-                response = client.post("/api/v1/ai" + path, json={"prompt": "오늘 어때요?"})
+                headers = None
+                if path == "/chat/admin-chatbot":
+                    headers = {"X-Policy-Role": "admin", "X-Internal-Token": "synthetic-chat-token",
+                               "X-Document-Owner": urlsafe_b64encode(b"fixture-admin").decode()}
+                response = client.post("/api/v1/ai" + path, json={"userId": "fixture-admin", "prompt": "오늘 어때요?"},
+                                       headers=headers)
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["metadata"]["error_kind"], "AI_MODEL_UNAVAILABLE")
                 self.assertEqual(response.json()["metadata"]["model_failure"], "attempt_limit")

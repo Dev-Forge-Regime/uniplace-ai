@@ -1,4 +1,5 @@
 import unittest
+from base64 import urlsafe_b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -6,13 +7,70 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
+from app.config.settings import settings
 from app.main import app
+from app.schemas.ai_response import AiResponse
 from app.services.document import payment_summary_doc
 
 
 class PaymentSummaryAmountsTest(unittest.TestCase):
     client = TestClient(app)
     path = "/api/v1/ai/payments/summary-documents"
+    token = "synthetic-payment-document-token"
+
+    def setUp(self):
+        configured = patch.object(settings, "ai_internal_token", self.token)
+        configured.start()
+        self.addCleanup(configured.stop)
+
+    def headers(self, owner="tenant"):
+        return {"X-Internal-Token": self.token, "X-Document-Owner": urlsafe_b64encode(owner.encode()).decode()}
+
+    def test_document_requires_the_internal_service_and_matching_payment_owner(self):
+        payload = {"userId": "tenant", "slots": {"paymentId": 34, "totalPrice": 0}}
+        paths = (
+            (self.path, payload),
+            ("/api/v1/ai/execute", {**payload, "intent": "PAYMENT_SUMMARY_DOCUMENT"}),
+        )
+        cases = (
+            ({}, 401),
+            ({**self.headers(), "X-Internal-Token": "incorrect"}, 401),
+            ({"X-Internal-Token": self.token}, 400),
+            ({**self.headers(), "X-Document-Owner": "%%%"}, 400),
+            (self.headers("another-tenant"), 403),
+        )
+        with (
+            patch.object(payment_summary_doc, "_write_summary_xlsx") as workbook,
+            patch.object(payment_summary_doc, "write_document_draft") as draft,
+            patch.object(payment_summary_doc, "publish_action_event") as event,
+        ):
+            for path, body in paths:
+                for headers, expected in cases:
+                    with self.subTest(path=path, status=expected):
+                        response = self.client.post(path, json=body, headers=headers)
+                        self.assertEqual(response.status_code, expected, response.text)
+                with patch.object(settings, "ai_internal_token", ""):
+                    response = self.client.post(path, json=body, headers=self.headers())
+                    self.assertEqual(response.status_code, 503, response.text)
+            workbook.assert_not_called()
+            draft.assert_not_called()
+            event.assert_not_called()
+
+    def test_admin_documents_require_a_verified_administrator(self):
+        path = "/api/v1/ai/chat/admin-chatbot"
+        body = {"userId": "fixture-admin", "prompt": "결제 내역 리포트"}
+        owner = self.headers("fixture-admin")
+        with patch("app.api.v1.routes_ai_rest.run_admin_tool_orchestrator", return_value=AiResponse(answer="verified")) as run:
+            for headers, expected in (({}, 401), (owner, 403), ({**owner, "X-Policy-Role": "tenant"}, 403),
+                                      ({**self.headers("other-admin"), "X-Policy-Role": "admin"}, 403)):
+                with self.subTest(status=expected):
+                    response = self.client.post(path, json=body, headers=headers)
+                    self.assertEqual(response.status_code, expected, response.text)
+            run.assert_not_called()
+            allowed = self.client.post(path, json=body, headers={**owner, "X-Policy-Role": "admin"})
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+        self.assertEqual(allowed.json()["answer"], "verified")
+        self.assertEqual(run.call_args.args[0].user_id, "fixture-admin")
 
     def test_source_amounts_are_preserved_in_answer_and_workbook(self):
         amounts = {"currency": "KRW", "unit": "major", "requested": "2147483648", "captured": "0"}
@@ -47,7 +105,7 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
             patch.object(payment_summary_doc, "write_document_draft", return_value="draft.json"),
             patch.object(payment_summary_doc, "publish_action_event", return_value="published"),
         ):
-            response = self.client.post(self.path, json=payload)
+            response = self.client.post(self.path, json=payload, headers=self.headers())
         self.assertEqual(response.status_code, 200)
         result = response.json()
         self.assertIn("요청 금액: 2,147,483,648원 | 실결제금액: 0원", result["answer"])
@@ -63,7 +121,7 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
             patch.object(payment_summary_doc, "publish_action_event", return_value="published"),
             self.assertLogs(payment_summary_doc.__name__, level="INFO") as logs,
         ):
-            response = self.client.post(self.path, json={"userId": "tenant", "totalPrice": 0})
+            response = self.client.post(self.path, json={"userId": "tenant", "totalPrice": 0}, headers=self.headers())
         self.assertEqual(response.status_code, 200)
         self.assertIn("요청 금액: 0원 | 실결제금액: -", response.json()["answer"])
         self.assertTrue(response.json()["answer"].startswith("결제 내역 요약입니다."))

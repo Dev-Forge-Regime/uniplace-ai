@@ -24,6 +24,7 @@ from app.services.document.order_form_retention import order_form_expired
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
 from app.services.rag.index_pipeline import get_rag_status
+from app.services.rag.policy_access import allowed_policy_audiences
 from app.services.rag.reindex_daemon import trigger_reindex
 
 logger = logging.getLogger(__name__)
@@ -31,10 +32,10 @@ router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
 compatibility_router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
 
 _voice_pipeline = None
-_ORDER_AUTH_RESPONSES = {
+_DOCUMENT_AUTH_RESPONSES = {
     401: {"description": "Internal authentication required"},
-    403: {"description": "Order owner does not match"},
-    503: {"description": "Internal order service unavailable"},
+    403: {"description": "Document owner or role does not match"},
+    503: {"description": "Internal document service unavailable"},
 }
 
 
@@ -73,10 +74,10 @@ def get_contract() -> dict:
     return {"version": CONTRACT_VERSION, "intents": INTENT_CONTRACT}
 
 # ── fallback ──────────────────────────────────────────────────────────────────
-@router.post("/execute", response_model=AiResponse, responses={**ERROR_RESPONSES, **_ORDER_AUTH_RESPONSES})
+@router.post("/execute", response_model=AiResponse, responses={**ERROR_RESPONSES, **_DOCUMENT_AUTH_RESPONSES})
 def execute(
     payload: Dict[str, Any] = Body(...), x_internal_token: str | None = Header(default=None),
-    x_order_owner: str | None = Header(default=None),
+    x_order_owner: str | None = Header(default=None), x_document_owner: str | None = Header(default=None),
 ) -> AiResponse | JSONResponse:
     intent = payload.get("intent")
     normalized = intent.strip().upper() if isinstance(intent, str) else None
@@ -84,6 +85,8 @@ def execute(
         return payment_order_suggest(payload, x_internal_token, x_order_owner)
     if normalized == "PAYMENT_ORDER_FORM_CREATE":
         return payment_order_form(payload, x_internal_token, x_order_owner)
+    if normalized == "PAYMENT_SUMMARY_DOCUMENT":
+        return payment_summary(payload, x_internal_token, x_document_owner)
 
     _set_intent(payload, "GENERAL_QA")
     if settings.legacy_execute_enabled:
@@ -103,13 +106,17 @@ def agent_chatbot(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONRespo
     return _run(payload)
 
 
-@compatibility_router.post("/chat/admin-chatbot", response_model=AiResponse, responses=ERROR_RESPONSES)
-def admin_chatbot(payload: Dict[str, Any] = Body(...)) -> AiResponse:
-    # Keep parity with legacy route: admin path uses admin_tool_orchestrator.
-    if not payload.get("intent"):
-        payload["intent"] = "AI_AGENT_CHATBOT"
-    req = AiRequest.model_validate(payload)
-    return run_admin_tool_orchestrator(req)
+@router.post("/chat/admin-chatbot", response_model=AiResponse, responses={**ERROR_RESPONSES, **_DOCUMENT_AUTH_RESPONSES})
+def admin_chatbot(
+    payload: Dict[str, Any] = Body(...), x_internal_token: str | None = Header(default=None),
+    x_document_owner: str | None = Header(default=None),
+) -> AiResponse | JSONResponse:
+    parsed = _parse_owned_request(payload, "ADMIN_CHATBOT", x_internal_token, x_document_owner)
+    if "admin" not in allowed_policy_audiences():
+        raise HTTPException(403, "Administrator access is required")
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    return run_admin_tool_orchestrator(parsed)
 
 # ── chat/voice-assistant ──────────────────────────────────────────────────────
 @compatibility_router.post("/chat/voice-assistant", response_model=AiResponse, responses=ERROR_RESPONSES)
@@ -198,21 +205,27 @@ def common_space_recommend(payload: Dict[str, Any] = Body(...)) -> AiResponse | 
     return _run(payload, structured_intent="COMMON_SPACE_RECOMMEND")
 
 # ── payments ──────────────────────────────────────────────────────────────────
-@router.post("/payments/summary-documents", response_model=AiResponse, responses=ERROR_RESPONSES)
-def payment_summary(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
-    return _run(payload, structured_intent="PAYMENT_SUMMARY_DOCUMENT")
+@router.post("/payments/summary-documents", response_model=AiResponse, responses={**ERROR_RESPONSES, **_DOCUMENT_AUTH_RESPONSES})
+def payment_summary(
+    payload: Dict[str, Any] = Body(...), x_internal_token: str | None = Header(default=None),
+    x_document_owner: str | None = Header(default=None),
+) -> AiResponse | JSONResponse:
+    parsed = _parse_owned_request(payload, "PAYMENT_SUMMARY_DOCUMENT", x_internal_token, x_document_owner)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    return execute_ai_request(parsed, use_intent_router=True)
 
 @router.post("/payments/status-summaries", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_status(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     return _run(payload, structured_intent="PAYMENT_STATUS_SUMMARY")
 
-@router.post("/payments/order-suggestions", response_model=AiResponse, responses={**ERROR_RESPONSES, **_ORDER_AUTH_RESPONSES})
+@router.post("/payments/order-suggestions", response_model=AiResponse, responses={**ERROR_RESPONSES, **_DOCUMENT_AUTH_RESPONSES})
 def payment_order_suggest(
     payload: Dict[str, Any] = Body(...), x_internal_token: str | None = Header(default=None),
     x_order_owner: str | None = Header(default=None),
 ) -> AiResponse | JSONResponse:
     from app.services.document.payment_order_suggestion import suggest_order_from_payment
-    parsed = _parse_order_request(payload, "PAYMENT_ORDER_SUGGESTION", x_internal_token, x_order_owner)
+    parsed = _parse_owned_request(payload, "PAYMENT_ORDER_SUGGESTION", x_internal_token, x_order_owner)
     if isinstance(parsed, JSONResponse):
         return parsed
     answer, metadata = suggest_order_from_payment(parsed)
@@ -221,7 +234,7 @@ def payment_order_suggest(
 
 _ORDER_FORM_RESPONSES = {
     **ERROR_RESPONSES,
-    **_ORDER_AUTH_RESPONSES,
+    **_DOCUMENT_AUTH_RESPONSES,
     410: {"description": "Order form has expired"},
 }
 
@@ -235,7 +248,7 @@ def payment_order_form(
     from app.services.document.order_form_requests import (
         OrderFormExpired, OrderFormRequestConflict, OrderFormRequestInvalid, generate_order_form,
     )
-    parsed = _parse_order_request(payload, "PAYMENT_ORDER_FORM_CREATE", x_internal_token, x_order_owner)
+    parsed = _parse_owned_request(payload, "PAYMENT_ORDER_FORM_CREATE", x_internal_token, x_order_owner)
     if isinstance(parsed, JSONResponse):
         return parsed
     try:
@@ -261,24 +274,24 @@ def _require_internal_token(provided: str | None, unavailable: str) -> None:
         raise HTTPException(401, "Unauthorized internal caller")
 
 
-def _decode_order_owner(encoded_owner: str | None, headers: dict[str, str] | None = None) -> str:
+def _decode_document_owner(encoded_owner: str | None, headers: dict[str, str] | None = None) -> str:
     try:
         owner = b64decode(encoded_owner or "", altchars=b"-_", validate=True).decode("utf-8")
     except ValueError as exc:
-        raise HTTPException(400, "Invalid order form owner", headers=headers) from exc
+        raise HTTPException(400, "Invalid document owner", headers=headers) from exc
     if not owner.strip():
-        raise HTTPException(400, "Invalid order form owner", headers=headers)
+        raise HTTPException(400, "Invalid document owner", headers=headers)
     return owner
 
 
-def _parse_order_request(
+def _parse_owned_request(
     payload: Dict[str, Any], intent: str, internal_token: str | None, encoded_owner: str | None,
 ) -> AiRequest | JSONResponse:
-    _require_internal_token(internal_token, "Internal order service is unavailable")
-    owner = _decode_order_owner(encoded_owner)
+    _require_internal_token(internal_token, "Internal document service is unavailable")
+    owner = _decode_document_owner(encoded_owner)
     parsed = parse_ai_request({**payload, "intent": intent})
     if isinstance(parsed, AiRequest) and parsed.user_id != owner:
-        raise HTTPException(403, "Order owner does not match the request")
+        raise HTTPException(403, "Document owner does not match the request")
     return parsed
 
 
@@ -291,7 +304,7 @@ def payment_order_form_status(
 
     _require_internal_token(x_internal_token, "Internal document access is unavailable")
     headers = {"Cache-Control": "no-store"}
-    owner = _decode_order_owner(x_order_owner, headers)
+    owner = _decode_document_owner(x_order_owner, headers)
     try:
         status = get_order_form_status(owner, request_id)
     except OrderFormRequestInvalid as exc:

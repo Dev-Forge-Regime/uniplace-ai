@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import unittest
+from base64 import urlsafe_b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event
@@ -297,7 +298,8 @@ class PolicyAccessTest(unittest.TestCase):
             patch.object(admin_tool_orchestrator, "_call_with_fallback", return_value=(completion, "fixture")) as model,
         ):
             response = self.client.post(
-                "/api/v1/ai/chat/admin-chatbot", json={"prompt": "정책검증"}, headers=self.authorized("admin"),
+                "/api/v1/ai/chat/admin-chatbot", json={"userId": "fixture-admin", "prompt": "정책검증"},
+                headers=self.authorized("admin") + [("X-Document-Owner", urlsafe_b64encode(b"fixture-admin").decode())],
             )
         self.assertEqual(response.status_code, 200, response.text)
         reply = response.json()
