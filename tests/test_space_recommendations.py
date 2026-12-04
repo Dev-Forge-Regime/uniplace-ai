@@ -65,3 +65,30 @@ class StructuredSpaceRecommendationTest(unittest.TestCase):
                       {"items": [{**item, "available_slots": []}]}):
             with self.subTest(slots=slots):
                 self.assertEqual(self.post(**slots)["metadata"]["recommendations"], [])
+
+    def test_invalid_or_short_windows_are_skipped_and_offset_slots_show_seoul_time(self):
+        valid = {"start_at": self.day + "T01:00:00Z", "end_at": self.day + "T03:00:00+00:00"}
+        times = [
+            {**self.slot, "end_at": "invalid"},
+            {**self.slot, "end_at": self.day + "T09:00"},
+            {**self.slot, "end_at": self.slot["start_at"]},
+            {**self.slot, "end_at": self.day + "T11:00"},
+            valid,
+        ]
+        result = self.post(date=self.day, srStartAt=self.slot["start_at"], srEndAt=self.slot["end_at"],
+                           items=[{"space_id": 1, "building_id": 2, "available_slots": times}])
+        self.assertEqual(len(result["metadata"]["recommendations"]), 1)
+        option = result["metadata"]["recommendations"][0]
+        self.assertEqual({k: option[k] for k in valid}, valid)
+        self.assertIn(f"{self.day} 10:00 ~ {self.day} 12:00", result["answer"])
+
+    def test_top_level_date_headcount_and_items_use_the_same_contract(self):
+        candidates = [
+            {"spaceId": 1, "buildingId": 2, "spaceCapacity": 8, **self.slot},
+            {"spaceId": 2, "buildingId": 2, "spaceCapacity": 10, **self.slot},
+            {"spaceId": 3, "buildingId": 2, "spaceCapacity": 10,
+             "startAt": "2099-01-01T10:00", "endAt": "2099-01-01T12:00"},
+        ]
+        response = self.client.post(self.path, json={"date": self.day, "srNoPeople": 10, "items": candidates})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([item["space_id"] for item in response.json()["metadata"]["recommendations"]], [2])

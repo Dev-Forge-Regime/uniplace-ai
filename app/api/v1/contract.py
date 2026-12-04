@@ -69,7 +69,8 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "COMMON_SPACE_RECOMMEND": {
         "endpoint": "/api/v1/ai/common-spaces/recommendations",
         "required": [],
-        "optional": ["userId", "spaceId", "buildingId", "srStartAt", "srEndAt", "usagePattern", "slots.*"],
+        "optional": ["userId", "spaceId", "buildingId", "date", "srNoPeople", "srStartAt", "srEndAt",
+                     "usagePattern", "items", "slots.*"],
     },
     "PAYMENT_SUMMARY_DOCUMENT": {
         "endpoint": "/api/v1/ai/payments/summary-documents",

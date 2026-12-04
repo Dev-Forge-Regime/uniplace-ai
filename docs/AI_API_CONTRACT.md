@@ -87,9 +87,14 @@ three seconds to read. Configure these with `AI_FASTAPI_RECOMMENDATION_CONNECT_T
 error returns HTTP 503 (`AI_RECOMMEND_503`). The booking form leaves the selected time usable for
 manual booking. Run `BOOKING_E2E_AI_OFFLINE=1 bash e2e/run-booking-conflict.sh` from the frontend to
 verify the fallback and check the resulting booking and cancellation in MySQL.
-The tenant chat form sends the chosen date and party size with the recommendation request. Spring applies capacity before paging through a building's spaces and continues through later pages
-when earlier candidates have no available slot. FastAPI also filters supplied slots by their Korean
-calendar date and checks known capacity.
+The tenant chat form sends the chosen date, party size, and optional time preference. `usagePattern`
+accepts `morning` (start at or before noon) and `evening` (start at or after 17:00). Spring applies
+capacity before paging and counts a space toward the 20 candidates only when it has a matching slot.
+Spring reads occupied reservations over the relevant slots' time window and skips space and occupancy
+queries when no fixed slot can meet the time criteria. `srStartAt` and `srEndAt` can use Seoul local time
+or an explicit UTC offset. Spring normalizes offset timestamps to Seoul before checking contract dates.
+FastAPI verifies the candidate date, capacity, and chronological start and end, and checks the duration
+when supplied. Its answer displays Korea time while `metadata.recommendations` preserves supplied times.
 The frontend keeps the original criteria with each answer, then opens the booking form with the selected
 building, space, date, slot, and party size. The manual booking link keeps the requested date and party
 size. The form fetches current availability and lets the tenant pick another slot when necessary.
