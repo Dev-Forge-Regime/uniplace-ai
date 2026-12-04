@@ -62,3 +62,29 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         self.assertIsNone(response.json()["metadata"]["payment_amounts"]["captured"])
         self.assertIn("Payment summary export failed type=OSError", logs.output[0])
         self.assertNotIn("synthetic-private-file.xlsx", logs.output[0])
+
+    def test_status_summary_uses_exact_amounts_without_reporting_a_paid_payment_as_overdue(self):
+        endpoint = "/api/v1/ai/payments/status-summaries"
+        amounts = {"currency": "KRW", "unit": "major", "requested": "2147483648", "captured": "0"}
+        with (
+            patch.object(payment_summary_doc, "write_document_draft", return_value="draft.json") as draft,
+            patch.object(payment_summary_doc, "publish_action_event", return_value="published") as event,
+        ):
+            response = self.client.post(endpoint, json={
+                "userId": "synthetic-tenant", "paymentId": 42, "billingMonth": "2026-12", "paymentSt": "paid",
+                "dueDate": "2020-01-01", "paymentAmounts": amounts, "paidAt": "2026-12-01T00:00:00",
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            answer = response.json()["answer"]
+            self.assertIn("요청 금액: 2,147,483,648원 | 실결제금액: 0원", answer)
+            self.assertIn("납부 완료", answer)
+            self.assertNotIn("연체", answer)
+            summary = response.json()["metadata"]["payment_status_summary"]
+            self.assertEqual(summary["payment_id"], 42)
+            self.assertEqual(summary["payment_amounts"], amounts)
+            self.assertEqual(draft.call_args.kwargs["payload"], summary)
+            self.assertNotIn("payment_amounts", event.call_args.args[1]["summary"])
+
+            legacy = self.client.post(endpoint, json={"slots": {"total_price": 0}}).json()
+            self.assertIn("요청 금액: 0원 | 실결제금액: -", legacy["answer"])
+            self.assertIsNone(legacy["metadata"]["payment_status_summary"]["payment_amounts"]["captured"])

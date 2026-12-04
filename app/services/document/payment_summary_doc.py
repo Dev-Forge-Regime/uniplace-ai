@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -20,6 +21,7 @@ from app.services.document.payment_excel_loader import load_payment_slots_from_e
 
 
 logger = logging.getLogger(__name__)
+_SEOUL = ZoneInfo("Asia/Seoul")
 
 
 def make_payment_summary(req: AiRequest, *, enrich_from_excel: bool = True) -> tuple[str, dict]:
@@ -28,11 +30,15 @@ def make_payment_summary(req: AiRequest, *, enrich_from_excel: bool = True) -> t
     if req.intent == "PAYMENT_STATUS_SUMMARY":
         answer, payload = _build_payment_status_summary(req)
         draft_path = write_document_draft("payment_status_summary", payload=payload, user_id=req.user_id)
+        event_summary = {key: payload[key] for key in ("billing_month", "payment_status", "charge_status", "due_text")}
         event = publish_action_event(
             "payment_status_summary_created",
-            {"user_id": req.user_id, "draft_path": draft_path, "summary": payload},
+            {"user_id": req.user_id, "draft_path": draft_path, "summary": event_summary},
         )
-        return answer, {"draft_path": draft_path, "draft_type": "payment_status_summary", "event_status": event}
+        return answer, {
+            "draft_path": draft_path, "draft_type": "payment_status_summary", "event_status": event,
+            "payment_status_summary": payload,
+        }
 
     answer, payload = _build_payment_document_summary(req)
 
@@ -211,10 +217,7 @@ def _build_payment_document_summary(req: AiRequest) -> tuple[str, dict]:
     month       = str(req.get_slot("month") or req.get_slot("billing_month") or "N/A")
     payment_id  = str(req.get_slot("payment_id") or "N/A")
     total_price = _to_int(req.get_slot("total_price"))
-    amounts = req.get_slot("payment_amounts")
-    if not isinstance(amounts, dict):
-        amounts = {"currency": "KRW", "unit": "major",
-                   "requested": str(total_price) if total_price is not None else None, "captured": None}
+    amounts = _payment_amounts(req, total_price)
     raw_source = req.get_slot("payment_source")
     payment_source = raw_source if isinstance(raw_source, dict) else None
     paid_at     = str(req.get_slot("paid_at") or "unpaid")
@@ -256,6 +259,14 @@ def _format_amount(value: object, currency: object) -> str:
     return f"{formatted}원" if currency == "KRW" else f"{formatted} {currency}"
 
 
+def _payment_amounts(req: AiRequest, total_price: int | None) -> dict:
+    amounts = req.get_slot("payment_amounts")
+    if isinstance(amounts, dict):
+        return amounts
+    return {"currency": "KRW", "unit": "major",
+            "requested": str(total_price) if total_price is not None else None, "captured": None}
+
+
 def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:
     billing_month = str(req.get_slot("billing_month") or req.get_slot("month") or "N/A")
     payment_st    = str(req.get_slot("payment_st") or "UNKNOWN").upper()
@@ -264,13 +275,31 @@ def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:
     due_date = _to_date(due_date_raw)
     due_text = "N/A"
     if due_date is not None:
-        days_left = (due_date - date.today()).days
-        due_text = (f"연체 {-days_left}일" if days_left < 0
-                    else "오늘 마감" if days_left == 0 else f"D-{days_left}")
-    answer = (f"결제 현황 요약: 정산월={billing_month}, 결제상태={payment_st}, "
-              f"청구상태={charge_status}, 마감={due_text}.")
-    return answer, {"billing_month": billing_month, "payment_status": payment_st,
-                    "charge_status": charge_status, "due_text": due_text}
+        days_left = (due_date - datetime.now(_SEOUL).date()).days
+        if payment_st == "PAID" or charge_status == "PAID":
+            due_text = "납부 완료"
+        else:
+            due_text = (f"연체 {-days_left}일" if days_left < 0
+                        else "오늘 마감" if days_left == 0 else f"D-{days_left}")
+
+    paid_at = req.get_slot("paid_at")
+    amounts = _payment_amounts(req, _to_int(req.get_slot("total_price")))
+    currency = amounts.get("currency")
+    requested = _format_amount(amounts.get("requested"), currency)
+    captured = _format_amount(amounts.get("captured"), currency)
+    parts = [f"결제 현황 요약: 조회월={billing_month}, 결제상태={payment_st}."]
+    if charge_status != "UNKNOWN":
+        parts.append(f"연결 청구 상태: {charge_status}")
+    if paid_at:
+        parts.append(f"결제일: {paid_at}")
+    if due_date is not None:
+        parts.append(f"납부 마감: {due_text}")
+    parts.append(f"요청 금액: {requested} | 실결제금액: {captured}")
+    return "\n".join(parts), {
+        "billing_month": billing_month, "payment_status": payment_st, "charge_status": charge_status,
+        "payment_id": req.get_slot("payment_id"), "paid_at": paid_at, "due_text": due_text,
+        "payment_amounts": amounts, "payment_source": req.get_slot("payment_source"),
+    }
 
 
 def _safe(value: str) -> str:

@@ -130,6 +130,19 @@ The payment status summary and room-service stock endpoints use the same structu
 legacy modes. A payment status summary returns `metadata.draft_path` for its JSON draft. Stock monitoring
 returns a draft path when stock needs replenishment and `required_orders: 0` when there is no shortage.
 
+`POST /ai/payment/status` checks payments for the signed-in account. With `paymentId`, it selects that
+account's payment, including pending or cancelled payments. Without an ID it selects the latest
+record matching `paymentSt`, which defaults to `paid`. The optional `billingMonth` filters the
+payment date, or the creation date before payment, using the same calendar month boundaries as
+the payment history screen. An unknown payment or a month with no matching record returns
+`PAYMENT_404`.
+
+Spring supplies the payment state and exact amounts. For a monthly-charge payment it also checks
+the ownership of the linked contract before supplying the charge state. The summary distinguishes
+the payment date and a separately supplied deadline. `metadata.payment_status_summary` and the
+JSON draft contain the selected record's amounts. The existing status event keeps its original
+fields.
+
 Run the smoke suite in both modes from the AI repository to verify the generated files:
 
 ```bash
