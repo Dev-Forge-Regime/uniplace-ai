@@ -16,6 +16,7 @@ os.environ.setdefault("AI_ADMIN_API_KEY", "test-admin-key")
 os.environ.setdefault("LEGACY_EXECUTE_ENABLED", "true")
 
 from app.main import app
+from app.api.v1.router import ai_legacy_router, ai_rest_router, compatibility_router
 from app.config.settings import settings
 from app.services.document import draft_writer
 from app.services.monitor import stock_alert_service
@@ -109,9 +110,11 @@ class AiRestSmokeTest(unittest.TestCase):
                     self._assert_draft(response, draft_kinds[path])
 
     def test_openapi_and_live_routes_agree_on_the_intent_contract(self) -> None:
+        compatibility = ai_legacy_router if settings.legacy_execute_enabled else compatibility_router
         routes = Counter(
             (route.path, method.lower())
-            for route in app.routes if isinstance(route, APIRoute)
+            for router in (compatibility, ai_rest_router)
+            for route in router.routes if isinstance(route, APIRoute)
             for method in route.methods
         )
         self.assertEqual([key for key, count in routes.items() if count > 1], [])

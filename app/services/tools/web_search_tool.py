@@ -159,7 +159,7 @@ def execute_web_search(query: str, topic: str = "general") -> dict[str, Any]:
 
     # ── DuckDuckGo 검색 ──────────────────────────────────────────────────────
     try:
-        from duckduckgo_search import DDGS
+        from ddgs import DDGS
 
         max_results = getattr(settings, "tavily_max_results", 5)
 
@@ -168,27 +168,16 @@ def execute_web_search(query: str, topic: str = "general") -> dict[str, Any]:
             query = query.replace("부동산 계약서", "임대차 계약서")
             query = query.replace("부동산계약서", "임대차계약서")
 
-        with DDGS() as ddgs:
-            if topic == "news":
-                raw = list(ddgs.news(query, max_results=max_results))
-                results = [
-                    {
-                        "title":   r.get("title", ""),
-                        "url":     r.get("href") or r.get("url", ""),
-                        "content": r.get("body", "")[:500],
-                    }
-                    for r in raw
-                ]
-            else:
-                raw = list(ddgs.text(query, max_results=max_results))
-                results = [
-                    {
-                        "title":   r.get("title", ""),
-                        "url":     r.get("href") or r.get("url", ""),
-                        "content": r.get("body", "")[:500],
-                    }
-                    for r in raw
-                ]
+        search = DDGS()
+        lookup = search.news if topic == "news" else search.text
+        results = [
+            {
+                "title": row.get("title", ""),
+                "url": row.get("href") or row.get("url", ""),
+                "content": row.get("body", "")[:500],
+            }
+            for row in lookup(query, max_results=max_results, backend="duckduckgo")
+        ]
 
         logger.info("[WebSearch] DuckDuckGo results=%d", len(results))
         return {
@@ -201,7 +190,7 @@ def execute_web_search(query: str, topic: str = "general") -> dict[str, Any]:
         return {
             "results": [],
             "answer":  None,
-            "error":   "duckduckgo-search 미설치. pip install duckduckgo-search",
+            "error":   "ddgs를 설치한 뒤 검색을 다시 시도해 주세요.",
         }
     except Exception as e:
         logger.error("[WebSearch] Search failed type=%s", type(e).__name__)
