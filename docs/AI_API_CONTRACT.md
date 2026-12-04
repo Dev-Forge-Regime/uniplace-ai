@@ -160,6 +160,9 @@ LEGACY_EXECUTE_ENABLED=false python -m unittest discover -s tests -p 'test_ai_re
 
 Spring's purchase order suggestion, form generation, and form download routes require an administrator.
 The generation request accepts an optional `requestId` consisting of 32 lowercase hexadecimal characters.
+New requests with a `requestId` require `approved: true` and at least one named item. An explicit
+`order_qty` or legacy `qty` must be a positive whole number of up to 15 digits. Invalid approvals return
+HTTP 400 (`AI_ORDER_REQUEST_INVALID`) and can be corrected with the same identifier.
 The administrator and request ID identify a form. Repeating the same request returns the existing download.
 Reusing the ID with different inputs returns HTTP 409 (`AI_ORDER_409`).
 

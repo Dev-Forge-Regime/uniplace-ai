@@ -5,6 +5,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -56,6 +57,7 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
             if "answer" in receipt:
                 return receipt["answer"], receipt["metadata"]
         else:
+            _validate_approval(req)
             receipt = {"fingerprint": fingerprint}
             _save_receipt(paths.receipt, receipt)
 
@@ -72,6 +74,32 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
         )
         _save_receipt(paths.receipt, receipt)
         return answer, metadata
+
+
+def _validate_approval(req: AiRequest) -> None:
+    if req.get_slot("approved") is not True:
+        raise OrderFormRequestInvalid("An approved purchase order is required.")
+    items = req.get_slot("approved_items")
+    if items is None:
+        items = req.get_slot("items")
+    if not isinstance(items, list) or not items:
+        raise OrderFormRequestInvalid("At least one approved item is required.")
+    for item in items:
+        name = item.get("prod_nm") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            raise OrderFormRequestInvalid("Every approved item must have a product name.")
+        quantity = item.get("order_qty")
+        if quantity is None:
+            quantity = item.get("qty")
+        if quantity is None:
+            continue
+        message = "An explicit order quantity must be a positive whole number of up to 15 digits."
+        try:
+            value = Decimal(str(quantity).replace(",", ""))
+        except InvalidOperation:
+            raise OrderFormRequestInvalid(message) from None
+        if not value.is_finite() or not 0 < value <= 999_999_999_999_999 or value != value.to_integral_value():
+            raise OrderFormRequestInvalid(message)
 
 
 def get_order_form_status(owner: str, request_id: str) -> dict:

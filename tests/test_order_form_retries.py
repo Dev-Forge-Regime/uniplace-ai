@@ -56,7 +56,9 @@ class OrderFormRetriesTest(unittest.TestCase):
         sheet = workbook.active
         sheet["F1"] = "세액"
         sheet["G1"] = "비고"
+        sheet["E3"] = "=C3*D3"
         sheet["E4"] = "=C4*D4"
+        sheet["E5"] = "=C5*D5"
         workbook.save(self.template)
         workbook.close()
         self.payload["slots"].update({
@@ -85,9 +87,51 @@ class OrderFormRetriesTest(unittest.TestCase):
         for address in ("D2", "E2", "F2", "E3", "F3"):
             self.assertEqual((sheet[address].value, sheet[address].data_type), (0, "n"))
         self.assertEqual(sheet["D4"].value, 3500)
-        self.assertEqual((sheet["E4"].value, sheet["E4"].data_type), ("=C4*D4", "f"))
+        self.assertEqual((sheet["E4"].value, sheet["E4"].data_type), (7500, "n"))
         self.assertEqual(sheet["F4"].value, 750)
+        self.assertEqual((sheet["E5"].value, sheet["E5"].data_type), ("=C5*D5", "f"))
         self.assertEqual(sheet["F5"].value, 900719925474099)
+
+    def test_rejected_approval_can_be_corrected_without_reserving_the_request(self):
+        valid = self.payload["slots"]
+        for changes in (
+            {"approved": None},
+            {"approved": False},
+            {"approvedItems": [], "items": valid["approvedItems"]},
+            {"approvedItems": [{"prod_nm": " ", "order_qty": 1}]},
+            {"approvedItems": [{"prod_nm": {"name": "테스트 품목"}, "order_qty": 1}]},
+            *({"approvedItems": [{"prod_nm": "테스트 품목", "order_qty": quantity}]}
+              for quantity in (0, -1, 1.5, "1.5", "", True, 1_000_000_000_000_000)),
+        ):
+            with self.subTest(changes=changes):
+                with patch.object(order_form_requests, "publish_action_event") as events:
+                    invalid = self.client.post(self.path, json={**self.payload, "slots": {**valid, **changes}})
+                self.assertEqual(invalid.status_code, 400, invalid.text)
+                self.assertEqual(invalid.json()["error"]["code"], "AI_ORDER_REQUEST_INVALID")
+                self.assertEqual(self.order_status().json(), {"status": "missing"})
+                self.assertFalse(list(self.output.glob("*.xlsx")))
+                events.assert_not_called()
+
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            created = self.client.post(self.path, json=self.payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(self.order_status().json()["status"], "ready")
+        events.assert_called_once()
+
+    def test_replays_an_existing_receipt_from_before_approval_validation(self):
+        self.payload["slots"].pop("approved")
+        with (
+            patch.object(order_form_requests, "_validate_approval"),
+            patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
+        ):
+            created = self.client.post(self.path, json=self.payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        events.assert_called_once()
+        with patch.object(order_form_requests, "publish_action_event") as events:
+            retry = self.client.post(self.path, json=self.payload)
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual(retry.json(), created.json())
+        events.assert_not_called()
 
     def test_order_date_uses_seoul_midnight_and_keeps_an_explicit_date(self):
         examples = (
