@@ -122,6 +122,11 @@ FastAPI's dedicated room search copies the supplied components to each recommend
 `rental_costs` and returns `rental_costs_source` with the source table and UTC read time.
 The response omits any combined total. A component with a null amount is shown as 미정, and
 an explicit zero is shown as 0원.
+Room availability search accepts `minParkingCapacity`, `minRoomSize`, `maxRoomSize`, `floor`,
+and a rent range. `rentPrice` remains an alias for the upper rent limit. The `option` value
+`주차 가능` or `parking` requires building parking, including when combined with a room option
+such as `desk, parking`. Spring ranks available rooms within the budget before taking the first
+page and passes the count of matching rooms. FastAPI shows up to five recommendations.
 
 The payment history and summary expose `paymentAmounts` with `currency`, `unit: "major"`,
 `requested`, and `captured`. Payment amounts are exact decimal strings, and unavailable amounts
