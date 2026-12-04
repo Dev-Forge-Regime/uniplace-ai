@@ -1,21 +1,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from uuid import uuid4
 
-from app.config.settings import BASE_DIR, settings
+from app.config.settings import resolve_runtime_path, settings
+
+logger = logging.getLogger(__name__)
+_PAYMENT_DRAFT_KINDS = ("payment_summary_document", "payment_status_summary")
 
 
 def write_document_draft(kind: str, payload: dict[str, Any], user_id: str | None = None) -> str:
-    output_dir = _resolve_runtime_dir(settings.document_output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = resolve_runtime_path(settings.document_output_dir)
+    output_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
     _apply_permissions(output_dir, is_dir=True)
 
-    timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    now = datetime.now(timezone.utc)
+    timestamp = now.strftime("%Y%m%dT%H%M%SZ")
     user = (user_id or "anonymous").strip() or "anonymous"
     safe_kind = _normalize_name(kind)
     safe_user = _normalize_name(user)
@@ -24,19 +30,43 @@ def write_document_draft(kind: str, payload: dict[str, Any], user_id: str | None
     body = {
         "kind": kind,
         "user_id": user_id,
-        "generated_at": datetime.utcnow().isoformat() + "Z",
+        "generated_at": now.isoformat().replace("+00:00", "Z"),
         "payload": payload,
     }
-    path.write_text(json.dumps(body, ensure_ascii=True, indent=2), encoding="utf-8")
-    _apply_permissions(path, is_dir=False)
+    if kind in _PAYMENT_DRAFT_KINDS:
+        body["expires_at"] = (now + timedelta(days=settings.ai_document_retention_days)).isoformat()
+
+    with NamedTemporaryFile(dir=output_dir, prefix=".draft-", mode="w", encoding="utf-8", delete=False) as file:
+        staged = Path(file.name)
+        try:
+            json.dump(body, file, ensure_ascii=True, indent=2)
+            file.close()
+            _apply_permissions(staged, is_dir=False)
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
     return str(path)
 
 
-def _resolve_runtime_dir(path_value: str) -> Path:
-    path = Path(path_value)
-    if not path.is_absolute():
-        path = BASE_DIR / path
-    return path.resolve()
+def purge_expired_payment_drafts() -> None:
+    output_dir = resolve_runtime_path(settings.document_output_dir)
+    now = datetime.now(timezone.utc)
+    for kind in _PAYMENT_DRAFT_KINDS:
+        for draft in output_dir.glob(f"{kind}_*.json"):
+            try:
+                if draft.is_symlink() or not draft.is_file():
+                    continue
+                body = json.loads(draft.read_text(encoding="utf-8"))
+                expires_at = body.get("expires_at") if isinstance(body, dict) and body.get("kind") == kind else None
+                if not isinstance(expires_at, str):
+                    continue
+                deadline = datetime.fromisoformat(expires_at)
+                if deadline.tzinfo is not None and deadline <= now:
+                    draft.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                logger.warning("Could not check or purge a payment draft expiration")
 
 
 def _normalize_name(value: str) -> str:
