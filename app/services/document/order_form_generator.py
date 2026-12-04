@@ -336,14 +336,10 @@ def _billing_file_name(month: str, building_nm: str | None, user_id: str) -> str
 def create_order_form_from_suggestion(
     req: AiRequest, *, request_path: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    logger.info("[OrderForm] approved_items count=%s", len(req.get_slot("approved_items") or req.get_slot("approvedItems") or []))
-    logger.info("[OrderForm] items count=%s", len(req.get_slot("items") or []))
-
     if req.get_slot("approved") is False:
         return "Order form generation skipped because admin approval is false.", {"approved": False}
 
     items = _collect_items(req)
-    logger.info("[OrderForm] _collect_items result: %d items", len(items))
     if not items:
         return "No approved items were provided for order form generation.", {"approved": True, "items": []}
 
@@ -480,6 +476,7 @@ def _fill_items(ws: Worksheet, items: list[dict[str, Any]]) -> None:
         supply = item.get("supply_amount")
         if supply is None:
             supply = item.get("amount")
+        has_approved_supply = supply is not None
         if supply is None:
             supply = qty * unit_price
         tax = _to_int(item.get("tax_amount"))
@@ -495,11 +492,11 @@ def _fill_items(ws: Worksheet, items: list[dict[str, Any]]) -> None:
         _set_cell(ws, row_idx, cols.get("spec"), item.get("spec") or "")
         _set_cell(ws, row_idx, cols.get("qty"), qty)
         _set_cell(ws, row_idx, cols.get("unit_price"), unit_price)
-        # 수식이 있는 셀(공급가액)은 덮어쓰지 않음 — 수량*단가로 자동 계산
+        # 승인된 공급가액을 우선 적용하고 나머지는 양식의 계산식을 사용한다.
         sa_col = cols.get("supply_amount") or cols.get("amount")
         if sa_col:
             existing = ws.cell(row_idx, sa_col).value
-            if existing is None or (isinstance(existing, (int, float)) and existing == 0):
+            if has_approved_supply or existing is None or (isinstance(existing, (int, float)) and existing == 0):
                 _set_cell(ws, row_idx, sa_col, supply)
         _set_cell(ws, row_idx, cols.get("tax_amount"), tax)
         _set_cell(ws, row_idx, cols.get("note"), item.get("note") or "")
