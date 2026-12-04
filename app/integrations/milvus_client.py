@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing
 from contextvars import copy_context
@@ -15,6 +16,7 @@ from app.services.rag.policy_document import PolicyExcerpt, PolicyLookup, read_p
 
 _embedding_model = None
 _embedding_lock = Lock()
+_BGE_MODEL = "BAAI/bge-m3"
 
 logger = logging.getLogger(__name__)
 _vector_slots = BoundedSemaphore(settings.rag_vector_concurrency)
@@ -96,15 +98,21 @@ def embed_text(text: str) -> list[float]:
     return _embed_query(normalized)
 
 
-def _embed_query(text: str, *, timeout: float | None = None) -> list[float]:
-    # ── 문제2 수정: embedding_provider 분기 적용 ──────────────────────────
+def embedding_model_identity() -> tuple[str, ...]:
     provider = (settings.embedding_provider or "bge").strip().lower()
+    if provider == "openai":
+        return "openai", settings.openai_embedding_model, os.getenv("OPENAI_BASE_URL", "")
+    if provider in ("watsonx", "ibm"):
+        return "watsonx", settings.watsonx_embedding_model_id, settings.watsonx_url, settings.watsonx_project_id
+    return "bge", _BGE_MODEL
 
+
+def _embed_query(text: str, *, timeout: float | None = None) -> list[float]:
+    provider = embedding_model_identity()[0]
     if provider == "openai":
         return _embed_with_openai(text, timeout=timeout)
-    if provider in ("watsonx", "ibm"):
+    if provider == "watsonx":
         return _embed_with_watsonx(text)
-    # 기본값: bge (로컬 SentenceTransformer)
     return _embed_with_bge(text)
 
 
@@ -114,7 +122,7 @@ def _embed_with_bge(text: str) -> list[float]:
         if _embedding_model is None:
             try:
                 from sentence_transformers import SentenceTransformer  # type: ignore
-                _embedding_model = SentenceTransformer("BAAI/bge-m3")
+                _embedding_model = SentenceTransformer(_BGE_MODEL)
                 logger.info("BGE 임베딩 모델 로딩 완료")
             except Exception as exc:
                 logger.warning("SentenceTransformer load failed: %s", exc.__class__.__name__)

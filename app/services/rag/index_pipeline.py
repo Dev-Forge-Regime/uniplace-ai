@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from app.config.settings import settings
-from app.integrations.milvus_client import embed_text
+from app.integrations.milvus_client import embed_text, embedding_model_identity
 from app.services.rag.policy_access import policy_audience
 from app.services.rag.policy_document import (
     POLICY_SOURCE_SUFFIXES, chunk_policy_text, policy_row_text, structured_policy_rows,
@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 _BATCH_SIZE = 512
 _INDEX_OWNER = "uniplace_policy"
 _LEGACY_FIELDS = ("source", "version", "updated_at", "title")
+_RECORD_FINGERPRINT = "policy_record_fingerprint"
+
+
+class _EmbeddingFailed(Exception):
+    pass
 
 
 def _milvus_client():
@@ -68,7 +73,11 @@ def reindex_rag(*, force: bool = False) -> dict[str, Any]:
         logger.warning("RAG source read failed: %s", exc.__class__.__name__)
         return {"status": "error", "reason": "source_read_failed"}
 
-    result = {"documents": len(docs), "fingerprint": _fingerprint(docs)}
+    model = embedding_model_identity()
+    result = {
+        "documents": len(docs),
+        "fingerprint": _fingerprint([settings.milvus_uri, settings.milvus_db_name, settings.milvus_collection, model, docs]),
+    }
     if not settings.milvus_uri or not settings.milvus_collection:
         return {**result, "status": "skipped", "reason": "milvus_not_configured"}
 
@@ -76,14 +85,9 @@ def reindex_rag(*, force: bool = False) -> dict[str, Any]:
         return {**result, "status": "skipped", "reason": "no_changes"}
 
     try:
-        records: list[dict[str, Any]] = []
-        for doc in docs:
-            vector = embed_text(doc["text"])
-            if not vector:
-                return {**result, "status": "error", "reason": "embedding_failed", "indexed": 0}
-            records.append({**doc, "vector": vector, "index_owner": _INDEX_OWNER})
-        _save_manifest({**result, "status": "reindexing"})
-        _sync_collection(records)
+        _sync_collection(docs, model, result, force=force)
+    except _EmbeddingFailed:
+        return {**result, "status": "error", "reason": "embedding_failed", "indexed": 0}
     except Exception as exc:
         logger.warning("RAG reindex failed: %s", exc.__class__.__name__)
         result.update({"status": "error", "reason": exc.__class__.__name__, "indexed": 0})
@@ -92,7 +96,7 @@ def reindex_rag(*, force: bool = False) -> dict[str, Any]:
 
     result.update({
         "status": "ok",
-        "indexed": len(records),
+        "indexed": len(docs),
         "reindexed_at": datetime.utcnow().isoformat() + "Z",
     })
     _save_manifest(result)
@@ -109,18 +113,35 @@ def _matches_index(previous: dict[str, Any], fingerprint: str, *, force: bool) -
         return False
 
 
-def _sync_collection(records: list[dict[str, Any]]) -> None:
+def _sync_collection(
+    docs: list[dict[str, Any]], model: tuple[str, ...], result: dict[str, Any], *, force: bool,
+) -> None:
     collection = settings.milvus_collection
     with closing(_milvus_client()) as client:
         exists = client.has_collection(collection_name=collection)
-        if exists and records and settings.rag_reindex_strategy.strip().lower() == "rebuild":
+        rebuild = exists and bool(docs) and settings.rag_reindex_strategy.strip().lower() == "rebuild"
+        fingerprints = {doc["id"]: _fingerprint([model, doc]) for doc in docs}
+        stale_ids, unchanged_ids = [], set()
+        if exists and not rebuild:
+            stale_ids, unchanged_ids = _compare_rows(client, collection, fingerprints, force=force)
+
+        records = []
+        for doc in docs:
+            if doc["id"] in unchanged_ids:
+                continue
+            vector = embed_text(doc["text"])
+            if not vector:
+                raise _EmbeddingFailed
+            records.append({
+                **doc, "vector": vector, "index_owner": _INDEX_OWNER,
+                _RECORD_FINGERPRINT: fingerprints[doc["id"]],
+            })
+
+        _save_manifest({**result, "status": "reindexing"})
+        if rebuild:
             client.drop_collection(collection_name=collection)
             exists = False
-        stale_ids = []
-        if exists:
-            active_ids = {record["id"] for record in records}
-            stale_ids = _find_stale_ids(client, collection, active_ids)
-        elif records:
+        if not exists and records:
             client.create_collection(
                 collection_name=collection, dimension=len(records[0]["vector"]),
                 metric_type="COSINE", consistency_level="Strong",
@@ -132,17 +153,27 @@ def _sync_collection(records: list[dict[str, Any]]) -> None:
             client.delete(collection_name=collection, ids=stale_ids[start:start + _BATCH_SIZE])
 
 
-def _find_stale_ids(client, collection: str, active_ids: set[int]) -> list[int]:
+def _compare_rows(
+    client, collection: str, fingerprints: dict[int, str], *, force: bool,
+) -> tuple[list[int], set[int]]:
     iterator = client.query_iterator(
         collection_name=collection, batch_size=_BATCH_SIZE,
-        output_fields=["id", "index_owner", *_LEGACY_FIELDS],
+        output_fields=["id", "index_owner", _RECORD_FINGERPRINT, *_LEGACY_FIELDS],
         consistency_level="Strong",
     )
     try:
         stale = []
+        unchanged = set()
         while rows := iterator.next():
-            stale.extend(row["id"] for row in rows if row["id"] not in active_ids and _owned_by_index(row))
-        return stale
+            for row in rows:
+                row_id = row["id"]
+                if not _owned_by_index(row):
+                    continue
+                if row_id not in fingerprints:
+                    stale.append(row_id)
+                elif not force and row.get(_RECORD_FINGERPRINT) == fingerprints[row_id]:
+                    unchanged.add(row_id)
+        return stale, unchanged
     finally:
         iterator.close()
 
@@ -225,11 +256,8 @@ def _source_meta(path: Path, base_dir: Path, raw: bytes) -> dict[str, str]:
     }
 
 
-def _fingerprint(docs: list[dict[str, Any]]) -> str:
-    raw = json.dumps(
-        [settings.milvus_uri, settings.milvus_db_name, settings.milvus_collection, docs],
-        ensure_ascii=True, sort_keys=True,
-    )
+def _fingerprint(data: list[Any]) -> str:
+    raw = json.dumps(data, ensure_ascii=True, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
