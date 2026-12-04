@@ -126,6 +126,12 @@ Specifying a billing month with no matching paid record produces `PAYMENT_NOT_FO
 The room price fields and payment `totalPrice` / `capturedPrice` remain available to legacy consumers.
 FastAPI also accepts the legacy `totalPrice` slot for summary generation and leaves the captured amount unknown.
 
+The payment history detail calls `POST /ai/payment/summary` with the selected `paymentId`. Spring
+reads that account's payment and supplies the workbook facts. The workbook identifies the selected
+payment, its status and amounts. Worksheet labels and other string values are stored as text. When the
+file is ready, the screen downloads it from `downloadUrl` with the signed-in session. It reuses that
+link while the detail is open and can generate a new workbook when the link expires.
+
 The payment status summary and room-service stock endpoints use the same structured handlers in both
 legacy modes. A payment status summary returns `metadata.draft_path` for its JSON draft. Stock monitoring
 returns a draft path when stock needs replenishment and `required_orders: 0` when there is no shortage.

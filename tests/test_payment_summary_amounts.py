@@ -19,6 +19,7 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         source = {"source": "payment", "as_of": "2026-12-01T01:02:03Z"}
         payload = {"userId": "tenant", "slots": {
             "payment_id": 34, "payment_amounts": amounts, "payment_source": source, "total_price": 2147483648,
+            "payment_st": "paid", "service_goods_nm": "=1+1",
         }}
 
         def upload(path, **kwargs):
@@ -28,6 +29,11 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                 cells = {row[0]: row[1] for row in workbook.active.values if row[0] and len(row) > 1}
                 self.assertEqual(cells["결제 요청 금액"], "2,147,483,648원")
                 self.assertEqual(cells["실결제금액"], "0원")
+                self.assertEqual(cells["결제 상태"], "결제완료")
+                service_label = next(row[1] for row in workbook.active if row[0].value == "결제 항목")
+                self.assertEqual(service_label.value, "=1+1")
+                self.assertEqual(service_label.data_type, "s")
+                self.assertNotIn("No.", cells)
                 self.assertEqual(cells["금액 출처"], "payment")
                 self.assertEqual(cells["조회 기준 시각"], source["as_of"])
             finally:
@@ -48,6 +54,7 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         self.assertEqual(result["metadata"]["payment_amounts"], amounts)
         self.assertEqual(result["metadata"]["payment_source"], source)
         self.assertEqual(result["metadata"]["file_id"], 34)
+        self.assertIn("결제 요약서가 준비되었습니다.", result["answer"])
 
     def test_legacy_amount_keeps_zero_and_leaves_captured_amount_unknown(self):
         with (
@@ -59,6 +66,7 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
             response = self.client.post(self.path, json={"userId": "tenant", "totalPrice": 0})
         self.assertEqual(response.status_code, 200)
         self.assertIn("요청 금액: 0원 | 실결제금액: -", response.json()["answer"])
+        self.assertTrue(response.json()["answer"].startswith("결제 내역 요약입니다."))
         self.assertIsNone(response.json()["metadata"]["payment_amounts"]["captured"])
         self.assertIn("Payment summary export failed type=OSError", logs.output[0])
         self.assertNotIn("synthetic-private-file.xlsx", logs.output[0])
