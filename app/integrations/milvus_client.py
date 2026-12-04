@@ -1,4 +1,3 @@
-import hashlib
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -11,8 +10,8 @@ from time import monotonic
 from typing import Any
 
 from app.config.settings import settings
-from app.services.rag.policy_access import allowed_policy_audiences, can_read_policy_file
-from app.services.rag.policy_document import PolicyExcerpt, PolicyLookup
+from app.services.rag.policy_access import allowed_policy_audiences
+from app.services.rag.policy_document import PolicyExcerpt, PolicyLookup, read_policy_file
 
 _embedding_model = None
 _embedding_lock = Lock()
@@ -170,10 +169,9 @@ def _extract_policy_excerpts(results: Any, threshold: float) -> list[PolicyExcer
     if not isinstance(first, list):
         return []
 
-    docs: list[PolicyExcerpt] = []
+    docs: dict[tuple[Path, int], PolicyExcerpt] = {}
     root = Path(settings.rag_source_dir)
-    sources: dict[Path, tuple[str, str | None] | None] = {}
-    seen_files: set[Path] = set()
+    sources: dict[Path, list[PolicyExcerpt]] = {}
     for hit in first:
         if not isinstance(hit, dict):
             continue
@@ -186,41 +184,19 @@ def _extract_policy_excerpts(results: Any, threshold: float) -> list[PolicyExcer
         if not isinstance(row, dict) or not isinstance(row.get("policy_path"), str):
             continue
         relative = Path(row["policy_path"])
-        if relative.is_absolute() or ".." in relative.parts:
+        if relative not in sources:
+            sources[relative] = read_policy_file(relative, root)
+        excerpts = sources[relative]
+        if not excerpts or row.get("policy_revision") != excerpts[0].revision:
             continue
-        path = root / relative
-        if path not in sources:
-            sources[path] = _current_policy_source(path, root)
-        source = sources[path]
-        if source is None or row.get("policy_revision") != source[0] or path in seen_files:
-            continue
-        revision, file_text = source
-        text = file_text if file_text is not None else row.get("text")
-        if not isinstance(text, str):
-            continue
-        if text := text.strip():
-            if file_text is not None:
-                seen_files.add(path)
-            title = row.get("title")
-            version = row.get("version")
-            docs.append(PolicyExcerpt(
-                text=text,
-                path=relative.as_posix(),
-                title=title.strip() if isinstance(title, str) and title.strip() else path.stem,
-                version=version.strip() if isinstance(version, str) and version.strip() else revision[:12],
-            ))
-    return docs
-
-
-def _current_policy_source(path: Path, root: Path) -> tuple[str, str | None] | None:
-    try:
-        if can_read_policy_file(path, root):
-            raw = path.read_bytes()
-            text = raw.decode("utf-8") if path.suffix.lower() in {".txt", ".md"} else None
-            return hashlib.sha256(raw).hexdigest(), text
-    except (OSError, ValueError):
-        return None
-    return None
+        if relative.suffix.lower() in {".txt", ".md"}:
+            excerpt = excerpts[0]
+        else:
+            excerpt = next((entry for entry in excerpts if (entry.text, entry.title, entry.version)
+                            == (row.get("text"), row.get("title"), row.get("version"))), None)
+        if excerpt is not None:
+            docs.setdefault((relative, excerpt.entry), excerpt)
+    return list(docs.values())
 
 
 def _to_float(value: object) -> float | None:

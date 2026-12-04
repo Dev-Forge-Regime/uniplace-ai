@@ -294,9 +294,10 @@ sets access. Symbolic-link files are excluded.
 
 Milvus filters by audience before selecting search results. FastAPI verifies the source file and revision
 before returning a vector hit, so moving or editing a file takes effect for access even while indexing
-catches up. Reindex existing rows to add audience and revision metadata. When vector search returns no
-verified results, keyword search reads authorized Markdown, text, JSON and JSONL sources. It skips
-unreadable or malformed files and the indexing manifest.
+catches up. For structured documents it resolves each hit to its original JSON or JSONL entry.
+Reindex existing rows to add audience and revision metadata. If vector search finds fewer than three
+relevant sources, keyword search supplements them from authorized Markdown, text, JSON and JSONL files.
+It skips unreadable or malformed files and the indexing manifest.
 Deploy these search changes to every instance that reads the collection before adding restricted documents.
 
 Run `python -m unittest discover -s tests -p 'test_rag_policy_access.py'` to verify policy access. Set
@@ -308,9 +309,15 @@ where they fit in the returned excerpt. If no passage matches, the answer says t
 not be verified and `metadata.policy_status` is `no_evidence`.
 
 With matching passages, `metadata.policy_status` is `source_found` and `metadata.policy_sources` contains
-`path` relative to the corpus root, `title`, and `version`. The list is empty when the lookup has no
+`path` relative to the corpus root, `title`, `version`, full SHA-256 `revision`, and the zero-based `entry`
+within the file. The list is empty when the lookup has no
 evidence. An explicit JSON or JSONL document version is preserved during vector or file search.
-Sources without a version use a content hash. The chat UI displays the title and version.
+Sources without a version use a content hash. The chat UI displays the title and version and can open
+the cited original text from `POST /api/ai/policies/source`. The browser sends `path`, `revision`, and
+`entry`. Spring checks the caller's current role and forwards the reference in `slots` to
+`POST /api/v1/ai/policies/source`. The source reader returns 404 for a missing or unauthorized source
+and 409 when an authorized source has changed. Reopening a source rechecks access. The response uses
+`Cache-Control: no-store`. Deploy Spring's source route before exposing citations from the new FastAPI version.
 On requests that also use other tools, the source list records
 the verified policy documents supplied to the model.
 

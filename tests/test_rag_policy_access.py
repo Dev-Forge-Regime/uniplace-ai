@@ -87,13 +87,82 @@ class PolicyAccessTest(unittest.TestCase):
         self.assert_visible(self.search())
         guest = self.search_reply()["metadata"]
         self.assertEqual(guest["policy_status"], "source_found")
+        revision = hashlib.sha256(self.public.encode()).hexdigest()
         self.assertEqual(guest["policy_sources"], [{
-            "path": "public.txt", "title": "public", "version": hashlib.sha256(self.public.encode()).hexdigest()[:12],
+            "path": "public.txt", "title": "public", "version": revision[:12], "revision": revision, "entry": 0,
         }])
         tenant = self.search_reply(self.authorized("tenant"))["metadata"]
         self.assertEqual({source["path"] for source in tenant["policy_sources"]}, {"public.txt", "tenant/residents.txt"})
         with patch.object(settings, "ai_internal_token", ""):
             self.assert_visible(self.search(self.authorized("admin")))
+
+    def test_source_view_rechecks_role_and_requires_the_original_revision(self):
+        policy = self.source / "tenant" / "entries.json"
+        rows = [
+            {"text": "다른 정책 안내", "version": "1"},
+            {"title": "입주자 시설", "text": "선택행검증 시설 운영 시간은 밤 10시까지입니다.", "version": "1"},
+        ]
+        policy.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        headers = self.authorized("tenant")
+        source = self.search_reply(headers, prompt="선택행검증")["metadata"]["policy_sources"][0]
+        self.assertEqual(source["entry"], 1)
+
+        def open_source(reference=source, request_headers=headers):
+            return self.client.post("/api/v1/ai/policies/source", headers=list(request_headers), json={"slots": reference})
+
+        result = open_source()
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.headers["cache-control"], "no-store")
+        self.assertEqual(result.json()["answer"], rows[1]["text"])
+        self.assertEqual(open_source(request_headers=[("X-Policy-Role", "tenant")]).status_code, 404)
+        self.assertEqual(open_source(request_headers=self.authorized("admin")).status_code, 200)
+
+        rows[1]["text"] = "선택행검증 시설 운영 시간이 변경되었습니다."
+        policy.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(open_source().status_code, 409)
+        self.assertEqual(open_source(request_headers=[]).status_code, 404)
+        updated = self.search_reply(headers, prompt="선택행검증")["metadata"]["policy_sources"][0]
+        self.assertEqual(updated["version"], source["version"])
+        self.assertNotEqual(updated["revision"], source["revision"])
+        self.assertEqual(open_source(updated).json()["answer"], rows[1]["text"])
+        policy.unlink()
+        self.assertEqual(open_source(updated).status_code, 404)
+
+    def test_structured_vector_hits_resolve_to_the_matching_source_row(self):
+        policy = self.source / "tenant" / "indexed.json"
+        policy.write_text(json.dumps([
+            {"text": "다른 정책 안내", "version": "1"},
+            {"title": "검색 시설", "text": "현재문서검증 실제 이용 시간은 오전 9시부터입니다.", "version": "2"},
+        ], ensure_ascii=False), encoding="utf-8")
+        record = next(doc for doc in index_pipeline._load_source_documents(self.source)
+                      if doc["policy_path"] == "tenant/indexed.json" and doc["version"] == "2")
+        client = Mock()
+        client.has_collection.return_value = True
+        client.search.return_value = [[{"distance": 1., "entity": record}]]
+        with (
+            patch.object(settings, "milvus_uri", "http://fixture.invalid"),
+            patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]),
+            patch.dict(sys.modules, {"pymilvus": SimpleNamespace(MilvusClient=Mock(return_value=client))}),
+            patch("app.services.rag.policy_search._policy_files", return_value=[]),
+        ):
+            headers = self.authorized("tenant")
+            reply = self.search_reply(headers, prompt="현재문서검증")
+            self.assertIn("오전 9시", reply["answer"])
+            self.assertEqual(reply["metadata"]["policy_sources"][0]["entry"], 1)
+            client.search.return_value = [[{"distance": 1., "entity": {**record, "text": "다른 인덱스 내용"}}]]
+            self.assertEqual(self.search_reply(headers, prompt="현재문서검증")["answer"], NO_POLICY_EVIDENCE)
+
+    def test_partial_vector_results_are_supplemented_with_current_authorized_sources(self):
+        from app.services.rag.policy_document import PolicyLookup, read_policy_file
+
+        indexed = read_policy_file(Path("public.txt"), self.source)
+        with patch("app.services.rag.policy_search.search_policy_vectors", return_value=PolicyLookup(indexed)):
+            guest = self.search_reply()
+            tenant = self.search_reply(self.authorized("tenant"))
+        self.assert_visible(guest["answer"])
+        self.assert_visible(tenant["answer"], tenant=True)
+        self.assertEqual({source["path"] for source in tenant["metadata"]["policy_sources"]},
+                         {"public.txt", "tenant/residents.txt"})
 
     def test_vector_search_filters_audiences_and_excludes_stale_source_content(self):
         real_uri = os.environ.get("UNIPLACE_RAG_TEST_MILVUS_URI")

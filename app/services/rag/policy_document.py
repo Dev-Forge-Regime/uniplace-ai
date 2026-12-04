@@ -1,6 +1,11 @@
+import hashlib
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
+
+from app.config.settings import settings
+from app.services.rag.policy_access import can_read_policy_file
 
 
 POLICY_SOURCE_SUFFIXES = {".md", ".txt", ".json", ".jsonl"}
@@ -12,6 +17,8 @@ class PolicyExcerpt:
     path: str
     title: str
     version: str
+    revision: str
+    entry: int
 
 
 VectorError = Literal["timeout", "busy", "unavailable"]
@@ -21,6 +28,27 @@ VectorError = Literal["timeout", "busy", "unavailable"]
 class PolicyLookup:
     excerpts: list[PolicyExcerpt]
     vector_error: VectorError | None = None
+
+
+def read_policy_file(relative: Path, root: Path) -> list[PolicyExcerpt]:
+    path = root / relative
+    suffix = path.suffix.lower()
+    if relative.is_absolute() or suffix not in POLICY_SOURCE_SUFFIXES or not can_read_policy_file(path, root):
+        return []
+    try:
+        if not path.is_file() or path.resolve() == Path(settings.rag_manifest_path).resolve():
+            return []
+        raw = path.read_bytes()
+        content = raw.decode("utf-8")
+        rows = [{"text": content}] if suffix in {".txt", ".md"} else structured_policy_rows(content, suffix)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    revision = hashlib.sha256(raw).hexdigest()
+    return [
+        PolicyExcerpt(text=text, path=relative.as_posix(), title=str(row.get("title") or path.stem),
+                      version=str(row.get("version") or revision[:12]), revision=revision, entry=entry)
+        for entry, row in enumerate(rows) if (text := policy_row_text(row))
+    ]
 
 
 def structured_policy_rows(content: str, suffix: str) -> list[Any]:

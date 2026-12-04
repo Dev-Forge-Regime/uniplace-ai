@@ -1,4 +1,3 @@
-import hashlib
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -7,10 +6,8 @@ from app.config.settings import settings
 from app.integrations.milvus_client import search_policy_vectors
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
-from app.services.rag.policy_access import can_read_policy_file
 from app.services.rag.policy_document import (
-    POLICY_SOURCE_SUFFIXES, PolicyExcerpt, PolicyLookup, VectorError, chunk_policy_text,
-    policy_row_text, structured_policy_rows,
+    PolicyExcerpt, PolicyLookup, VectorError, chunk_policy_text, read_policy_file,
 )
 
 NO_POLICY_EVIDENCE = "확인할 수 있는 정책 문서를 찾지 못했습니다. 자세한 내용은 고객센터에 문의해 주세요."
@@ -22,6 +19,7 @@ _QUESTION_WORDS = {
 }
 _PARTICLE = re.compile(r"(이|가|은|는|을|를|에|의|도|로|으로|에서|과|와|하고|이랑|란|이란)$")
 _SECTION_START = re.compile(r"(?m)(?=^(?:==[^\n]+==|#{1,6}[ \t]+[^\n]+)$)")
+_MAX_POLICY_SOURCES = 3
 
 
 def policy_query(req: AiRequest) -> str:
@@ -40,14 +38,20 @@ def retrieve_policy(query: str) -> PolicyLookup:
     if not terms:
         return PolicyLookup([])
     vector = search_policy_vectors(query)
-    excerpts = _relevant_excerpts(vector.excerpts, terms) or _relevant_excerpts(_policy_files(), terms)
+    excerpts = _relevant_excerpts(vector.excerpts, terms)
+    remaining = _MAX_POLICY_SOURCES - len(excerpts)
+    if remaining:
+        indexed_paths = {excerpt.path for excerpt in excerpts}
+        extra_files = [excerpt for excerpt in _policy_files() if excerpt.path not in indexed_paths]
+        excerpts.extend(_relevant_excerpts(extra_files, terms)[:remaining])
     return PolicyLookup(excerpts, vector.vector_error)
 
 
 def policy_metadata(excerpts: list[PolicyExcerpt], vector_error: VectorError | None = None) -> dict:
     sources = {
-        (excerpt.path, excerpt.version): {
+        (excerpt.path, excerpt.revision, excerpt.entry): {
             "path": excerpt.path, "title": excerpt.title, "version": excerpt.version,
+            "revision": excerpt.revision, "entry": excerpt.entry,
         }
         for excerpt in excerpts
     }
@@ -95,7 +99,7 @@ def _relevant_excerpts(documents: list[PolicyExcerpt], terms: set[str]) -> list[
     chosen: dict[str, PolicyExcerpt] = {}
     for _, document in sorted(ranked, key=lambda item: -item[0]):
         chosen.setdefault(document.path, document)
-        if len(chosen) == 3:
+        if len(chosen) == _MAX_POLICY_SOURCES:
             break
     return list(chosen.values())
 
@@ -110,29 +114,5 @@ def _policy_sections(text: str) -> list[str]:
 
 def _policy_files() -> list[PolicyExcerpt]:
     root = Path(settings.rag_source_dir)
-    manifest = Path(settings.rag_manifest_path).resolve()
-    results = []
-    for path in sorted(root.rglob("*")):
-        suffix = path.suffix.lower()
-        if suffix not in POLICY_SOURCE_SUFFIXES:
-            continue
-        try:
-            if not path.is_file() or not can_read_policy_file(path, root) or path.resolve() == manifest:
-                continue
-            raw = path.read_bytes()
-            content = raw.decode("utf-8")
-            if suffix in {".txt", ".md"}:
-                rows = [{"text": content}]
-            else:
-                rows = structured_policy_rows(content, suffix)
-        except (OSError, ValueError):
-            continue
-        relative = path.relative_to(root).as_posix()
-        revision = hashlib.sha256(raw).hexdigest()[:12]
-        for row in rows:
-            if text := policy_row_text(row):
-                results.append(PolicyExcerpt(
-                    text=text, path=relative, title=str(row.get("title") or path.stem),
-                    version=str(row.get("version") or revision),
-                ))
-    return results
+    return [excerpt for path in sorted(root.rglob("*"))
+            for excerpt in read_policy_file(path.relative_to(root), root)]

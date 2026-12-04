@@ -26,9 +26,12 @@ def policy_audience(relative: Path) -> str:
 
 
 def can_read_policy_file(path: Path, root: Path) -> bool:
-    if path.is_symlink():
+    try:
+        relative = path.relative_to(root)
+        if not relative.parts or ".." in relative.parts or path.resolve() != root.resolve() / relative:
+            return False
+    except (OSError, RuntimeError, ValueError):
         return False
-    relative = path.resolve().relative_to(root.resolve())
     return policy_audience(relative) in allowed_policy_audiences()
 
 

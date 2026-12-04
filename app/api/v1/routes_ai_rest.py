@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Body, File, Form, UploadFile, HTTPException, Header
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config.settings import resolve_runtime_path, settings
 from app.api.v1.contract import CONTRACT_VERSION, INTENT_CONTRACT
@@ -25,6 +25,7 @@ from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orc
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
 from app.services.rag.index_pipeline import get_rag_status
 from app.services.rag.policy_access import allowed_policy_audiences
+from app.services.rag.policy_document import read_policy_file
 from app.services.rag.reindex_daemon import trigger_reindex
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,34 @@ def voice_assistant(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONRes
 @router.post("/search/rag", response_model=AiResponse, responses=ERROR_RESPONSES)
 def rag_search(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     return _run(payload, structured_intent="AI_AGENT_RAG_SEARCH")
+
+
+class PolicySourceReference(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    entry: int = Field(ge=0)
+
+
+class PolicySourceRequest(BaseModel):
+    slots: PolicySourceReference
+
+
+@router.post("/policies/source", response_model=AiResponse, responses={
+    404: {"description": "The source is unavailable to the caller"},
+    409: {"description": "The source has been revised"},
+})
+def policy_source(request: PolicySourceRequest, response: Response) -> AiResponse:
+    reference = request.slots
+    excerpts = read_policy_file(Path(reference.path), Path(settings.rag_source_dir))
+    if not excerpts:
+        raise HTTPException(404, "Policy source unavailable", headers={"Cache-Control": "no-store"})
+    if excerpts[0].revision != reference.revision:
+        raise HTTPException(409, "Policy source has been revised", headers={"Cache-Control": "no-store"})
+    excerpt = next((item for item in excerpts if item.entry == reference.entry), None)
+    if excerpt is None:
+        raise HTTPException(404, "Policy source unavailable", headers={"Cache-Control": "no-store"})
+    response.headers["Cache-Control"] = "no-store"
+    return AiResponse(answer=excerpt.text, metadata={"title": excerpt.title, "version": excerpt.version})
 
 # ── community ─────────────────────────────────────────────────────────────────
 @compatibility_router.post("/community/content-search", response_model=AiResponse, responses=ERROR_RESPONSES)
