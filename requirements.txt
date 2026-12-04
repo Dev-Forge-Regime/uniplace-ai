@@ -1,5 +1,7 @@
 # Runtime and HTTP
 fastapi==0.165.1
+# FastAPI 0.165.1 calls the pre-1.46 OpenTelemetry logging API.
+opentelemetry-api==1.45.3
 uvicorn[standard]==0.55.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
@@ -10,9 +12,9 @@ httpx==0.28.1
 requests==2.34.2
 
 # Model providers and vector search
-openai==2.54.0
+openai==3.63.0
 ibm-watsonx-ai==1.9.1
-pymilvus==2.6.18
+pymilvus==3.0.4
 
 # MeloTTS pins Transformers 4.27.4 and librosa 0.9.1.
 # Keep the embedding and numerical stack compatible with that speech backend.
