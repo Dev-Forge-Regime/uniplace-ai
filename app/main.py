@@ -11,7 +11,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import router as api_v1_router
 from app.config.settings import settings
 from app.core.request_trace import REQUEST_ID_HEADER, RequestTraceMiddleware
-from app.services.document.order_form_retention import run_order_form_cleanup
+from app.services.document.draft_writer import purge_expired_payment_drafts
+from app.services.document.order_form_retention import purge_expired_order_forms
 from app.services.monitor.stock_alert_service import start_stock_alert_daemon
 from app.services.orchestrator.alias_registry import refresh as alias_refresh, start_refresh_daemon
 from app.services.rag.policy_access import PolicyAccessMiddleware
@@ -63,6 +64,16 @@ def _run_startup_warmup_tasks() -> None:
         logger.debug("[Startup] Alias registry initialization failed type=%s", type(e).__name__)
 
 
+async def _cleanup_documents() -> None:
+    while True:
+        for purge in (purge_expired_order_forms, purge_expired_payment_drafts):
+            try:
+                await asyncio.to_thread(purge)
+            except OSError:
+                logger.warning("Could not scan documents for expiration")
+        await asyncio.sleep(3600)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     start_reindex_daemon()
@@ -74,7 +85,7 @@ async def lifespan(app: FastAPI):
         daemon=True,
     ).start()
 
-    cleanup = asyncio.create_task(run_order_form_cleanup())
+    cleanup = asyncio.create_task(_cleanup_documents())
     try:
         yield
     finally:

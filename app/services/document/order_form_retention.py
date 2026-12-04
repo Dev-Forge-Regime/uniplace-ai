@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -43,12 +42,3 @@ def purge_expired_order_forms() -> None:
                 form.unlink(missing_ok=True)
         except (OSError, ValueError):
             logger.warning("Could not check or purge an order form expiration", exc_info=False)
-
-
-async def run_order_form_cleanup() -> None:
-    while True:
-        try:
-            await asyncio.to_thread(purge_expired_order_forms)
-        except OSError:
-            logger.warning("Could not scan order forms for expiration")
-        await asyncio.sleep(3600)

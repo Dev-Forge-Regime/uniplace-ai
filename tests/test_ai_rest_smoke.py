@@ -4,7 +4,7 @@ import unittest
 import warnings
 from base64 import urlsafe_b64encode
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -17,6 +17,7 @@ os.environ.setdefault("LEGACY_EXECUTE_ENABLED", "true")
 
 from app.main import app
 from app.config.settings import settings
+from app.services.document import draft_writer
 from app.services.monitor import stock_alert_service
 
 
@@ -36,6 +37,29 @@ class AiRestSmokeTest(unittest.TestCase):
         )
         overrides.start()
         self.addCleanup(overrides.stop)
+
+    def test_payment_drafts_keep_the_original_expiration_when_settings_change(self) -> None:
+        initial = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        with patch.object(draft_writer, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = initial
+            with patch.object(settings, "ai_document_retention_days", 2):
+                summary = Path(draft_writer.write_document_draft("payment_summary_document", {}, "fixture-tenant"))
+                status = Path(draft_writer.write_document_draft("payment_status_summary", {}, "fixture-tenant"))
+                order = Path(draft_writer.write_document_draft("payment_order_suggestion", {}, "fixture-admin"))
+            legacy = self.draft_dir / "payment_summary_document_legacy.json"
+            legacy.write_text(json.dumps({"kind": "payment_summary_document", "payload": {}}), encoding="utf-8")
+            self.assertEqual(json.loads(summary.read_text())["expires_at"], "2026-12-03T00:00:00+00:00")
+
+            with self.assertRaises(TypeError):
+                draft_writer.write_document_draft("payment_summary_document", {"unserializable": object()})
+            self.assertEqual(set(self.draft_dir.iterdir()), {summary, status, order, legacy})
+            with patch.object(settings, "ai_document_retention_days", 30):
+                clock.now.return_value = initial + timedelta(days=2, microseconds=-1)
+                draft_writer.purge_expired_payment_drafts()
+                self.assertTrue(summary.exists() and status.exists())
+                clock.now.return_value = initial + timedelta(days=2)
+                draft_writer.purge_expired_payment_drafts()
+                self.assertEqual(set(self.draft_dir.iterdir()), {order, legacy})
 
     def test_rest_smoke_endpoints(self) -> None:
         draft_kinds = {

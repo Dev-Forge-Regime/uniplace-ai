@@ -241,6 +241,9 @@ An authorized download after the deadline returns HTTP 410 (`FILE_AI_410`). Spri
 from private file records in batches. FastAPI removes expired order workbooks on its periodic sweep and
 keeps the expiration markers and request receipts on the order-form volume. Retrying an expired order
 request returns HTTP 410. An explicit new request with a fresh `requestId` generates a new workbook.
+New payment summary and payment status JSON drafts also record their own expiration at creation.
+An hourly FastAPI sweep removes expired drafts. Earlier drafts without an expiration and order
+suggestion drafts keep their existing retention behavior.
 
 Run `bash gradlew test --tests '*AiDownloadAccessMySqlTest'` from `uni-place-backend` with Docker and
 JDK 21 to verify the account checks. From the AI repository, run
