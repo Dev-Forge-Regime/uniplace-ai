@@ -79,8 +79,6 @@ RAG_SEARCH_TOOL_DEFINITION = {
 def is_rag_available() -> bool:
     return bool(settings.milvus_uri and settings.milvus_collection)
 
-from app.services.document.payment_summary_doc import make_payment_summary
-from app.services.document.order_form_generator import BillingReportTooLarge, generate_billing_report
 from app.services.tools.nearby_property_tool import (
     NEARBY_PROPERTY_TOOL_DEFINITION,
     execute_nearby_property_search,
@@ -1267,6 +1265,8 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         except ValueError:
             return AiResponse(answer="조회 월을 YYYY-MM 형식으로 다시 입력해 주세요.", confidence=0.0)
 
+        from app.services.document.order_form_generator import BillingReportTooLarge, generate_billing_report
+
         try:
             # 빌딩명 파싱 — DB에서 동적으로 건물 목록 조회
             _bld_map = {}
@@ -1332,6 +1332,8 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     if _is_payment_doc_query:
         logger.info("[AdminOrchestrator] ★ 결제 문서화 강제처리")
         try:
+            from app.services.document.payment_summary_doc import make_payment_summary
+
             _pay_req = req if req is not None else AiRequest(prompt=prompt, slots=slots or {})
             answer, meta = make_payment_summary(_pay_req)
             draft_path  = meta.get("draft_path", "")

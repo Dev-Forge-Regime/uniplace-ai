@@ -34,14 +34,15 @@ logging.getLogger("uvicorn.access").disabled = True
 def _run_startup_warmup_tasks() -> None:
     """heavyweight 초기화 작업을 백그라운드에서 실행 — 서버 시작 지연 방지."""
 
-    # 임베딩 모델 워밍업
-    try:
-        from app.integrations.milvus_client import embed_text
-        logger.info("[Warmup] embedding model warmup started")
-        embed_text("warmup")
-        logger.info("[Warmup] embedding model warmup finished")
-    except Exception as e:
-        logger.warning("[Warmup] Embedding warmup failed type=%s", type(e).__name__)
+    if settings.milvus_uri and settings.milvus_collection:
+        try:
+            from app.integrations.milvus_client import embed_text
+
+            logger.info("[Warmup] embedding model warmup started")
+            embed_text("warmup")
+            logger.info("[Warmup] embedding model warmup finished")
+        except Exception as e:
+            logger.warning("[Warmup] Embedding warmup failed type=%s", type(e).__name__)
 
     # RAG 인덱싱
     try:

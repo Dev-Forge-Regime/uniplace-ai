@@ -3,7 +3,6 @@ import json
 import logging
 import re
 
-from openai import OpenAI
 from app.config.settings import settings
 from app.core.request_trace import time_model_call
 
@@ -140,6 +139,8 @@ def classify_intent_with_slots(prompt: str, history: list[dict] | None = None) -
         return "GENERAL_QA", {}
 
     try:
+        from openai import OpenAI
+
         client = OpenAI(api_key=api_key, base_url=settings.groq_base_url, timeout=10.0)
         response = time_model_call(
             client.chat.completions.create,

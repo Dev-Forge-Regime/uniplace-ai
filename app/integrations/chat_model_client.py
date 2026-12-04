@@ -1,11 +1,15 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import TYPE_CHECKING
 
-from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError, AsyncOpenAI
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
 
 from app.config.settings import settings
 from app.core.request_trace import time_model_call
@@ -68,6 +72,8 @@ class _ChatModelSession:
 
     async def _send(self, endpoint: ChatEndpoint, model: str, options: dict):
         if endpoint not in self._clients:
+            from openai import AsyncOpenAI
+
             self._clients[endpoint] = AsyncOpenAI(
                 api_key=endpoint.api_key, base_url=endpoint.base_url, max_retries=0,
             )
@@ -110,6 +116,8 @@ def model_failure_metadata(failure: str | None) -> dict:
 
 
 def complete_with_fallback(endpoint: ChatEndpoint, provider: str, models: list[str], options: dict):
+    from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError
+
     session = _model_session.get()
     endpoints = [endpoint]
     if provider == "gemini":
