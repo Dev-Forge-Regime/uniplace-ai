@@ -1,10 +1,13 @@
+import asyncio
 import json
 import os
 import re
 import unittest
+from pathlib import Path
+from threading import Event
 from time import sleep
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from fastapi import FastAPI
@@ -16,6 +19,7 @@ from app.main import app
 from app.services.orchestrator import tool_orchestrator
 from app.services.tools import tool_executor
 from app.voice.stt.whisper_stt import WhisperSTT
+from app.voice.tts.melo_tts import MeloTTS
 
 
 class RequestTracingTest(unittest.TestCase):
@@ -57,9 +61,11 @@ class RequestTracingTest(unittest.TestCase):
             audio = client.post("/api/v1/ai/voice/tts", data={"text": transcript})
         self.assertEqual(speech.status_code, 200)
         self.assertEqual(speech.json(), {"text": transcript, "language": "ko"})
+        self.assertEqual(speech.headers["cache-control"], "no-store")
         self.assertEqual(audio.status_code, 200)
         self.assertEqual(audio.headers["content-type"], "audio/wav")
         self.assertEqual(audio.content, b"synthetic-waveform")
+        self.assertEqual(audio.headers["cache-control"], "no-store")
         self.assertIn("STT completed language=ko", "\n".join(logs.output))
         self.assertNotIn(transcript, "\n".join(logs.output))
 
@@ -89,6 +95,73 @@ class RequestTracingTest(unittest.TestCase):
         self.assertEqual(len(temporary_files), 1)
         self.assertFalse(temporary_files[0].exists())
         self.assertNotIn(private_error, "\n".join(logs.output))
+
+    def test_voice_limits_reject_invalid_inputs_before_loading_the_pipeline(self):
+        client = TestClient(app)
+        with (
+            patch.multiple(settings, voice_max_upload_bytes=4, voice_max_text_chars=4),
+            patch("app.api.v1.routes_ai_rest.get_voice_pipeline") as load,
+        ):
+            self.assertEqual(client.post("/api/v1/ai/voice/stt", files={"file": ("speech.wav", b"12345")}).status_code, 413)
+            self.assertEqual(client.post("/api/v1/ai/voice/stt", files={"file": ("empty.wav", b"")}).status_code, 422)
+            self.assertEqual(client.post("/api/v1/ai/voice/tts", data={"text": "12345"}).status_code, 413)
+            for fields in ({"text": "   "}, {"text": "한글", "speed": 0}, {"text": "한글", "output_format": "pdf"}):
+                with self.subTest(fields=fields):
+                    self.assertEqual(client.post("/api/v1/ai/voice/tts", data=fields).status_code, 422)
+            load.assert_not_called()
+
+    def test_busy_voice_inference_leaves_health_and_the_other_engine_available(self):
+        async def exercise():
+            started = asyncio.Event()
+            release = Event()
+            loop = asyncio.get_running_loop()
+
+            def transcribe(path, *, language):
+                self.assertEqual(path.read_bytes(), b"sample")
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(3):
+                    raise TimeoutError("fixture did not release voice processing")
+                return SimpleNamespace(text="합성 전사", language=language)
+
+            pipeline = SimpleNamespace(stt_only=transcribe, tts_only=Mock(return_value=SimpleNamespace(audio_bytes=b"audio")))
+            with patch("app.api.v1.routes_ai_rest.get_voice_pipeline", return_value=pipeline):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+                    async def record():
+                        return await client.post("/api/v1/ai/voice/stt", files={"file": ("sample.wav", b"sample")},
+                                                 data={"language": "ko"})
+
+                    first = asyncio.create_task(record())
+                    try:
+                        await asyncio.wait_for(started.wait(), timeout=1)
+                        busy = await asyncio.wait_for(record(), timeout=1)
+                        self.assertEqual(busy.status_code, 503)
+                        self.assertEqual(busy.headers["retry-after"], "1")
+                        self.assertEqual((await asyncio.wait_for(client.get("/health"), timeout=1)).status_code, 200)
+                        audio = await client.post("/api/v1/ai/voice/tts", data={"text": "한글 안내", "output_format": "mp3"})
+                        self.assertEqual(audio.headers["content-type"], "audio/mpeg")
+                    finally:
+                        release.set()
+                        response = await first
+                    self.assertEqual(response.json(), {"text": "합성 전사", "language": "ko"})
+                    self.assertEqual((await record()).status_code, 200)
+
+        asyncio.run(exercise())
+
+    def test_melo_removes_partial_audio_if_the_model_fails(self):
+        attempted = []
+
+        def fail(text, speaker, filename, *, speed):
+            path = Path(filename)
+            path.write_bytes(b"partial audio")
+            attempted.append(path)
+            raise OSError("synthetic model failure")
+
+        engine = MeloTTS()
+        model = SimpleNamespace(hps=SimpleNamespace(data=SimpleNamespace(spk2id={"KR": 0})), tts_to_file=fail)
+        with patch.object(engine, "_get_model", return_value=model), self.assertRaises(OSError):
+            engine.synthesize("음성 시험", lang="ko")
+        self.assertEqual(len(attempted), 1)
+        self.assertFalse(attempted[0].parent.exists())
 
     def test_echoes_a_valid_id_and_logs_the_route_without_query_data(self):
         with self.assertLogs("app.core.request_trace", level="INFO") as logs:

@@ -348,6 +348,19 @@ Run `python -m unittest discover -s tests -p 'test_chat_model_limits.py'` to che
 HTTP fixture that rate limits do not add SDK retries and that a slowly streaming response is
 interrupted at the deadline.
 
+### Speech processing
+
+`POST /api/v1/ai/voice/stt` accepts a multipart audio `file` and an optional `language`. It returns
+`text` and `language` as JSON. `POST /api/v1/ai/voice/tts` accepts a form with `text`, optional
+`lang`, `speed` between 0.5 and 2.0, and `output_format` of `wav`, `mp3`, or `ogg`. It returns
+audio in the selected format. Both successful responses include `Cache-Control: no-store`.
+
+The default processing limits are 50 MiB per audio file and 3,000 characters per synthesis request.
+Set `VOICE_MAX_UPLOAD_BYTES` and `VOICE_MAX_TEXT_CHARS` to adjust the limits. Oversized input
+returns 413, and empty input or invalid synthesis parameters return 422. Each worker process
+runs one recognition and one synthesis at a time. A busy engine returns 503 with
+`Retry-After: 1`. Temporary audio files are cleaned up when processing succeeds or fails.
+
 ### Contract verification
 
 With JDK 21 and the Python dependencies from `requirements.txt`, run this from the AI repository:

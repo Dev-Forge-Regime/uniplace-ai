@@ -112,6 +112,8 @@ class Settings(BaseSettings):
     # ── 음성 ──────────────────────────────────────────────────────
     voice_input_dir: str = str(BASE_DIR / "voice_input")
     voice_output_dir: str = str(BASE_DIR / "voice_output")
+    voice_max_upload_bytes: PositiveInt = 50 * 1024 * 1024
+    voice_max_text_chars: PositiveInt = 3000
 
     # ── 모더레이션 ────────────────────────────────────────────────
     moderation_terms_path: str = str(BASE_DIR / "app" / "services" / "moderation" / "terms.json")

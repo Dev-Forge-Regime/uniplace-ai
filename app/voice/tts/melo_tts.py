@@ -9,6 +9,7 @@ import io
 import time
 import logging
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass
 from typing import Optional, Literal
 
@@ -133,20 +134,11 @@ class MeloTTS:
         t0 = time.perf_counter()
 
         # 임시 파일로 저장 후 bytes로 읽기
-        import tempfile
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-
-        model.tts_to_file(
-            text,
-            speaker_ids[melo_speaker],
-            str(tmp_path),
-            speed=spd,
-        )
-
+        with TemporaryDirectory() as directory:
+            tmp_path = Path(directory) / "synthesis.wav"
+            model.tts_to_file(text, speaker_ids[melo_speaker], str(tmp_path), speed=spd)
+            audio_bytes = tmp_path.read_bytes()
         processing_time = time.perf_counter() - t0
-        audio_bytes = tmp_path.read_bytes()
-        tmp_path.unlink(missing_ok=True)
 
         # 길이 계산
         import soundfile as sf

@@ -4,9 +4,11 @@ AI 라우터 — UNI PLACE FastAPI
 """
 import logging
 from base64 import b64decode
+from contextlib import contextmanager
 from hmac import compare_digest
 from os import fstat
-from typing import Any, Dict, Optional
+from threading import BoundedSemaphore, Lock
+from typing import Any, Dict, Literal, Optional
 from pathlib import Path
 import tempfile
 from urllib.parse import quote
@@ -16,6 +18,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.config.settings import resolve_runtime_path, settings
+from app.core.request_trace import time_model_call
 from app.api.v1.contract import CONTRACT_VERSION, INTENT_CONTRACT
 from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
 from app.schemas.ai_request import AiRequest
@@ -33,6 +36,9 @@ router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
 compatibility_router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
 
 _voice_pipeline = None
+_voice_pipeline_lock = Lock()
+_stt_slots = BoundedSemaphore(1)
+_tts_slots = BoundedSemaphore(1)
 _DOCUMENT_AUTH_RESPONSES = {
     401: {"description": "Internal authentication required"},
     403: {"description": "Document owner or role does not match"},
@@ -49,12 +55,13 @@ def _require_rag_admin_key(x_ai_admin_key: str | None) -> None:
 
 def get_voice_pipeline():
     global _voice_pipeline
-    if _voice_pipeline is None:
-        try:
-            from app.voice.pipeline.voice_pipeline import VoicePipeline
-            _voice_pipeline = VoicePipeline()
-        except Exception as e:
-            logger.warning("VoicePipeline init failed type=%s", type(e).__name__)
+    with _voice_pipeline_lock:
+        if _voice_pipeline is None:
+            try:
+                from app.voice.pipeline.voice_pipeline import VoicePipeline
+                _voice_pipeline = VoicePipeline()
+            except Exception as e:
+                logger.warning("VoicePipeline init failed type=%s", type(e).__name__)
     return _voice_pipeline
 
 def _run(payload: Dict[str, Any], *, structured_intent: str | None = None) -> AiResponse | JSONResponse:
@@ -505,45 +512,76 @@ def room_recommendation(payload: Dict[str, Any] = Body(...)):
 
 
 # ── voice STT/TTS ─────────────────────────────────────────────────────────────
+@contextmanager
+def _voice_model(slots: BoundedSemaphore, service: str):
+    if not slots.acquire(blocking=False):
+        raise HTTPException(503, "음성 처리 중입니다. 잠시 후 다시 시도해 주세요.", headers={"Retry-After": "1"})
+    try:
+        pipeline = get_voice_pipeline()
+        if pipeline is None:
+            raise HTTPException(503, f"{service} 서비스 미준비")
+        yield pipeline
+    finally:
+        slots.release()
+
+
 @router.post("/voice/stt")
-async def speech_to_text(
+def speech_to_text(
+    response: Response,
     file: UploadFile = File(...),
     language: Optional[str] = Form(None),
 ):
-    pipeline = get_voice_pipeline()
-    if pipeline is None:
-        raise HTTPException(503, "STT 서비스 미준비")
-    content = await file.read()
-    suffix = Path(file.filename or "audio.wav").suffix or ".wav"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = Path(tmp.name)
+    limit = settings.voice_max_upload_bytes
+    if file.size is not None and file.size > limit:
+        raise HTTPException(413, "음성 파일이 허용 용량을 초과했습니다.")
+    if file.size == 0:
+        raise HTTPException(422, "음성 파일을 선택해 주세요.")
+    suffix = Path(file.filename or "audio.wav").suffix
+    if len(suffix) > 16 or len(suffix) < 2 or not suffix[1:].isalnum():
+        suffix = ".wav"
     try:
-        result = pipeline.stt_only(tmp_path, language=language)
+        with _voice_model(_stt_slots, "STT") as pipeline, tempfile.TemporaryDirectory() as directory:
+            audio_path = Path(directory) / ("input" + suffix)
+            total = 0
+            with audio_path.open("wb") as output:
+                while chunk := file.file.read(min(1024 * 1024, limit - total + 1)):
+                    total += len(chunk)
+                    if total > limit:
+                        raise HTTPException(413, "음성 파일이 허용 용량을 초과했습니다.")
+                    output.write(chunk)
+            if not total:
+                raise HTTPException(422, "음성 파일을 선택해 주세요.")
+            result = time_model_call(pipeline.stt_only, audio_path, language=language)
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.warning("Speech recognition failed type=%s", type(exc).__name__)
         raise HTTPException(500, "음성 인식 중 오류가 발생했습니다.") from None
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    response.headers["Cache-Control"] = "no-store"
     return {"text": result.text, "language": result.language}
 
 @router.post("/voice/tts")
-async def text_to_speech(
+def text_to_speech(
     text: str = Form(...),
     lang: Optional[str] = Form(None),
-    speed: float = Form(1.0),
-    output_format: str = Form("wav"),
+    speed: float = Form(1.0, ge=0.5, le=2.0),
+    output_format: Literal["wav", "mp3", "ogg"] = Form("wav"),
 ):
-    pipeline = get_voice_pipeline()
-    if pipeline is None:
-        raise HTTPException(503, "TTS 서비스 미준비")
+    if len(text) > settings.voice_max_text_chars:
+        raise HTTPException(413, "읽을 문장이 허용 길이를 초과했습니다.")
+    text = text.strip()
+    if not text:
+        raise HTTPException(422, "읽을 문장을 입력해 주세요.")
     try:
-        result = pipeline.tts_only(text, lang=lang, speed=speed, output_format=output_format)
+        with _voice_model(_tts_slots, "TTS") as pipeline:
+            result = time_model_call(pipeline.tts_only, text, lang=lang, speed=speed, output_format=output_format)
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.warning("Speech synthesis failed type=%s", type(exc).__name__)
         raise HTTPException(500, "음성 합성 중 오류가 발생했습니다.") from None
     media_types = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
-    return Response(content=result.audio_bytes, media_type=media_types.get(output_format, "audio/wav"))
+    return Response(content=result.audio_bytes, media_type=media_types[output_format], headers={"Cache-Control": "no-store"})
 
 
 # ── inspections ───────────────────────────────────────────────────────────────
