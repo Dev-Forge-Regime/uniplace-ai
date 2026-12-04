@@ -31,6 +31,7 @@ class OrderFormRetriesTest(unittest.TestCase):
         self.addCleanup(stack.close)
         directory = Path(stack.enter_context(TemporaryDirectory()))
         self.output = directory / "forms"
+        self.drafts = directory / "drafts"
         template = directory / "template.xlsx"
         self.template = template
         workbook = Workbook()
@@ -40,16 +41,68 @@ class OrderFormRetriesTest(unittest.TestCase):
         stack.enter_context(patch.object(settings, "payment_order_output_dir", str(self.output)))
         stack.enter_context(patch.object(settings, "payment_order_template_path", str(template)))
         stack.enter_context(patch.object(settings, "ai_internal_token", "synthetic-download-token"))
+        stack.enter_context(patch.object(settings, "document_output_dir", str(self.drafts)))
+        stack.enter_context(patch.object(settings, "action_webhook_url", ""))
         self.payload = {"userId": "test-admin", "slots": {
             "requestId": "a" * 32, "buildingId": 2, "approved": True,
             "approvedItems": [{"prod_nm": "테스트 품목", "order_qty": 2, "unit_price": 3500}],
         }}
 
-    def order_status(self, owner="test-admin"):
-        return self.client.get(f"{self.path}/requests/{self.payload['slots']['requestId']}", headers={
+    def submit_order(self, *, json):
+        return self.client.post(self.path, json=json, headers=self.order_headers())
+
+    @staticmethod
+    def order_headers(owner="test-admin"):
+        return {
             "X-Internal-Token": "synthetic-download-token",
             "X-Order-Owner": urlsafe_b64encode(owner.encode()).decode(),
-        })
+        }
+
+    def order_status(self, owner="test-admin"):
+        return self.client.get(f"{self.path}/requests/{self.payload['slots']['requestId']}", headers=self.order_headers(owner))
+
+    def test_order_write_routes_require_the_authenticating_service_and_matching_owner(self):
+        suggestion_path = "/api/v1/ai/payments/order-suggestions"
+        execute_path = "/api/v1/ai/execute"
+        suggestion = {"userId": "test-admin", "items": [{"prod_nm": "테스트 비품", "prod_stock": 1}]}
+        requests = (
+            (suggestion_path, suggestion),
+            (self.path, self.payload),
+            (execute_path, {**suggestion, "intent": "PAYMENT_ORDER_SUGGESTION"}),
+            (execute_path, {**self.payload, "intent": " payment_order_form_create "}),
+        )
+        headers = self.order_headers()
+        states = (
+            ({}, 401),
+            ({**headers, "X-Internal-Token": "incorrect"}, 401),
+            ({"X-Internal-Token": headers["X-Internal-Token"]}, 400),
+            ({**headers, "X-Order-Owner": "%%%"}, 400),
+            (self.order_headers("another-admin"), 403),
+        )
+        with patch.object(order_form_requests, "publish_action_event") as events:
+            for path, payload in requests:
+                for request_headers, status in states:
+                    with self.subTest(path=path, status=status):
+                        response = self.client.post(path, json=payload, headers=request_headers)
+                        self.assertEqual(response.status_code, status, response.text)
+                with patch.object(settings, "ai_internal_token", ""):
+                    response = self.client.post(path, json=payload, headers=headers)
+                    self.assertEqual(response.status_code, 503, response.text)
+            events.assert_not_called()
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.drafts.exists())
+
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            created = self.submit_order(json=self.payload)
+            replay = self.client.post(execute_path, json=requests[-1][1], headers=headers)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(created.json(), replay.json())
+        events.assert_called_once()
+
+        suggested = self.client.post(execute_path, json=requests[2][1], headers=headers)
+        self.assertEqual(suggested.status_code, 200, suggested.text)
+        self.assertEqual(suggested.json()["metadata"]["suggestions"][0]["prod_nm"], "테스트 비품")
 
     def test_download_writes_literal_text_and_preserves_zero_amounts(self):
         workbook = load_workbook(self.template)
@@ -72,7 +125,7 @@ class OrderFormRetriesTest(unittest.TestCase):
         })
 
         with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}):
-            created = self.client.post(self.path, json=self.payload)
+            created = self.submit_order(json=self.payload)
         self.assertEqual(created.status_code, 200, created.text)
         filename = created.json()["metadata"]["file_name"]
         download = self.client.get(f"{self.path}/downloads/{filename}", headers={
@@ -105,7 +158,7 @@ class OrderFormRetriesTest(unittest.TestCase):
         ):
             with self.subTest(changes=changes):
                 with patch.object(order_form_requests, "publish_action_event") as events:
-                    invalid = self.client.post(self.path, json={**self.payload, "slots": {**valid, **changes}})
+                    invalid = self.submit_order(json={**self.payload, "slots": {**valid, **changes}})
                 self.assertEqual(invalid.status_code, 400, invalid.text)
                 self.assertEqual(invalid.json()["error"]["code"], "AI_ORDER_REQUEST_INVALID")
                 self.assertEqual(self.order_status().json(), {"status": "missing"})
@@ -113,7 +166,7 @@ class OrderFormRetriesTest(unittest.TestCase):
                 events.assert_not_called()
 
         with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
-            created = self.client.post(self.path, json=self.payload)
+            created = self.submit_order(json=self.payload)
         self.assertEqual(created.status_code, 200, created.text)
         self.assertEqual(self.order_status().json()["status"], "ready")
         events.assert_called_once()
@@ -135,7 +188,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             for items in invalid_items:
                 with self.subTest(items=items):
                     slots = {**self.payload["slots"], "approvedItems": items}
-                    response = self.client.post(self.path, json={**self.payload, "slots": slots})
+                    response = self.submit_order(json={**self.payload, "slots": slots})
                     self.assertEqual(response.status_code, 400, response.text)
                     self.assertEqual(response.json()["error"]["code"], "AI_ORDER_REQUEST_INVALID")
                     self.assertEqual(self.order_status().json(), {"status": "missing"})
@@ -143,7 +196,7 @@ class OrderFormRetriesTest(unittest.TestCase):
 
         self.payload["slots"]["approvedItems"] = [{**item, "supply_amount": "999,999,999,999,999", "tax_amount": 0}]
         with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}):
-            response = self.client.post(self.path, json=self.payload)
+            response = self.submit_order(json=self.payload)
         self.assertEqual(response.status_code, 200, response.text)
         workbook = load_workbook(self.output / response.json()["metadata"]["file_name"])
         self.addCleanup(workbook.close)
@@ -156,7 +209,7 @@ class OrderFormRetriesTest(unittest.TestCase):
         workbook.save(self.template)
         workbook.close()
         with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
-            unavailable = self.client.post(self.path, json=self.payload)
+            unavailable = self.submit_order(json=self.payload)
             self.assertEqual(unavailable.status_code, 503, unavailable.text)
             self.assertEqual(unavailable.json()["error"]["code"], "FILE_AI_503")
             self.assertEqual(self.order_status().json(), {"status": "retryable"})
@@ -164,7 +217,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             events.assert_not_called()
 
             self.template.write_bytes(valid_template)
-            created = self.client.post(self.path, json=self.payload)
+            created = self.submit_order(json=self.payload)
             self.assertEqual(created.status_code, 200, created.text)
             events.assert_called_once()
 
@@ -178,13 +231,13 @@ class OrderFormRetriesTest(unittest.TestCase):
         item = {"prod_nm": "합계", "order_qty": 2, "unit_price": 3500}
         self.payload["slots"]["approvedItems"] = [item, item]
         with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
-            overflow = self.client.post(self.path, json=self.payload)
+            overflow = self.submit_order(json=self.payload)
             self.assertEqual(overflow.status_code, 400, overflow.text)
             self.assertEqual(self.order_status().json(), {"status": "missing"})
             events.assert_not_called()
 
             self.payload["slots"]["approvedItems"] = [item]
-            created = self.client.post(self.path, json=self.payload)
+            created = self.submit_order(json=self.payload)
             self.assertEqual(created.status_code, 200, created.text)
             events.assert_called_once()
         workbook = load_workbook(self.output / created.json()["metadata"]["file_name"])
@@ -199,11 +252,11 @@ class OrderFormRetriesTest(unittest.TestCase):
             patch.object(order_form_requests, "_validate_approval"),
             patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
         ):
-            created = self.client.post(self.path, json=self.payload)
+            created = self.submit_order(json=self.payload)
         self.assertEqual(created.status_code, 200, created.text)
         events.assert_called_once()
         with patch.object(order_form_requests, "publish_action_event") as events:
-            retry = self.client.post(self.path, json=self.payload)
+            retry = self.submit_order(json=self.payload)
         self.assertEqual(retry.status_code, 200, retry.text)
         self.assertEqual(retry.json(), created.json())
         events.assert_not_called()
@@ -223,7 +276,7 @@ class OrderFormRetriesTest(unittest.TestCase):
                 utc_time = datetime.fromisoformat(instant)
                 clock.now.side_effect = lambda tz=None: utc_time.astimezone(tz) if tz else utc_time
                 self.payload["slots"].update({"requestId": str(index) * 32, "orderDate": order_date})
-                created = self.client.post(self.path, json=self.payload)
+                created = self.submit_order(json=self.payload)
                 self.assertEqual(created.status_code, 200, created.text)
                 filename = created.json()["metadata"]["file_name"]
                 workbook = load_workbook(self.output / filename)
@@ -240,7 +293,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             patch.object(settings, "payment_order_template_path", str(template)),
             patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
         ):
-            overflow = self.client.post(self.path, json=self.payload)
+            overflow = self.submit_order(json=self.payload)
             self.assertEqual(overflow.status_code, 400, overflow.text)
             self.assertIn("only 20 items", overflow.json()["error"]["message"])
             self.assertEqual(self.order_status().json(), {"status": "missing"})
@@ -248,7 +301,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             events.assert_not_called()
 
             self.payload["slots"]["approvedItems"] = items[:20]
-            created = self.client.post(self.path, json=self.payload)
+            created = self.submit_order(json=self.payload)
             events.assert_called_once()
         self.assertEqual(created.status_code, 200, created.text)
         self.assertEqual(created.json()["metadata"]["item_count"], 20)
@@ -283,7 +336,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
             ThreadPoolExecutor(max_workers=2) as workers,
         ):
-            job = workers.submit(self.client.post, self.path, json=self.payload)
+            job = workers.submit(self.submit_order, json=self.payload)
             try:
                 self.assertTrue(started.wait(5))
                 pending = workers.submit(self.order_status).result(timeout=3)
@@ -309,11 +362,11 @@ class OrderFormRetriesTest(unittest.TestCase):
 
     def test_status_allows_retry_after_generation_is_interrupted(self):
         with patch.object(order_form_requests, "create_order_form_from_suggestion", side_effect=RuntimeError):
-            interrupted = self.client.post(self.path, json=self.payload)
+            interrupted = self.submit_order(json=self.payload)
         self.assertEqual(interrupted.status_code, 500)
         self.assertEqual(self.order_status().json(), {"status": "retryable"})
         with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
-            self.assertEqual(self.client.post(self.path, json=self.payload).status_code, 200)
+            self.assertEqual(self.submit_order(json=self.payload).status_code, 200)
             self.assertEqual(self.order_status().json()["status"], "ready")
             events.assert_called_once()
 
@@ -322,8 +375,8 @@ class OrderFormRetriesTest(unittest.TestCase):
             patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
             ThreadPoolExecutor(max_workers=2) as workers,
         ):
-            first = workers.submit(self.client.post, self.path, json=self.payload)
-            second = workers.submit(self.client.post, self.path, json=self.payload)
+            first = workers.submit(self.submit_order, json=self.payload)
+            second = workers.submit(self.submit_order, json=self.payload)
             first, second = first.result(), second.result()
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
@@ -339,16 +392,16 @@ class OrderFormRetriesTest(unittest.TestCase):
         self.assertTrue(response.content.startswith(b"PK"))
 
         changed = {**self.payload, "slots": {**self.payload["slots"], "buildingId": 3}}
-        rejected = self.client.post(self.path, json=changed)
+        rejected = self.submit_order(json=changed)
         self.assertEqual(rejected.status_code, 409)
         self.assertEqual(rejected.json()["error"]["code"], "AI_ORDER_409")
         self.assertEqual(len(list(self.output.glob("*.xlsx"))), 1)
 
     def test_reuses_workbook_when_event_result_was_interrupted(self):
         with patch.object(order_form_requests, "publish_action_event", side_effect=RuntimeError) as events:
-            failure = self.client.post(self.path, json=self.payload)
+            failure = self.submit_order(json=self.payload)
             recovered = self.order_status().json()
-            retry = self.client.post(self.path, json=self.payload)
+            retry = self.submit_order(json=self.payload)
         self.assertEqual(failure.status_code, 500)
         self.assertEqual(retry.status_code, 200)
         self.assertEqual(retry.json()["metadata"]["event_status"], {"status": "unconfirmed"})
@@ -363,7 +416,7 @@ class OrderFormRetriesTest(unittest.TestCase):
             patch.object(order_form_retention, "time", return_value=100) as clock,
             patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
         ):
-            created = self.client.post(self.path, json=self.payload)
+            created = self.submit_order(json=self.payload)
             self.assertEqual(created.status_code, 200, created.text)
             filename = created.json()["metadata"]["file_name"]
             workbook = self.output / filename
@@ -388,13 +441,13 @@ class OrderFormRetriesTest(unittest.TestCase):
             self.assertTrue(legacy.exists())
             self.assertEqual(self.client.get(download, headers=headers).status_code, 410)
             self.assertEqual(self.order_status().json(), {"status": "expired"})
-            retry = self.client.post(self.path, json=self.payload)
+            retry = self.submit_order(json=self.payload)
             self.assertEqual(retry.status_code, 410)
             self.assertEqual(retry.json()["error"]["code"], "FILE_AI_410")
             events.assert_called_once()
 
             next_request = {**self.payload, "slots": {**self.payload["slots"], "requestId": "b" * 32}}
-            fresh = self.client.post(self.path, json=next_request)
+            fresh = self.submit_order(json=next_request)
             self.assertEqual(fresh.status_code, 200)
             self.assertNotEqual(fresh.json()["metadata"]["file_name"], filename)
             self.assertEqual(events.call_count, 2)
@@ -403,7 +456,9 @@ class OrderFormRetriesTest(unittest.TestCase):
         event_log = self.output.parent / "events.jsonl"
         worker = """
 import json
+import os
 import sys
+from base64 import urlsafe_b64encode
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -419,12 +474,17 @@ with redirect_stdout(sys.stderr):
     from app.services.document import order_form_requests
 
     with patch.object(order_form_requests, "publish_action_event", side_effect=publish):
-        response = TestClient(app).post("/api/v1/ai/payments/order-forms", json=json.load(sys.stdin))
+        payload = json.load(sys.stdin)
+        response = TestClient(app).post("/api/v1/ai/payments/order-forms", json=payload, headers={
+            "X-Internal-Token": os.environ["AI_INTERNAL_TOKEN"],
+            "X-Order-Owner": urlsafe_b64encode(payload["userId"].encode()).decode(),
+        })
         response.raise_for_status()
 print(json.dumps(response.json()))
 """
         env = {
             **os.environ,
+            "AI_INTERNAL_TOKEN": self.order_headers()["X-Internal-Token"],
             "PAYMENT_ORDER_TEMPLATE_PATH": str(self.template),
         }
 
