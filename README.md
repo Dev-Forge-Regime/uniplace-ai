@@ -11,6 +11,8 @@ service. The service does not connect to UniPlace's MySQL: what it needs from bu
 
 ## Run locally
 
+Use Python 3.11, which the container image and CI also use.
+
 ```bash
 cp .env.example .env    # then fill in the keys
 docker compose up -d    # the vector store: Milvus with etcd and MinIO

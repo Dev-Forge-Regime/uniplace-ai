@@ -1,68 +1,33 @@
-## .\.venv\Scripts\Activate.ps1
-
-## uvicorn app.main:app --reload
-
-## Runtime
-## Python==3.10.11
-## pip==26.0.1
-
-
-# AI service dependencies (AI/requirements.txt)
-fastapi==0.116.1
-uvicorn[standard]==0.35.0
-pydantic==2.11.7
-pydantic-settings==2.10.1
-PyJWT==2.11.0
+# Runtime and HTTP
+fastapi==0.165.1
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+PyJWT==2.15.1
 openpyxl==3.1.5
-python-multipart==0.0.20
+python-multipart==0.0.34
+httpx==0.28.1
+requests==2.34.2
 
+# Model providers and vector search
+openai==2.54.0
+ibm-watsonx-ai==1.9.1
+pymilvus==2.6.18
 
-# LLM / Orchestration
-openai==1.101.0
-langchain==0.3.27
-langgraph==0.6.6
-
-
-# IBM watsonx
-ibm-watsonx-ai==1.3.34
-
-
-# Vector DB (Milvus / Zilliz Cloud)
-pymilvus==2.5.6
-
-# Voice AI (STT/TTS)
-faster-whisper==1.2.0
+# MeloTTS pins Transformers 4.27.4 and librosa 0.9.1.
+# Keep the embedding and numerical stack compatible with that speech backend.
+faster-whisper==1.2.1
 melotts @ git+https://github.com/myshell-ai/MeloTTS.git@209145371cff8fc3bd60d7be902ea69cbdb7965a
 python-mecab-ko==1.3.7
 python-mecab-ko-dic==2.1.1.post2
 unidic==1.1.0
-setuptools<81
-
-
-# 1. 웹 검색 (Tavily)
-tavily-python>=0.3.0      # 또는 requests만으로도 동작 (web_search_tool.py는 requests 사용)
-duckduckgo-search>=6.0.0
- 
-# 2. RAG - ChromaDB (Milvus 무료 대체)
-chromadb>=0.5.0
-soxr==1.0.0
- 
-# 3. RAG - 한국어 임베딩 모델 (무료 로컬, 최초 실행 시 ~500MB 다운로드)
+setuptools>=80,<81
 sentence-transformers==2.2.2
-huggingface_hub<0.26.0
- 
-# ─────────────────────────────────────────────────────────────
-# 설치 명령
-# pip install tavily-python chromadb sentence-transformers
-# ─────────────────────────────────────────────────────────────
- 
-# .env 파일에 추가할 항목
-# TAVILY_API_KEY=tvly-xxxx          ← https://tavily.com 에서 발급 (무료 1000회/월)
-# RAG_ENGINE=chroma                  ← chromadb 사용 (기본값)
-# CHROMA_PERSIST_DIR=./chroma_db     ← 로컬 저장 경로 (기본값)
+huggingface-hub==0.25.2
+soxr==1.2.0
 
-# 건물 점검 AI (이미지 비교 + Gemini Vision)
-httpx>=0.27.0              # Gemini API HTTP 클라이언트
-Pillow>=10.0.0             # 이미지 리사이즈 (damage_analyzer)
-opencv-python>=4.9.0       # Before/After 이미지 비교 (image_diff)
-numpy>=1.26.0              # OpenCV 이미지 배열 처리
+# Search and image processing
+ddgs==9.16.1
+Pillow==13.0.0
+opencv-python-headless==4.11.0.86
+numpy==1.26.4
