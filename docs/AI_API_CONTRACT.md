@@ -269,8 +269,10 @@ Incremental indexing synchronizes Milvus with the policy corpus in `RAG_SOURCE_D
 stable ID based on its relative file path and position. A successful reindex replaces amended chunks
 and removes retired chunks, including rows written by the earlier positional-ID indexer. An empty
 source directory clears the policy rows. An unavailable directory, a source read error, or an incomplete
-embedding result leaves the index available. The configured `rebuild` strategy replaces the collection
-and can be used when changing the embedding dimension.
+embedding result leaves the index available. Incremental reindexing preserves rows whose chunk data
+and embedding model settings match. Removing a source can therefore update Milvus during an embedding
+provider outage. A model change or `force=true` re-embeds the remaining chunks. Use the `rebuild`
+strategy to replace the collection when changing the embedding dimension.
 
 Run `python -m unittest discover -s tests -p 'test_rag_reindex.py'` for reindex regression coverage.
 To run the same cases and verify search results against Milvus, set

@@ -77,9 +77,12 @@ class RagReindexTest(unittest.TestCase):
 
         contract.write_text("개정 계약 기간", encoding="utf-8")
         payment.unlink()
+        self.embed.reset_mock()
 
         updated = index_pipeline.reindex_rag()
         self.assertEqual(updated["status"], "ok", updated)
+        self.assertEqual(updated["indexed"], 2)
+        self.embed.assert_called_once_with("개정 계약 기간")
         remaining = {row["text"]: row for row in self.rows()}
         self.assertEqual(set(remaining), {"개정 계약 기간", "방문 규정"})
         self.assertEqual(remaining["개정 계약 기간"]["id"], old_contract["id"])
@@ -99,8 +102,40 @@ class RagReindexTest(unittest.TestCase):
 
         contract.unlink()
         guest.unlink()
+        self.embed.reset_mock()
         self.assertEqual(index_pipeline.reindex_rag()["indexed"], 0)
+        self.embed.assert_not_called()
         self.assertEqual(self.rows(), [])
+
+    def test_model_change_and_force_reembed_unchanged_source(self):
+        (self.source / "계약.txt").write_text("계약 이용 안내", encoding="utf-8")
+        with patch.multiple(settings, embedding_provider="openai", openai_embedding_model="fixture-first"):
+            self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+            self.embed.reset_mock()
+            self.assertEqual(index_pipeline.reindex_rag()["reason"], "no_changes")
+            self.embed.assert_not_called()
+            with patch.object(settings, "openai_embedding_model", "fixture-second"):
+                self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+                self.embed.assert_called_once_with("계약 이용 안내")
+                self.embed.reset_mock()
+                self.assertEqual(index_pipeline.reindex_rag(force=True)["status"], "ok")
+                self.embed.assert_called_once_with("계약 이용 안내")
+
+    def test_removing_one_source_updates_the_index_when_embeddings_are_unavailable(self):
+        keep = self.source / "계약.txt"
+        retired = self.source / "방문.txt"
+        keep.write_text("계약 이용 안내", encoding="utf-8")
+        retired.write_text("방문 이용 안내", encoding="utf-8")
+        self.assertEqual(index_pipeline.reindex_rag()["status"], "ok")
+
+        retired.unlink()
+        self.embed.reset_mock()
+        self.embed.return_value = []
+        result = index_pipeline.reindex_rag()
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["indexed"], 1)
+        self.embed.assert_not_called()
+        self.assertEqual([row["text"] for row in self.rows()], ["계약 이용 안내"])
 
     def test_bad_source_or_partial_embedding_failure_keeps_current_index(self):
         policy = self.source / "계약.txt"
