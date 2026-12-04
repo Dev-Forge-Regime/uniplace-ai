@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -39,6 +40,11 @@ class OrderFormRequestInvalid(ValueError):
 class OrderFormTemplateInvalid(ValueError):
     pass
 
+
+class BillingReportTooLarge(ValueError):
+    pass
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # 빌딩별 결제 내역 리포트 (DB → xlsx)
 # ════════════════════════════════════════════════════════════════════════════
@@ -55,6 +61,7 @@ _BORDER   = Border(
 _CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
 _LEFT   = Alignment(horizontal="left",   vertical="center")
 _RIGHT  = Alignment(horizontal="right",  vertical="center")
+_UNKNOWN_BUILDING = "건물 미확인"
 
 
 def generate_billing_report(
@@ -68,44 +75,16 @@ def generate_billing_report(
     building_nm  : 특정 빌딩명 (None → 전체)
     반환: {file_name, download_url, summary 통계}
     """
-    month = target_month or datetime.now().strftime("%Y-%m")
-    bld_filter = f"AND b.building_nm LIKE '%{building_nm}%'" if building_nm else ""
-
-    # ── 1) monthly_charge (월세·관리비 청구) ────────────────────────────────
-    sql_mc = f"""
-SELECT b.building_nm, r.room_no, u.user_nm, u.user_id,
-       mc.billing_dt, mc.charge_type, mc.price, mc.charge_st
-FROM monthly_charge mc
-JOIN contract c ON mc.contract_id = c.contract_id
-JOIN rooms r    ON c.room_id = r.room_id
-JOIN building b ON r.building_id = b.building_id
-JOIN users u    ON c.user_id = u.user_id
-WHERE mc.billing_dt = '{month}' AND b.delete_yn = 'N' {bld_filter}
-ORDER BY b.building_nm, r.room_no, mc.charge_type
-LIMIT 500""".strip()
-
-    # ── 2) payment (룸서비스 등 기타 결제) ─────────────────────────────────
-    sql_pay = f"""
-SELECT b.building_nm, r.room_no, u.user_nm, p.payment_id,
-       DATE_FORMAT(p.paid_at, '%Y-%m-%d') AS paid_date,
-       sg.service_goods_nm, p.total_price, p.captured_price,
-       p.payment_st, p.provider
-FROM payment p
-JOIN contract c       ON c.user_id = p.user_id AND c.contract_st = 'active'
-JOIN rooms r          ON c.room_id = r.room_id
-JOIN building b       ON r.building_id = b.building_id
-JOIN users u          ON p.user_id = u.user_id
-LEFT JOIN service_goods sg ON p.service_goods_id = sg.service_goods_id
-WHERE DATE_FORMAT(p.paid_at, '%Y-%m') = '{month}'
-  AND p.payment_st = 'paid' AND b.delete_yn = 'N' {bld_filter}
-ORDER BY b.building_nm, r.room_no, p.paid_at
-LIMIT 500""".strip()
-
-    mc_res  = execute_tool("query_database_admin", {"sql": sql_mc,  "description": "월세·관리비 조회"}, admin_id)
-    pay_res = execute_tool("query_database_admin", {"sql": sql_pay, "description": "기타결제 조회"},   admin_id)
-
-    mc_rows  = mc_res.get("data")  or [] if mc_res.get("success")  else []
-    pay_rows = pay_res.get("data") or [] if pay_res.get("success") else []
+    month = target_month or datetime.now(_SEOUL).strftime("%Y-%m")
+    result = execute_tool("read_billing_report", {"month": month, "buildingName": building_nm}, admin_id)
+    if result.get("error") == "BILLING_REPORT_TOO_LARGE":
+        raise BillingReportTooLarge()
+    if result.get("success") is not True:
+        raise RuntimeError("Billing report data is unavailable")
+    mc_rows = result["meta"]["charges"]
+    pay_rows = result["meta"]["payments"]
+    if any(row["currency"] != "KRW" for row in pay_rows):
+        raise ValueError("Unsupported billing report currency")
     logger.info("[BillingReport] monthly_charge=%d건, payment=%d건", len(mc_rows), len(pay_rows))
 
     # ── xlsx 생성 ─────────────────────────────────────────────────────────
@@ -127,9 +106,9 @@ LIMIT 500""".strip()
     if file_size == 0:
         raise RuntimeError(f"저장된 파일 크기가 0입니다: {save_path}")
 
-    mc_total  = sum(int(r.get("price", 0) or 0) for r in mc_rows)
-    pay_total = sum(int(r.get("captured_price", 0) or 0) for r in pay_rows)
-    buildings = sorted({r.get("building_nm", "") for r in mc_rows + pay_rows} - {""})
+    mc_total = _sum_amounts(mc_rows, "price")
+    pay_total = _sum_amounts(pay_rows, "captured_price")
+    buildings = sorted({row.get("building_nm") or _UNKNOWN_BUILDING for row in mc_rows + pay_rows})
 
     try:
         uploaded = upload_generated_file(
@@ -147,7 +126,6 @@ LIMIT 500""".strip()
         "mc_total":     mc_total,
         "pay_count":    len(pay_rows),
         "pay_total":    pay_total,
-        "grand_total":  mc_total + pay_total,
         "file_id":      uploaded["file_id"],
         "file_name":    uploaded["file_name"],
         "download_url": uploaded["download_url"],
@@ -160,27 +138,23 @@ LIMIT 500""".strip()
 def _sheet_summary(wb: Workbook, mc_rows: list, pay_rows: list, month: str) -> None:
     """빌딩별 × 건별 전체 상세 내역 시트 (첫 번째)."""
     ws = wb.create_sheet("전체 상세 내역", 0)
-    _title(ws, f"빌딩별 결제 상세 내역  ({month})", 9)
-    _hdr_row(ws, ["건물명", "호수", "입주자", "일자", "구분", "유형/상품", "금액", "납부상태", "비고"])
+    _title(ws, f"빌딩별 청구·결제 상세 내역  ({month})", 10)
+    _hdr_row(ws, ["건물명", "호수", "입주자", "일자", "구분", "유형/상품", "청구 금액(원)", "기타 실결제(원)", "납부상태", "비고"])
 
     ct_map = {"rent": "월세", "manage_fee": "관리비", "deposit": "보증금"}
     cs_map = {"paid": "✅ 납부", "unpaid": "❌ 미납", "pending": "⏳ 대기"}
 
-    buildings = sorted({r.get("building_nm", "") for r in mc_rows + pay_rows} - {""})
-    grand_total = 0
-
-    for bld in buildings:
-        # 해당 빌딩 월세·관리비
-        mc_b  = [r for r in mc_rows  if r.get("building_nm") == bld]
-        pay_b = [r for r in pay_rows if r.get("building_nm") == bld]
-
-        if not mc_b and not pay_b:
-            continue
+    charges_by_building = _by_building(mc_rows)
+    payments_by_building = _by_building(pay_rows)
+    for bld in sorted(charges_by_building.keys() | payments_by_building.keys()):
+        mc_b = charges_by_building[bld]
+        pay_b = payments_by_building[bld]
 
         # 빌딩 소계 행 (구분선)
-        ws.append([bld, "", "", "", "", "", "", "", ""])
+        ws.append([bld])
         r = ws.max_row
-        for ci in range(1, 10):
+        ws.cell(r, 1).data_type = "s"
+        for ci in range(1, 11):
             c = ws.cell(r, ci)
             c.font = Font(bold=True, size=10, color="FFFFFF")
             c.fill = PatternFill("solid", fgColor="2E75B6")
@@ -188,64 +162,42 @@ def _sheet_summary(wb: Workbook, mc_rows: list, pay_rows: list, month: str) -> N
             c.alignment = _LEFT
         ws.row_dimensions[r].height = 18
 
-        bld_total = 0
-
         for row in mc_b:
-            price = int(row.get("price") or 0)
-            bld_total += price
             _data_row(ws, [
-                row.get("building_nm", ""),
+                bld,
                 row.get("room_no", ""),
                 row.get("user_nm", ""),
                 row.get("billing_dt", ""),
                 "월세·관리비",
                 ct_map.get(row.get("charge_type", ""), row.get("charge_type", "")),
-                price,
+                _report_amount(row, "price"),
+                None,
                 cs_map.get(row.get("charge_st", ""), row.get("charge_st", "")),
                 "",
-            ], 9)
+            ], 10)
 
         for row in pay_b:
-            captured = int(row.get("captured_price") or 0)
-            bld_total += captured
             _data_row(ws, [
-                row.get("building_nm", ""),
+                bld,
                 row.get("room_no", ""),
                 row.get("user_nm", ""),
                 row.get("paid_date", ""),
                 "기타결제",
                 row.get("service_goods_nm", "-"),
-                captured,
+                None,
+                _report_amount(row, "captured_price"),
                 "✅ 결제완료",
                 row.get("provider", ""),
-            ], 9)
+            ], 10)
 
         # 빌딩 소계
-        ws.append(["", "", "", "", bld + " 소계", "", bld_total, "", ""])
-        r = ws.max_row
-        for ci in range(1, 10):
-            c = ws.cell(r, ci)
-            c.font = _TOT_FONT; c.fill = _TOT_FILL; c.border = _BORDER
-            if isinstance(c.value, int):
-                c.number_format = "#,##0"; c.alignment = _RIGHT
-            else:
-                c.alignment = _LEFT
-        grand_total += bld_total
+        _total_row(ws, [None, None, None, None, bld + " 소계", None,
+                        _sum_amounts(mc_b, "price"), _sum_amounts(pay_b, "captured_price")], 10)
 
     # 총합계
-    ws.append(["", "", "", "", "총 합계", "", grand_total, "", ""])
-    r = ws.max_row
-    for ci in range(1, 10):
-        c = ws.cell(r, ci)
-        c.font = Font(bold=True, size=11); c.fill = PatternFill("solid", fgColor="1F4E79")
-        c.font = Font(bold=True, size=11, color="FFFFFF")
-        c.border = _BORDER
-        if isinstance(c.value, int):
-            c.number_format = "#,##0"; c.alignment = _RIGHT
-        else:
-            c.alignment = _LEFT
-
-    _col_widths(ws, [16, 8, 12, 12, 12, 18, 14, 12, 12])
+    _total_row(ws, [None, None, None, None, "총 합계", None,
+                    _sum_amounts(mc_rows, "price"), _sum_amounts(pay_rows, "captured_price")], 10)
+    _col_widths(ws, [16, 8, 12, 12, 12, 18, 18, 18, 12, 12])
     ws.freeze_panes = "A3"
 
 
@@ -256,40 +208,50 @@ def _sheet_monthly_charge(wb: Workbook, rows: list, month: str) -> None:
 
     ct_map = {"rent": "월세", "manage_fee": "관리비", "deposit": "보증금"}
     cs_map = {"paid": "✅ 납부", "unpaid": "❌ 미납", "pending": "⏳ 대기"}
-    total = 0
     for r in rows:
-        price = int(r.get("price") or 0)
-        total += price
         _data_row(ws, [
             r.get("building_nm", ""), r.get("room_no", ""), r.get("user_nm", ""),
             r.get("billing_dt", ""),
             ct_map.get(r.get("charge_type", ""), r.get("charge_type", "")),
-            price,
+            _report_amount(r, "price"),
             cs_map.get(r.get("charge_st", ""), r.get("charge_st", "")),
             "",
         ], 8)
 
-    _total_row(ws, ["", "합  계", "", "", "", total, "", ""], 8)
+    _total_row(ws, ["", "합  계", "", "", "", _sum_amounts(rows, "price"), "", ""], 8)
     _col_widths(ws, [16, 8, 12, 12, 12, 14, 12, 10])
 
 
 def _sheet_payment(wb: Workbook, rows: list, month: str) -> None:
     ws = wb.create_sheet("기타 결제")
     _title(ws, f"기타 결제 내역 (룸서비스 등)  ({month})", 8)
-    _hdr_row(ws, ["건물명", "호수", "입주자", "결제일", "상품명", "결제금액", "실결제", "결제수단"])
+    _hdr_row(ws, ["건물명", "호수", "입주자", "결제일", "상품명", "요청 금액(원)", "실결제(원)", "결제수단"])
 
-    total = 0
     for r in rows:
-        captured = int(r.get("captured_price") or 0)
-        total += captured
         _data_row(ws, [
-            r.get("building_nm", ""), r.get("room_no", ""), r.get("user_nm", ""),
+            r.get("building_nm") or _UNKNOWN_BUILDING, r.get("room_no", ""), r.get("user_nm", ""),
             r.get("paid_date", ""), r.get("service_goods_nm", "-"),
-            int(r.get("total_price") or 0), captured, r.get("provider", ""),
+            _report_amount(r, "total_price"), _report_amount(r, "captured_price"), r.get("provider", ""),
         ], 8)
 
-    _total_row(ws, ["", "합  계", "", "", "", "", total, ""], 8)
+    _total_row(ws, ["", "합  계", "", "", "", "", _sum_amounts(rows, "captured_price"), ""], 8)
     _col_widths(ws, [16, 8, 12, 12, 18, 14, 14, 12])
+
+
+def _by_building(rows):
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row.get("building_nm") or _UNKNOWN_BUILDING].append(row)
+    return grouped
+
+
+def _report_amount(row, key):
+    amount = row.get(key)
+    return int(amount) if amount is not None else None
+
+
+def _sum_amounts(rows, key):
+    return sum(_report_amount(row, key) or 0 for row in rows)
 
 
 # ── 공통 스타일 헬퍼 ──────────────────────────────────────────────────────────
@@ -319,6 +281,8 @@ def _data_row(ws, values: list, col_count: int) -> None:
     for ci in range(1, col_count + 1):
         c = ws.cell(r, ci)
         c.font = Font(size=10); c.border = _BORDER
+        if isinstance(c.value, str):
+            c.data_type = "s"
         if isinstance(c.value, int) and ci > 1:
             c.number_format = "#,##0"; c.alignment = _RIGHT
         else:
@@ -331,7 +295,9 @@ def _total_row(ws, values: list, col_count: int) -> None:
     for ci in range(1, col_count + 1):
         c = ws.cell(r, ci)
         c.font = _TOT_FONT; c.fill = _TOT_FILL; c.border = _BORDER
-        if isinstance(c.value, int) and c.value > 0:
+        if isinstance(c.value, str):
+            c.data_type = "s"
+        if isinstance(c.value, int):
             c.number_format = "#,##0"; c.alignment = _RIGHT
         else:
             c.alignment = _LEFT

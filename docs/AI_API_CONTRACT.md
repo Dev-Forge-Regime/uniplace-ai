@@ -138,6 +138,16 @@ payment, its status and amounts. Worksheet labels and other string values are st
 file is ready, the screen downloads it from `downloadUrl` with the signed-in session. It reuses that
 link while the detail is open and can generate a new workbook when the link expires.
 
+The administrator's building billing report reads charges by billing month and paid room-service
+orders by payment date in Korea. It uses the delivery building, or the contract on the order date
+for older orders without a delivery record. All-building reports include a `건물 미확인` group for
+orders without either record. Building-specific reports match the selected building name exactly.
+The workbook and chatbot summary keep monthly charges and captured order payments in separate
+totals. A missing amount is blank in the workbook and an explicit zero is recorded as a number.
+The report uses KRW. The internal Spring tool checks the administrator's current account and
+returns an error when either section exceeds 1,000 rows. FastAPI does not generate a partial workbook.
+Deploy the Spring version that exposes `read_billing_report` before updating FastAPI.
+
 The payment status summary and room-service stock endpoints use the same structured handlers in both
 legacy modes. A payment status summary returns `metadata.draft_path` for its JSON draft. Stock monitoring
 returns a draft path when stock needs replenishment and `required_orders: 0` when there is no shortage.

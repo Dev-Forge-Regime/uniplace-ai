@@ -17,6 +17,8 @@
 import json
 import logging
 import re
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from app.config.settings import settings
 from app.integrations.chat_model_client import (
     chat_model_session, complete_with_fallback, configured_chat_endpoint, model_failure_metadata,
@@ -78,7 +80,7 @@ def is_rag_available() -> bool:
     return bool(settings.milvus_uri and settings.milvus_collection)
 
 from app.services.document.payment_summary_doc import make_payment_summary
-from app.services.document.order_form_generator import generate_billing_report
+from app.services.document.order_form_generator import BillingReportTooLarge, generate_billing_report
 from app.services.tools.nearby_property_tool import (
     NEARBY_PROPERTY_TOOL_DEFINITION,
     execute_nearby_property_search,
@@ -1223,6 +1225,19 @@ def _detect_low_stock_request(prompt: str) -> bool:
     return any(kw.replace(" ", "").lower() in p for kw in _LOW_STOCK_KEYWORDS)
 
 
+def _billing_report_month(prompt: str, today: date) -> str:
+    explicit = re.search(r"(?<!\d)(\d{4})\s*[-년]\s*(\d{1,2})(?!\d)", prompt)
+    if explicit:
+        month = date(int(explicit[1]), int(explicit[2]), 1)
+    elif month_only := re.search(r"(?<!\d)(\d{1,2})\s*월", prompt):
+        month = date(today.year, int(month_only[1]), 1)
+    elif re.search(r"지난\s*달|저번\s*달|전월", prompt):
+        month = today.replace(day=1) - timedelta(days=1)
+    else:
+        month = today
+    return month.strftime("%Y-%m")
+
+
 def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, slots: dict = None, req: AiRequest = None) -> AiResponse:
     slots = slots or {}
     # nearby_property_search는 이제 Python 서버 자체에서 직방/MOLIT 호출 → market_data 불필요
@@ -1248,16 +1263,11 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     if _is_billing_report:
         logger.info("[AdminOrchestrator] ★ 빌딩별 결제 리포트 생성")
         try:
-            # 월 파싱
-            _month_m  = re.search(r"(\d{4})[-년]\s*(\d{1,2})", prompt)
-            _month_m2 = re.search(r"(\d{1,2})월", prompt)
-            if _month_m:
-                _target_month = "%s-%02d" % (int(_month_m.group(1)), int(_month_m.group(2)))
-            elif _month_m2:
-                _target_month = "%s-%02d" % (_dt.date.today().year, int(_month_m2.group(1)))
-            else:
-                _target_month = None  # 이번달
+            _target_month = _billing_report_month(prompt, datetime.now(ZoneInfo("Asia/Seoul")).date())
+        except ValueError:
+            return AiResponse(answer="조회 월을 YYYY-MM 형식으로 다시 입력해 주세요.", confidence=0.0)
 
+        try:
             # 빌딩명 파싱 — DB에서 동적으로 건물 목록 조회
             _bld_map = {}
             for _b in get_buildings():
@@ -1266,18 +1276,14 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                     continue
                 _bld_map[_nm] = _nm  # 영문명 직접 입력
                 # 알파벳 suffix 기반 한글 alias 자동 생성 (예: "Uniplace A" → "유니플레이스 A", "A동")
-                import re as _re
-                _suffix_m = _re.search(r'\s+([A-Za-z0-9]+)$', _nm)
+                _suffix_m = re.search(r'\s+([A-Za-z0-9]+)$', _nm)
                 if _suffix_m:
                     _sfx = _suffix_m.group(1).upper()
                     _bld_map[f"유니플레이스 {_sfx}"] = _nm
                     _bld_map[f"유니플{_sfx}"] = _nm
                     _bld_map[f"{_sfx}동"] = _nm
-            _target_bld = None
-            for k, v in _bld_map.items():
-                if k in prompt:
-                    _target_bld = v
-                    break
+            _target_bld = next((_bld_map[name] for name in sorted(_bld_map, key=len, reverse=True)
+                                if name.casefold() in prompt.casefold()), None)
 
             summary   = generate_billing_report(admin_id=admin_id, target_month=_target_month, building_nm=_target_bld)
             month_label = summary.get("month", "")
@@ -1285,15 +1291,13 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
             fname       = summary.get("file_name", "")
             mc_total    = summary.get("mc_total", 0)
             pay_total   = summary.get("pay_total", 0)
-            grand       = summary.get("grand_total", 0)
             buildings   = ", ".join(summary.get("buildings", []))
 
             answer_text = (
                 "✅ " + bld_label + month_label + " 결제 내역 리포트가 생성되었습니다.\n\n"
                 "🏢 대상 빌딩: " + (buildings or bld_label.strip()) + "\n"
-                "📋 월세·관리비: " + str(summary.get("mc_count", 0)) + "건 / " + format(mc_total, ",") + "원\n"
-                "💳 기타 결제:  " + str(summary.get("pay_count", 0)) + "건 / " + format(pay_total, ",") + "원\n"
-                "💰 총합계:     " + format(grand, ",") + "원\n\n"
+                "📋 월세·관리비 청구: " + str(summary.get("mc_count", 0)) + "건 / " + format(mc_total, ",") + "원\n"
+                "💳 기타 실결제: " + str(summary.get("pay_count", 0)) + "건 / " + format(pay_total, ",") + "원\n\n"
                 "📥 파일: " + fname
             )
             dl_url = summary.get("download_url", "")
@@ -1310,6 +1314,8 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                     ],
                 },
             )
+        except BillingReportTooLarge:
+            return AiResponse(answer="조회 건수가 많습니다. 건물을 지정해 다시 요청해 주세요.", confidence=0.0)
         except Exception as _e:
             logger.error("[AdminOrchestrator] 빌딩 결제 리포트 실패: type=%s", type(_e).__name__)
             return AiResponse(
