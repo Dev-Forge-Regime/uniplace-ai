@@ -27,6 +27,11 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
         "required": [],
         "optional": ["userId", "query", "topic", "keyword", "slots.*"],
     },
+    "POLICY_SOURCE_READ": {
+        "endpoint": "/api/v1/ai/policies/source",
+        "required": ["slots.path", "slots.revision", "slots.entry"],
+        "optional": ["userId"],
+    },
     "COMMUNITY_CONTENT_SEARCH": {
         "endpoint": "/api/v1/ai/community/content-search",
         "required": [],
