@@ -215,9 +215,12 @@ The lookup is scoped to the generating account and does not write files, submit 
 | `ready` | Use the returned `answer` and `metadata`, including the existing download link. |
 | `processing` | Wait and check again. |
 | `missing`, `retryable` | Retry with the same request ID and inputs. |
-| `expired`, `unavailable` | Ask the administrator to create a new form. |
+| `expired` | Ask the administrator to create a new form. |
+| `unavailable` | Keep the original request and check again after storage is restored. |
 
 Replaying a completed request whose workbook is missing returns `503 FILE_AI_503`.
+Downloading a missing workbook with a stored request receipt or retention record also returns
+`503`. Unknown filenames return `404`, and expired workbooks return `410`.
 The same response applies when a workbook or its expiration record has been restored without the
 request receipt. Restoring both the workbook and the receipt allows reuse of the original response.
 An unreadable or invalid receipt returns `503` for both status checks and creation retries.
