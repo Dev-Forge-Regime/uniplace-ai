@@ -59,6 +59,8 @@ def _lookup_policy_vectors(query: str, deadline: float) -> PolicyLookup:
     if not vector:
         return PolicyLookup([], "unavailable")
 
+    # The caller can time out while embedding is still running.
+    _remaining(deadline)
     from pymilvus import MilvusClient
 
     with closing(MilvusClient(

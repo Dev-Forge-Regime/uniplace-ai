@@ -366,6 +366,15 @@ class PolicyAccessTest(unittest.TestCase):
             self.assertTrue(slots.acquire(timeout=2))
             slots.release()
 
+    def test_expired_embedding_deadline_skips_loading_milvus(self):
+        with (
+            patch.object(milvus_client, "monotonic", side_effect=[10.0, 10.2]),
+            patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]),
+            patch.dict(sys.modules, {"pymilvus": None}),
+        ):
+            with self.assertRaises(TimeoutError):
+                milvus_client._lookup_policy_vectors("대여 규정", 10.1)
+
     def test_stalled_milvus_search_falls_back_with_the_remaining_budget(self):
         started, release = Event(), Event()
         slots = BoundedSemaphore(1)
