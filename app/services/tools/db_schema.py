@@ -32,7 +32,7 @@ DB_SCHEMA = """
   ⚠️ LIKE 검색: (r.room_options LIKE '%에어컨%' OR r.room_options LIKE '%aircon%') 형태
 ▶ reviews: review_id(PK) user_id room_id(FK) rating(1~5) review_title review_ctnt read_count like_count created_at
 ▶ common_space: space_id(PK) space_nm building_id(FK) space_capacity space_floor space_options space_desc
-▶ room_reservation: tour_id(PK) building_id(FK) room_id(FK) tour_start_at tour_end_at tour_st(pending/confirmed/cancelled/completed/ended/no_show) created_at
+▶ room_reservation: tour_id(PK) building_id(FK) room_id(FK) tour_start_at tour_end_at tour_st(requested/confirmed/ended/cancelled) created_at
   ⚠️ user_id 컬럼 없음 → query_my_data 사용 불가. 예약자 이름·전화번호는 조회할 수 없음
 ▶ board: board_id(PK) board_title user_id board_ctnt read_count code created_at anonymity(Y/N)
   (anonymity='Y' 글은 user_id가 NULL로 나온다)
