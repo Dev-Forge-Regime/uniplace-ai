@@ -88,18 +88,21 @@ TOOL_DEFINITIONS = [
         "name": "get_tour_available_slots",
         "description": (
             "투어 예약 가능한 시간대를 조회합니다. "
-            "향후 7일간의 예약 가능 시간대를 반환하며, "
-            "room_id를 지정하면 실제 예약 충돌 여부를 실시간으로 확인합니다."
+            "선택한 방의 지정 날짜 또는 오늘부터 7일간의 시간표를 한국시간 기준으로 조회합니다."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "room_id": {
                     "type": "integer",
-                    "description": "투어할 방의 ID (선택 — 없으면 모든 시간대 가능으로 반환)",
+                    "description": "투어할 방의 ID",
+                },
+                "date": {
+                    "type": "string",
+                    "description": "방문 날짜, YYYY-MM-DD. 생략하면 오늘부터 7일을 조회합니다.",
                 },
             },
-            "required": [],
+            "required": ["room_id"],
         },
     },
 

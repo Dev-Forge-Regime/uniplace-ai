@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from app.config.settings import settings
 from app.integrations import milvus_client
 from app.main import app
-from app.services.orchestrator import admin_tool_orchestrator
+from app.services.orchestrator import admin_tool_orchestrator, tool_orchestrator
 from app.services.rag import generator, index_pipeline
 from app.services.rag.policy_document import PolicyExcerpt, PolicyLookup
 from app.services.rag.policy_search import NO_POLICY_EVIDENCE, POLICY_SEARCH_UNAVAILABLE
@@ -428,7 +428,7 @@ class PolicyAccessTest(unittest.TestCase):
                     self.assertIn(passage, reply["answer"])
 
     def test_admin_policy_tool_returns_sources_without_second_model_call(self):
-        tool_call = SimpleNamespace(function=SimpleNamespace(name="rag_search"))
+        tool_call = SimpleNamespace(function=SimpleNamespace(name="rag_search", arguments='{"query":"정책검증"}'))
         message = SimpleNamespace(tool_calls=[tool_call])
         completion = SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=message)])
         with (
@@ -436,7 +436,7 @@ class PolicyAccessTest(unittest.TestCase):
             patch.object(admin_tool_orchestrator, "_call_with_fallback", return_value=(completion, "fixture")) as model,
         ):
             response = self.client.post(
-                "/api/v1/ai/chat/admin-chatbot", json={"userId": "fixture-admin", "prompt": "정책검증"},
+                "/api/v1/ai/chat/admin-chatbot", json={"userId": "fixture-admin", "prompt": "그러면 기준은요?"},
                 headers=self.authorized("admin") + [("X-Document-Owner", urlsafe_b64encode(b"fixture-admin").decode())],
             )
         self.assertEqual(response.status_code, 200, response.text)
@@ -444,3 +444,42 @@ class PolicyAccessTest(unittest.TestCase):
         self.assertIn(self.admin, reply["answer"])
         self.assertIn("admin/operations.txt", {source["path"] for source in reply["metadata"]["policy_sources"]})
         model.assert_called_once()
+
+    def test_follow_up_uses_the_first_valid_policy_query_with_the_callers_role(self):
+        calls = [SimpleNamespace(function=SimpleNamespace(name="rag_search", arguments=arguments)) for arguments in (
+            '[{"query":"형식 불일치"}]',
+            '{"query":"정책검증","role":"admin"}',
+            '{"query":"선택되지 않는 질의"}',
+        )]
+        message = SimpleNamespace(content=None, tool_calls=calls)
+        completion = SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=message)])
+        with (
+            patch.object(tool_orchestrator, "_get_chat_endpoint"),
+            patch.object(tool_orchestrator, "_call_with_fallback", return_value=(completion, "fixture")) as model,
+        ):
+            response = self.client.post("/api/v1/ai/chat/agent-chatbot", json={
+                "prompt": "그럼 자세히 알려줄래요?", "slots": {"history": [
+                    {"role": "user", "content": "이용 기준에 관한 질문"},
+                    {"role": "assistant", "content": "공개 정책을 확인 중입니다."},
+                ]},
+            }, headers=self.authorized("tenant"))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assert_visible(response.json()["answer"], tenant=True)
+        self.assertEqual({source["path"] for source in response.json()["metadata"]["policy_sources"]},
+                         {"public.txt", "tenant/residents.txt"})
+        model.assert_called_once()
+
+    def test_malformed_policy_tool_arguments_fall_back_to_the_user_prompt(self):
+        for arguments in ('{', '{"query":["정책검증"]}', '{"query":"  "}'):
+            with self.subTest(arguments=arguments):
+                call = SimpleNamespace(function=SimpleNamespace(name="rag_search", arguments=arguments))
+                message = SimpleNamespace(content=None, tool_calls=[call])
+                completion = SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=message)])
+                with (
+                    patch.object(tool_orchestrator, "_get_chat_endpoint"),
+                    patch.object(tool_orchestrator, "_call_with_fallback", return_value=(completion, "fixture")) as model,
+                ):
+                    response = self.client.post("/api/v1/ai/chat/agent-chatbot", json={"prompt": "정책검증"})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assert_visible(response.json()["answer"])
+                model.assert_called_once()

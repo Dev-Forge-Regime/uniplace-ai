@@ -1,6 +1,8 @@
+import json
 import logging
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
 from unicodedata import normalize
@@ -32,6 +34,24 @@ def policy_query(req: AiRequest) -> str:
     topic = str(req.get_slot("topic") or "").strip()
     keyword = str(req.get_slot("keyword") or "").strip()
     return " ".join(part for part in (prompt, topic, keyword) if part)
+
+
+def policy_tool_query(arguments: object) -> str | None:
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            return None
+    if isinstance(arguments, dict):
+        query = arguments.get("query")
+        if isinstance(query, str) and query.strip():
+            return query.strip()
+    return None
+
+
+def answer_policy_tool(arguments: Iterable[object], prompt: str) -> AiResponse:
+    query = next((query for argument in arguments if (query := policy_tool_query(argument))), prompt)
+    return policy_answer(retrieve_policy(query))
 
 
 def retrieve_policy(query: str) -> PolicyLookup:

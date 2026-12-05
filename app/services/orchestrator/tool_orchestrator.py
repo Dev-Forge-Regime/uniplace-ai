@@ -32,7 +32,8 @@ from app.services.tools.tool_executor import execute_tool
 from app.services.tools.tool_result_formatter import format_tool_result
 from app.services.rag.policy_document import PolicyLookup
 from app.services.rag.policy_search import (
-    empty_policy_message, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
+    answer_policy_tool, empty_policy_message, policy_answer, policy_metadata, policy_tool_context,
+    policy_tool_query, retrieve_policy,
 )
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
@@ -134,19 +135,12 @@ _SYSTEM_PROMPT_TEMPLATE = """당신은 UNI PLACE 주거 플랫폼 AI입니다. �
 
   [Step C] 가능 시간 안내 (방 확정 후) — ★ 날짜를 따로 묻지 말 것
   - 방이 확정되면 즉시 get_tour_available_slots 호출:
-    room_id=<확정된 room_id>
-  - 반환된 슬롯에서 available=true인 항목만 추려 날짜별로 묶어 안내:
-    예시 출력:
-    📅 1101호 투어 가능 시간 (가장 가까운 날짜 순)
-    · 2026-03-24: 10:00, 14:00, 16:00 (available)
-    · 2026-03-25: 10:00 (available) / 14:00 예약됨 / 16:00 (available)
-  - ★ 투어 시간은 10:00 / 14:00 / 16:00 세 가지만 존재. 다른 시간은 없음.
-  - 사용자가 10:00/14:00/16:00 외 시간을 입력하면 →
-    "투어 예약 가능 시간은 10:00, 14:00, 16:00 중 하나입니다. 어떤 시간을 선택하시겠어요?"
-    → 재선택 유도. 절대 같은 슬롯 목록 다시 출력 금지.
+    room_id=<확정된 room_id>, date=<사용자가 날짜를 지정한 경우>
+  - 반환된 슬롯에서 available=true인 항목만 날짜별로 안내하세요.
+  - 사용자가 결과에 없는 시간대를 선택하면 조회한 시간 중 다시 선택하도록 안내하세요.
 
   [Step D] 시간 확정 후 예약 안내
-  - 사용자가 10:00/14:00/16:00 중 하나를 선택하고 날짜도 확정되면:
+  - 사용자가 조회 결과에서 가능한 날짜와 시간을 선택하면:
     "✅ [날짜] [시간] 투어 예약을 진행하시겠어요? 아래 버튼을 눌러 예약해 주세요."
   ★ 반드시 버튼 추가:
     __BUTTONS__[{{"label":"바로 예약하기","url":"/reservations/tour/create","icon":"📅"}},{{"label":"내 예약 조회","url":"/reservations/tour/list","icon":"📋"}}]
@@ -1209,20 +1203,6 @@ def _is_roomservice_order(prompt: str) -> bool:
 
 
 def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -> AiResponse:
-    # ── 투어 시간 유효성 검사 (10:00/14:00/16:00 외 입력 시 Python이 선제 차단) ──
-    # LLM이 규칙을 무시하고 버튼만 반환하는 것을 방지
-    if _detect_ongoing_intent(history) == "tour":
-        import re as _re_time
-        _time_match = _re_time.search(r'(\d{1,2})\s*시', prompt)
-        if _time_match:
-            _hour = int(_time_match.group(1))
-            if _hour not in (10, 14, 16):
-                logger.info("[ToolOrchestrator] Invalid tour time")
-                return AiResponse(
-                    answer="투어 예약 가능 시간은 10:00, 14:00, 16:00 중 하나입니다. 어떤 시간을 선택하시겠어요?",
-                    confidence=1.0,
-                )
-
     # ── 룸서비스 주문 명령 선제 감지 (LLM 호출 전) ────────────────────────────
     # 입주민 계정 여부와 관계없이 "주문 명령"으로 판단되면 바로 페이지 이동 버튼 제공.
     # AI가 "준비해 드리겠습니다" 같은 오해 응답을 생성하는 것을 방지.
@@ -1573,8 +1553,8 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         return AiResponse(answer=clean_answer, confidence=0.80, metadata=no_tc_meta)
 
     # ── Step 2: tool 실행 ──────────────────────────────────────────────────────
-    if all(tc.function.name == "rag_search" for tc in tool_calls):
-        return policy_answer(retrieve_policy(prompt))
+    if tool_calls and all(tc.function.name == "rag_search" for tc in tool_calls):
+        return answer_policy_tool((getattr(tc.function, "arguments", None) for tc in tool_calls), prompt)
 
     all_context: list[str] = []
     tool_result_msgs       = []
@@ -1594,7 +1574,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         # ── RAG 검색 — Python 내부 처리 (Spring 호출 없음) ───────────────────
         if tool_name == "rag_search":
             policy_requested = True
-            found = retrieve_policy(str(tool_args.get("query") or prompt))
+            found = retrieve_policy(policy_tool_query(tool_args) or prompt)
             policy_lookup = policy_lookup.merge(found)
             context_docs = policy_tool_context(found)
             all_context.extend(context_docs)
@@ -1669,15 +1649,12 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
             context_docs = [explicit_msg]
             logger.info("[ToolOrchestrator] space_reservations rows=0 → 전일이용가능 명시 주입")
 
-        # ★ room_reservation 조회 결과가 비어있으면 "예약 없음" 명시 주입
-        # → LLM이 임의 투어 시간대(10:00, 14:00, 16:00 등)를 hallucination하는 것 방지
+        # 예약 기록은 시간표의 예약 가능 여부를 대신할 수 없다.
         if (tool_name == "query_database"
                 and result.get("success")
                 and not (result.get("data") or [])
                 and "room_reservation" in str(tool_args.get("sql", ""))):
-            explicit_msg = "tool 조회 결과: rows=0. 이 날짜에 투어 예약된 시간대가 전혀 없습니다. '해당 날짜 전일 방문 가능'으로만 답할 것. 10시/14시/16시 등 임의 시간대를 절대로 생성하지 말 것."
-            context_docs = [explicit_msg]
-            logger.info("[ToolOrchestrator] room_reservation rows=0 → 전일방문가능 명시 주입")
+            context_docs = ["조회된 투어 예약 기록이 없습니다. 예약 가능한 시간은 get_tour_available_slots로 확인하세요."]
 
         all_context.extend(context_docs)
         tool_result_msgs.append({
@@ -1731,9 +1708,8 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         )
     if _has_rr_query:
         anti_hallucination_parts.append(
-            "⚠️ 투어 예약 현황: rows=0이면 반드시 '해당 날짜 전일 방문 가능'으로만 표시하세요. "
-            "10시/14시/16시 등 임의의 투어 시간대를 절대 생성하지 마세요. "
-            "rows>0이면 실제 tour_start_at~tour_end_at 값만 '예약됨'으로 표시하세요."
+            "투어 예약 기록만으로 방문 가능 시간을 판단하지 마세요. "
+            "get_tour_available_slots가 가능하다고 반환한 시간만 예약 가능하다고 안내하세요."
         )
 
     # 실제 공간 목록을 명시적으로 주입
@@ -2027,9 +2003,8 @@ _ONGOING_INTENT_HINT = {
         "  (이전 대화에서 건물명이 언급됐으면 WHERE 조건에 b.building_nm LIKE '%건물명%' 추가)\n"
         "  2단계: 조회된 room_id로 get_tour_available_slots(room_id=조회된ID) 호출\n"
         "★ room_id 없이 get_tour_available_slots를 호출하면 안 됩니다. 반드시 1단계를 먼저 수행하세요.\n"
-        "투어 시간은 10:00/14:00/16:00 세 가지만 존재합니다. "
-        "사용자가 10:00/14:00/16:00 외 다른 시간을 입력하면 '투어 예약 가능 시간은 10:00, 14:00, 16:00 중 하나입니다'라고 안내하고 재선택을 유도하세요. "
-        "날짜를 먼저 묻지 말고 get_tour_available_slots 결과의 available=true 슬롯을 날짜별로 묶어 안내하세요."
+        "사용자가 날짜를 지정하면 date에 전달하세요. "
+        "get_tour_available_slots 결과의 available=true 슬롯만 날짜별로 안내하고, 다른 시간이 요청되면 재선택을 유도하세요."
     ),
     "complain": (
         "⚠️ 사용자는 현재 [민원 접수] 진행 중입니다. "

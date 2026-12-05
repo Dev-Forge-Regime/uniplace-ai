@@ -328,6 +328,17 @@ and 409 when an authorized source has changed. Reopening a source rechecks acces
 On requests that also use other tools, the source list records
 the verified policy documents supplied to the model.
 
+When a chat follow-up requests only policy search tools, it looks up the first usable tool query
+once and returns the verified sources directly. If there is no usable query, it searches the user's
+prompt. The caller's verified role still determines which policies can appear in the answer.
+
+### Tour availability
+
+`get_tour_available_slots` requires `room_id` and accepts an optional Seoul date in `YYYY-MM-DD`
+format. When the date is absent, it checks today and the next six days. Spring uses the same
+availability rules as the public reservation form. The result retains `date`, `start_time`,
+`end_time`, and `available`. Chat uses the rows marked available when offering times.
+
 Policy search waits up to `RAG_VECTOR_TIMEOUT_SECONDS` for query embedding and Milvus together. The
 default is three seconds. Each process runs up to `RAG_VECTOR_CONCURRENCY` vector searches, four by
 default. A timed-out call occupies its slot until it finishes. When slots are full, the request starts
