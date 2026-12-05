@@ -72,7 +72,8 @@ with socket.socket(fileno=int(sys.argv[1])) as listener:
             result = subprocess.run(
                 ["bash", "gradlew", *gradle_options, "test", "--rerun", "--tests", "*AiWireContractTest"],
                 cwd=backend, env={**os.environ, "UNIPLACE_AI_CONTRACT_URL": base_url,
-                                  "UNIPLACE_AI_CONTRACT_INTERNAL_TOKEN": internal_token},
+                                  "UNIPLACE_AI_CONTRACT_INTERNAL_TOKEN": internal_token,
+                                  "UNIPLACE_AI_CONTRACT_ORDER_DIR": env["PAYMENT_ORDER_OUTPUT_DIR"]},
             )
             return result.returncode
         finally:
