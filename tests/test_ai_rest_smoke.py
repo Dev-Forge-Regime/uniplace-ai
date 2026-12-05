@@ -64,6 +64,54 @@ if loaded:
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
+    def test_admin_tour_lookup_uses_the_exact_record_without_a_model(self) -> None:
+        path = "/api/v1/ai/chat/admin-chatbot"
+        admin = "fixture-admin"
+        headers = {
+            "X-Policy-Role": "admin", "X-Internal-Token": settings.ai_internal_token,
+            "X-Document-Owner": urlsafe_b64encode(admin.encode()).decode(),
+        }
+        row = {"tour_id": 47, "tour_st": "confirmed", "visit_start": "2027-01-02 09:00",
+               "visit_end": "2027-01-02 10:00", "tour_tel": "synthetic-contact"}
+        module = "app.services.orchestrator.admin_tool_orchestrator"
+        with (
+            patch(f"{module}.execute_tool", return_value={"success": True, "data": [row]}) as tool,
+            patch(f"{module}.configured_chat_endpoint") as model,
+        ):
+            denied = self.client.post(path, headers={**headers, "X-Policy-Role": "tenant"},
+                                      json={"userId": admin, "prompt": "투어 예약 #47 조회"})
+            self.assertEqual(denied.status_code, 403)
+            tool.assert_not_called()
+            response = self.client.post(path, headers=headers, json={"userId": admin, "prompt": "투어 예약 #47 조회"})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertIn("2027-01-02 09:00", result["answer"])
+        self.assertIn("확정", result["answer"])
+        self.assertNotIn("synthetic-contact", response.text)
+        self.assertEqual(result["metadata"]["buttons"][0]["url"], "/admin/reservations/tours?tourId=47")
+        tool.assert_called_once()
+        self.assertEqual(tool.call_args.args[0], "query_database_admin")
+        self.assertIn("WHERE tour_id = 47 LIMIT 1", tool.call_args.args[1]["sql"])
+        self.assertEqual(tool.call_args.kwargs["user_id"], admin)
+        model.assert_not_called()
+
+    def test_admin_tour_lookup_only_links_a_matching_reservation(self) -> None:
+        path = "/api/v1/ai/chat/admin-chatbot"
+        admin = "fixture-admin"
+        headers = {
+            "X-Policy-Role": "admin", "X-Internal-Token": settings.ai_internal_token,
+            "X-Document-Owner": urlsafe_b64encode(admin.encode()).decode(),
+        }
+        module = "app.services.orchestrator.admin_tool_orchestrator"
+        for tool_result, message in (({"success": True, "data": []}, "찾을 수 없습니다"),
+                                     ({"success": False}, "다시 시도해 주세요")):
+            with self.subTest(tool_result=tool_result), patch(f"{module}.execute_tool", return_value=tool_result):
+                response = self.client.post(path, headers=headers,
+                                            json={"userId": admin, "prompt": "방문 예약 번호 47"})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertIn(message, response.json()["answer"])
+                self.assertNotIn("buttons", response.json()["metadata"])
+
     def test_startup_only_warms_embeddings_for_a_configured_vector_store(self) -> None:
         from app.main import _run_startup_warmup_tasks
 

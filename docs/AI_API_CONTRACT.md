@@ -49,6 +49,8 @@ Spring shares the phone-based attempt limit between `MY_TOUR` and the public tou
 cancellation endpoints. When the limit is reached, Spring returns HTTP 429 and `Retry-After`.
 The administrator's chat can read tour IDs, dates, rooms, and statuses. The tour management screen
 provides contact information to administrators who need it.
+An explicit request such as `투어 예약 #123` or `방문 예약 번호 123` reads that reservation through
+Spring without calling a model. A matching row includes a link to `/admin/reservations/tours?tourId=123`.
 
 ### Contract renewal room recommendations
 
