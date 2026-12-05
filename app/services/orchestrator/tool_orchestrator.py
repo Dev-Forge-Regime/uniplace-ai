@@ -16,6 +16,7 @@ Groq 429 오류 시 TPD 한도가 별도인 모델로 자동 전환:
 """
 import json
 import logging
+from unicodedata import normalize
 from itertools import count
 
 from app.config.settings import settings
@@ -1064,6 +1065,7 @@ def _is_community_list_query(prompt: str) -> bool:
 
 
 def _is_rag_query(prompt: str) -> bool:
+    prompt = normalize("NFKC", prompt)
     # 납부/계약 "방법·절차·안내" 질문은 개인 DB 조회 아닌 RAG로 처리
     how_to_keywords = [
         "어떻게 납부", "납부 방법", "납부 절차", "납부 안내",
