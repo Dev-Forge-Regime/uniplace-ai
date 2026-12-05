@@ -1,3 +1,5 @@
+import logging
+import os
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -6,10 +8,12 @@ from app.config.settings import settings
 from app.integrations.milvus_client import search_policy_vectors
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
+from app.services.rag.policy_access import allowed_policy_audiences
 from app.services.rag.policy_document import (
-    PolicyExcerpt, PolicyLookup, VectorError, chunk_policy_text, read_policy_file,
+    PolicyExcerpt, PolicyLookup, chunk_policy_text, read_policy_file,
 )
 
+logger = logging.getLogger(__name__)
 NO_POLICY_EVIDENCE = "확인할 수 있는 정책 문서를 찾지 못했습니다. 자세한 내용은 고객센터에 문의해 주세요."
 POLICY_SEARCH_UNAVAILABLE = "정책 검색을 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요."
 _QUESTION_WORDS = {
@@ -37,51 +41,63 @@ def retrieve_policy(query: str) -> PolicyLookup:
     }
     if not terms:
         return PolicyLookup([])
+    root = Path(settings.rag_source_dir)
+    try:
+        with os.scandir(root):
+            pass
+    except OSError as exc:
+        logger.warning("Policy source directory unavailable type=%s", type(exc).__name__)
+        return PolicyLookup([], source_unavailable=True)
+
     vector = search_policy_vectors(query)
     excerpts = _relevant_excerpts(vector.excerpts, terms)
     remaining = _MAX_POLICY_SOURCES - len(excerpts)
-    if remaining:
-        indexed_paths = {excerpt.path for excerpt in excerpts}
-        extra_files = [excerpt for excerpt in _policy_files() if excerpt.path not in indexed_paths]
-        excerpts.extend(_relevant_excerpts(extra_files, terms)[:remaining])
-    return PolicyLookup(excerpts, vector.vector_error)
+    if not remaining:
+        return PolicyLookup(excerpts, vector.vector_error)
+
+    indexed_paths = {excerpt.path for excerpt in excerpts}
+    fallback = _policy_files(root, indexed_paths)
+    excerpts.extend(_relevant_excerpts(fallback.excerpts, terms)[:remaining])
+    return PolicyLookup(excerpts, vector.vector_error, fallback.source_unavailable)
 
 
-def policy_metadata(excerpts: list[PolicyExcerpt], vector_error: VectorError | None = None) -> dict:
+def policy_metadata(lookup: PolicyLookup) -> dict:
     sources = {
         (excerpt.path, excerpt.revision, excerpt.entry): {
             "path": excerpt.path, "title": excerpt.title, "version": excerpt.version,
             "revision": excerpt.revision, "entry": excerpt.entry,
         }
-        for excerpt in excerpts
+        for excerpt in lookup.excerpts
     }
-    empty_status = "temporarily_unavailable" if vector_error else "no_evidence"
+    empty_status = "temporarily_unavailable" if lookup.vector_error or lookup.source_unavailable else "no_evidence"
     metadata = {"policy_status": "source_found" if sources else empty_status, "policy_sources": list(sources.values())}
-    if vector_error:
-        metadata["policy_vector_error"] = vector_error
+    if lookup.vector_error:
+        metadata["policy_vector_error"] = lookup.vector_error
+    if lookup.source_unavailable:
+        metadata["policy_source_unavailable"] = True
     return metadata
 
 
-def empty_policy_message(vector_error: VectorError | None) -> str:
-    return POLICY_SEARCH_UNAVAILABLE if vector_error else NO_POLICY_EVIDENCE
+def empty_policy_message(lookup: PolicyLookup) -> str:
+    return POLICY_SEARCH_UNAVAILABLE if lookup.vector_error or lookup.source_unavailable else NO_POLICY_EVIDENCE
 
 
 def policy_answer(lookup: PolicyLookup) -> AiResponse:
     excerpts = lookup.excerpts
-    answer = empty_policy_message(lookup.vector_error)
+    answer = empty_policy_message(lookup)
     if excerpts:
         lines = [f"{excerpt.title}\n{excerpt.text}" for excerpt in excerpts]
         answer = "정책 문서에서 찾은 내용입니다.\n\n" + "\n\n".join(lines)
     return AiResponse(
         answer=answer,
         confidence=0.85 if excerpts else 0.0,
-        metadata={**policy_metadata(excerpts, lookup.vector_error), "docs": len(excerpts)},
+        metadata={**policy_metadata(lookup), "docs": len(excerpts)},
     )
 
 
 def policy_tool_context(lookup: PolicyLookup) -> list[str]:
     return [f"{excerpt.title}\n{excerpt.text}" for excerpt in lookup.excerpts] or [
-        empty_policy_message(lookup.vector_error) + " 확인되지 않은 정책을 추정하지 마세요."
+        empty_policy_message(lookup) + " 확인되지 않은 정책을 추정하지 마세요."
     ]
 
 
@@ -112,7 +128,24 @@ def _policy_sections(text: str) -> list[str]:
     ]
 
 
-def _policy_files() -> list[PolicyExcerpt]:
-    root = Path(settings.rag_source_dir)
-    return [excerpt for path in sorted(root.rglob("*"))
-            for excerpt in read_policy_file(path.relative_to(root), root)]
+def _policy_files(root: Path, excluded: set[str]) -> PolicyLookup:
+    source_unavailable = False
+
+    def record_error(error: OSError) -> None:
+        nonlocal source_unavailable
+        source_unavailable = True
+        logger.warning("Policy source traversal failed type=%s", type(error).__name__)
+
+    paths = []
+    audiences = allowed_policy_audiences()
+    for directory, subdirectories, files in os.walk(root, onerror=record_error):
+        relative = Path(directory).relative_to(root)
+        if not relative.parts:
+            subdirectories[:] = [
+                name for name in subdirectories if name.lower() not in ("tenant", "admin") or name.lower() in audiences
+            ]
+        paths.extend(relative / name for name in files)
+
+    excerpts = [excerpt for path in sorted(paths) if path.as_posix() not in excluded
+                for excerpt in read_policy_file(path, root)]
+    return PolicyLookup(excerpts, source_unavailable=source_unavailable)

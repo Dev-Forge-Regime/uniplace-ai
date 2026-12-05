@@ -29,6 +29,7 @@ from app.services.tools.db_schema import DB_SCHEMA
 from app.services.tools.tool_definitions import TOOL_DEFINITIONS, AUTH_REQUIRED_TOOLS, tool_log_name
 from app.services.tools.tool_executor import execute_tool
 from app.services.tools.tool_result_formatter import format_tool_result
+from app.services.rag.policy_document import PolicyLookup
 from app.services.rag.policy_search import (
     empty_policy_message, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
 )
@@ -1576,9 +1577,8 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     all_context: list[str] = []
     tool_result_msgs       = []
     _actual_space_list     = []  # Step2 common_space 실제 조회 결과 저장
-    policy_matches = []
+    policy_lookup = PolicyLookup([])
     policy_requested = False
-    policy_vector_error = None
 
     for tc in tool_calls:
         tool_name = tc.function.name
@@ -1593,8 +1593,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         if tool_name == "rag_search":
             policy_requested = True
             found = retrieve_policy(str(tool_args.get("query") or prompt))
-            policy_matches.extend(found.excerpts)
-            policy_vector_error = policy_vector_error or found.vector_error
+            policy_lookup = policy_lookup.merge(found)
             context_docs = policy_tool_context(found)
             all_context.extend(context_docs)
             tool_result_msgs.append({"tool_call_id": tc.id, "role": "tool", "content": "\n".join(context_docs)})
@@ -1882,9 +1881,9 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         clean_answer = "죄송합니다, 답변을 생성하지 못했습니다."
     resp_metadata = {"tools": [tc.function.name for tc in tool_calls], "model": used_model3}
     if policy_requested:
-        resp_metadata.update(policy_metadata(policy_matches, policy_vector_error))
-        if not policy_matches:
-            clean_answer = f"{empty_policy_message(policy_vector_error)}\n\n{clean_answer}"
+        resp_metadata.update(policy_metadata(policy_lookup))
+        if not policy_lookup.excerpts:
+            clean_answer = f"{empty_policy_message(policy_lookup)}\n\n{clean_answer}"
     if buttons:
         resp_metadata["action_buttons"] = buttons
 

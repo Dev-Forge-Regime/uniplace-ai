@@ -335,6 +335,9 @@ The answer still quotes authorized files when they contain matching evidence. Wh
 and the file search finds no match, `metadata.policy_status` is `temporarily_unavailable` and the
 answer asks the user to retry. A successful lookup with no relevant evidence keeps the
 `no_evidence` status.
+An unavailable policy directory or a traversal error in the caller's allowed directories sets
+`metadata.policy_source_unavailable`. When readable sources provide evidence, the result retains
+`source_found`. Otherwise, the result is `temporarily_unavailable` and asks the caller to retry.
 
 ### Chat model deadlines
 

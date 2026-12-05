@@ -19,6 +19,7 @@ from app.integrations import milvus_client
 from app.main import app
 from app.services.orchestrator import admin_tool_orchestrator
 from app.services.rag import generator, index_pipeline
+from app.services.rag.policy_document import PolicyLookup
 from app.services.rag.policy_search import NO_POLICY_EVIDENCE, POLICY_SEARCH_UNAVAILABLE
 
 
@@ -96,6 +97,43 @@ class PolicyAccessTest(unittest.TestCase):
         with patch.object(settings, "ai_internal_token", ""):
             self.assert_visible(self.search(self.authorized("admin")))
 
+    def test_missing_policy_directory_reports_an_outage_and_recovers_when_restored(self):
+        offline = self.source / "unmounted"
+        with (
+            patch.object(settings, "rag_source_dir", str(offline)),
+            patch("app.services.rag.policy_search.search_policy_vectors") as vector,
+        ):
+            unavailable = self.search_reply()
+            self.assertEqual(unavailable["answer"], POLICY_SEARCH_UNAVAILABLE)
+            self.assertEqual(unavailable["metadata"]["policy_status"], "temporarily_unavailable")
+            self.assertTrue(unavailable["metadata"]["policy_source_unavailable"])
+            self.assertEqual(unavailable["metadata"]["policy_sources"], [])
+            vector.assert_not_called()
+
+        self.assert_visible(self.search())
+        healthy = self.search_reply(prompt="검색불일치검증")
+        self.assertEqual(healthy["answer"], NO_POLICY_EVIDENCE)
+        self.assertNotIn("policy_source_unavailable", healthy["metadata"])
+
+    def test_only_inaccessible_directories_in_the_callers_audience_degrade_search(self):
+        def source_walk(root, *, onerror):
+            directories = ["tenant", "admin"]
+            yield str(root), directories, ["public.txt"]
+            if "admin" in directories:
+                onerror(PermissionError("synthetic administrator directory"))
+
+        with patch("app.services.rag.policy_search.os.walk", side_effect=source_walk):
+            public = self.search_reply(prompt="검색불일치검증")
+            administrator = self.search_reply(self.authorized("admin"), prompt="검색불일치검증")
+            partial = self.search_reply(self.authorized("admin"))
+        self.assertEqual(public["metadata"]["policy_status"], "no_evidence")
+        self.assertNotIn("policy_source_unavailable", public["metadata"])
+        self.assertEqual(administrator["metadata"]["policy_status"], "temporarily_unavailable")
+        self.assertTrue(administrator["metadata"]["policy_source_unavailable"])
+        self.assert_visible(partial["answer"])
+        self.assertEqual(partial["metadata"]["policy_status"], "source_found")
+        self.assertTrue(partial["metadata"]["policy_source_unavailable"])
+
     def test_source_view_rechecks_role_and_requires_the_original_revision(self):
         policy = self.source / "tenant" / "entries.json"
         rows = [
@@ -143,7 +181,7 @@ class PolicyAccessTest(unittest.TestCase):
             patch.object(settings, "milvus_uri", "http://fixture.invalid"),
             patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]),
             patch.dict(sys.modules, {"pymilvus": SimpleNamespace(MilvusClient=Mock(return_value=client))}),
-            patch("app.services.rag.policy_search._policy_files", return_value=[]),
+            patch("app.services.rag.policy_search._policy_files", return_value=PolicyLookup([])),
         ):
             headers = self.authorized("tenant")
             reply = self.search_reply(headers, prompt="현재문서검증")
@@ -153,7 +191,7 @@ class PolicyAccessTest(unittest.TestCase):
             self.assertEqual(self.search_reply(headers, prompt="현재문서검증")["answer"], NO_POLICY_EVIDENCE)
 
     def test_partial_vector_results_are_supplemented_with_current_authorized_sources(self):
-        from app.services.rag.policy_document import PolicyLookup, read_policy_file
+        from app.services.rag.policy_document import read_policy_file
 
         indexed = read_policy_file(Path("public.txt"), self.source)
         with patch("app.services.rag.policy_search.search_policy_vectors", return_value=PolicyLookup(indexed)):
@@ -168,7 +206,7 @@ class PolicyAccessTest(unittest.TestCase):
         real_uri = os.environ.get("UNIPLACE_RAG_TEST_MILVUS_URI")
         self.start_patch(patch.object(settings, "milvus_uri", real_uri or "http://fixture.invalid"))
         self.start_patch(patch.object(milvus_client, "_embed_query", return_value=[1., 0., 0.]))
-        self.start_patch(patch("app.services.rag.policy_search._policy_files", return_value=[]))
+        self.start_patch(patch("app.services.rag.policy_search._policy_files", return_value=PolicyLookup([])))
         if real_uri:
             client = index_pipeline._milvus_client()
             self.addCleanup(client.close)
