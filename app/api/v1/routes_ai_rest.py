@@ -3,12 +3,13 @@ AI 라우터 — UNI PLACE FastAPI
 위치: AI/app/api/v1/routes_ai_rest.py
 """
 import logging
+import re
 from base64 import b64decode
 from contextlib import contextmanager
 from hmac import compare_digest
 from os import fstat
 from threading import BoundedSemaphore, Lock
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, Literal, NoReturn, Optional
 from pathlib import Path
 import tempfile
 from urllib.parse import quote
@@ -23,7 +24,7 @@ from app.api.v1.contract import CONTRACT_VERSION, INTENT_CONTRACT
 from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
-from app.services.document.order_form_retention import OrderFormRetentionUnavailable, order_form_expired
+from app.services.document.order_form_retention import OrderFormRetentionUnavailable, order_form_retention_state
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
 from app.services.rag.index_pipeline import get_rag_status
@@ -354,13 +355,22 @@ def payment_order_form_status(
     return JSONResponse(status, headers=headers)
 
 
-def _require_active_order_form(form: Path) -> None:
+def _require_active_order_form(form: Path) -> bool:
     try:
-        expired = order_form_expired(form)
+        state = order_form_retention_state(form)
     except OrderFormRetentionUnavailable:
         raise HTTPException(503, "The order form expiration could not be verified.", headers={"Cache-Control": "no-store"}) from None
-    if expired:
+    if state == "expired":
         raise HTTPException(410, "The order form has expired.", headers={"Cache-Control": "no-store"})
+    return state == "active"
+
+
+def _raise_missing_order_form(form: Path) -> NoReturn:
+    tracked = _require_active_order_form(form)
+    action = re.fullmatch(r"purchase_order_([0-9a-f]{64})\.xlsx", form.name)
+    if tracked or (action and (form.parent / ".requests" / f"{action[1]}.json").is_file()):
+        raise HTTPException(503, "The stored order form file is unavailable.", headers={"Cache-Control": "no-store"})
+    raise HTTPException(404, "File not found")
 
 
 @router.get("/payments/order-forms/downloads/{file_name}", responses=_ORDER_FORM_RESPONSES)
@@ -390,13 +400,12 @@ def download_payment_order_form(
 
     _require_active_order_form(form)
     if not target.is_file():
-        raise HTTPException(404, "File not found")
+        _raise_missing_order_form(form)
 
     try:
         stream = target.open("rb")
     except FileNotFoundError:
-        _require_active_order_form(form)
-        raise HTTPException(404, "File not found")
+        _raise_missing_order_form(form)
 
     def chunks():
         with stream:

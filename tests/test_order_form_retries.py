@@ -375,8 +375,14 @@ class OrderFormRetriesTest(unittest.TestCase):
             created = self.submit_order(json=self.payload)
             self.assertEqual(created.status_code, 200, created.text)
             paths = order_form_requests._paths_for("test-admin", self.payload["slots"]["requestId"])
+            url = f"{self.path}/downloads/{paths.workbook.name}"
+            headers = {"X-Internal-Token": "synthetic-download-token"}
+            workbook_bytes = paths.workbook.read_bytes()
             paths.lock.unlink()
             self.assertEqual(self.order_status().json()["status"], "ready")
+
+            unknown = self.client.get(f"{self.path}/downloads/purchase_order_{'0' * 64}.xlsx", headers=headers)
+            self.assertEqual(unknown.status_code, 404)
 
             for missing in ((paths.workbook,), (paths.receipt,), (paths.workbook, paths.receipt)):
                 with self.subTest(missing=missing):
@@ -388,10 +394,15 @@ class OrderFormRetriesTest(unittest.TestCase):
                     self.assertEqual(unavailable.status_code, 503, unavailable.text)
                     self.assertEqual(unavailable.json()["error"]["code"], "FILE_AI_503")
                     self.assertEqual(unavailable.headers["cache-control"], "no-store")
+                    if paths.workbook in missing:
+                        unavailable_download = self.client.get(url, headers=headers)
+                        self.assertEqual(unavailable_download.status_code, 503)
+                        self.assertEqual(unavailable_download.headers["cache-control"], "no-store")
                     for file, content in contents.items():
                         self.assertFalse(file.exists())
                         file.write_bytes(content)
                     self.assertEqual(self.submit_order(json=self.payload).json(), created.json())
+                    self.assertEqual(self.client.get(url, headers=headers).content, workbook_bytes)
             events.assert_called_once()
 
     def test_invalid_expiration_blocks_access_until_the_original_metadata_returns(self):
