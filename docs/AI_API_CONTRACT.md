@@ -45,6 +45,10 @@ This document is the single source of truth for intent-to-endpoint mapping.
 The building, review, tour, company and account lookups format the records supplied by Spring
 without a model call. For `MY_TOUR`, Spring sends only the matching records or the instructions
 for a lookup. It keeps the lookup phone number and password on the Spring side.
+Spring shares the phone-based attempt limit between `MY_TOUR` and the public tour lookup and
+cancellation endpoints. When the limit is reached, Spring returns HTTP 429 and `Retry-After`.
+The administrator's chat can read tour IDs, dates, rooms, and statuses. The tour management screen
+provides contact information to administrators who need it.
 
 ### Contract renewal room recommendations
 

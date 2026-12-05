@@ -3,7 +3,7 @@
 어드민 전용 AI Tool Calling Orchestrator.
 
 [일반 챗봇과의 차이]
-- 모든 테이블 제한 없이 조회 가능 (user_id 필터 불필요)
+- 관리자 데이터 범위의 운영 기록 조회 가능
 - 어드민 전용 분석 도구: admin_stats
 - 웹 검색 도구: web_search (Tavily — 무료 1000회/월)
 - RAG 검색 도구: rag_search (Milvus)
@@ -185,7 +185,7 @@ _ADMIN_SYSTEM_PROMPT_TEMPLATE = """당신은 UNI PLACE 운영팀 전용 AI 어�
 현재 로그인 관리자: {admin_id}
 
 [권한]
-- 모든 테이블 조회 가능 (user_id 필터 불필요)
+- 관리자 데이터 범위의 운영 기록을 조회할 수 있습니다.
 - 입주자 계약·결제·민원·예약 전체 데이터 접근 가능
 - 운영 통계 조회 가능
 - 인터넷 검색 가능 (Tavily)
@@ -516,10 +516,11 @@ _ADMIN_SYSTEM_PROMPT_TEMPLATE = """당신은 UNI PLACE 운영팀 전용 AI 어�
 
 [투어 예약 현황]
 - "투어 예약 목록/오늘 투어/이번주 투어/미확인 투어" → query_database:
-  SELECT tour_id, tour_nm, tour_tel, tour_start_at, tour_end_at, tour_st, building_id
+  SELECT tour_id, building_id, room_id, tour_start_at, tour_end_at, tour_st
   FROM room_reservation ORDER BY tour_start_at DESC LIMIT 20
-- "오늘 투어" → WHERE DATE(tour_start_at) = CURDATE()
-- "미확인/pending" → WHERE tour_st='pending'
+- "오늘 투어" → WHERE tour_start_at >= '{today}' AND tour_start_at < DATE_ADD('{today}', INTERVAL 1 DAY)
+- "미확인/pending" → WHERE tour_st='requested'
+- 예약자 이름과 연락처는 투어 예약 관리 화면에서 확인하도록 안내하세요.
 - 결과 출력 후 → __BUTTONS__[{{"label":"투어 예약 관리","url":"/admin/reservations/tours","icon":"📅"}}]
 
 [공용공간 예약 현황]
@@ -1248,7 +1249,6 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         r"가격\s*추천|월세\s*추천|임대료\s*추천|적정\s*가격|적정\s*월세|시세\s*분석|시세\s*비교|가격\s*분석|적정가",
         prompt
     ))
-    import datetime as _dt
 
     # ── 빌딩별 결제 내역 리포트 (LLM 호출 전) ──────────────────────────────────
     _is_billing_report = bool(re.search(
@@ -1568,7 +1568,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     _building_list_example = _building_names[0] if _building_names else "Uniplace A"
 
     system_prompt = _ADMIN_SYSTEM_PROMPT_TEMPLATE.format(
-        today=_dt.date.today().strftime("%Y-%m-%d"),
+        today=datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat(),
         admin_id=admin_id,
         DB_SCHEMA=DB_SCHEMA,
         building_list=_building_list,
