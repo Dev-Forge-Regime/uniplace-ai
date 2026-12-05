@@ -28,6 +28,14 @@ VectorError = Literal["timeout", "busy", "unavailable"]
 class PolicyLookup:
     excerpts: list[PolicyExcerpt]
     vector_error: VectorError | None = None
+    source_unavailable: bool = False
+
+    def merge(self, other: "PolicyLookup") -> "PolicyLookup":
+        return PolicyLookup(
+            self.excerpts + other.excerpts,
+            self.vector_error or other.vector_error,
+            self.source_unavailable or other.source_unavailable,
+        )
 
 
 def read_policy_file(relative: Path, root: Path) -> list[PolicyExcerpt]:
