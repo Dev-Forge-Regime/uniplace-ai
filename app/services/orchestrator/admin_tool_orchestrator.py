@@ -36,7 +36,8 @@ from app.services.tools.web_search_tool import (
     format_web_search_result,
 )
 from app.services.rag.policy_search import (
-    empty_policy_message, policy_answer, policy_metadata, policy_tool_context, retrieve_policy,
+    answer_policy_tool, empty_policy_message, policy_metadata, policy_tool_context,
+    policy_tool_query, retrieve_policy,
 )
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
@@ -1678,8 +1679,8 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
             return AiResponse(answer=clean, confidence=0.9, metadata={"buttons": buttons, "model": used_model})
 
     tool_calls = choice1.message.tool_calls
-    if all(tc.function.name == "rag_search" for tc in tool_calls):
-        return policy_answer(retrieve_policy(prompt))
+    if tool_calls and all(tc.function.name == "rag_search" for tc in tool_calls):
+        return answer_policy_tool((getattr(tc.function, "arguments", None) for tc in tool_calls), prompt)
     logger.info("[AdminOrchestrator] tools=%s model=%s",
                 [tool_log_name(tc.function.name) for tc in tool_calls], used_model)
 
@@ -1717,7 +1718,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
 
             # ── RAG 검색 ────────────────────────────────────────────────────
             elif tool_name == "rag_search":
-                found = retrieve_policy(str(args.get("query") or prompt))
+                found = retrieve_policy(policy_tool_query(args) or prompt)
                 policy_lookup = policy_lookup.merge(found)
                 context_docs = policy_tool_context(found)
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": "\n".join(context_docs)})
