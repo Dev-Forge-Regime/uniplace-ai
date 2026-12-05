@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import unittest
@@ -23,6 +24,13 @@ from app.voice.tts.melo_tts import MeloTTS
 
 
 class RequestTracingTest(unittest.TestCase):
+    def test_httpx2_transport_does_not_log_request_urls(self):
+        transport_logger = logging.getLogger("httpx2")
+        with patch.object(transport_logger, "handle", wraps=transport_logger.handle) as write_log:
+            response = TestClient(app).get("/health", params={"query": "synthetic-private-marker"})
+        self.assertEqual(response.status_code, 200)
+        write_log.assert_not_called()
+
     def test_property_provider_health_only_exposes_configuration_flags(self):
         client = TestClient(app)
         with (

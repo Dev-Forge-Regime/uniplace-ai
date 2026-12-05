@@ -25,7 +25,7 @@ logging.basicConfig(
     force=True,
 )
 logger = logging.getLogger(__name__)
-for transport_logger in ("httpx", "httpcore", "openai"):
+for transport_logger in ("httpx", "httpcore", "httpx2", "httpcore2", "openai"):
     logging.getLogger(transport_logger).setLevel(logging.WARNING)
 # The request trace records matched routes without URL parameters or query strings.
 logging.getLogger("uvicorn.access").disabled = True
