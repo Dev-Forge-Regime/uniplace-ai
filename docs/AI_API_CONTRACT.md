@@ -205,6 +205,8 @@ template has 20 item rows. A missing or unusable item table returns HTTP 503 (`F
 same request can be retried after the template is repaired.
 The administrator and request ID identify a form. Repeating the same request returns the existing download.
 Reusing the ID with different inputs returns HTTP 409 (`AI_ORDER_409`).
+Once the workbook and receipt are saved, retries can download the workbook while the optional
+creation webhook is still sending. In that interval, `metadata.event_status.status` is `unconfirmed`.
 
 After an interrupted response, the client can check `GET /api/ai/payment/order-form/requests/{requestId}`.
 Spring checks the current administrator role and forwards the authenticated account ID as Base64url-encoded
