@@ -16,7 +16,7 @@ from app.services.document.order_form_retention import purge_expired_order_forms
 from app.services.monitor.stock_alert_service import start_stock_alert_daemon
 from app.services.orchestrator.alias_registry import refresh as alias_refresh, start_refresh_daemon
 from app.services.rag.policy_access import PolicyAccessMiddleware
-from app.services.rag.reindex_daemon import start_reindex_daemon, trigger_reindex
+from app.services.rag.reindex_daemon import run_scheduled_reindex, trigger_reindex
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,7 +31,7 @@ for transport_logger in ("httpx", "httpcore", "openai"):
 logging.getLogger("uvicorn.access").disabled = True
 
 
-def _run_startup_warmup_tasks() -> None:
+def _run_startup_warmup_tasks(stop: threading.Event) -> None:
     """heavyweight 초기화 작업을 백그라운드에서 실행 — 서버 시작 지연 방지."""
 
     if settings.milvus_uri and settings.milvus_collection:
@@ -43,6 +43,9 @@ def _run_startup_warmup_tasks() -> None:
             logger.info("[Warmup] embedding model warmup finished")
         except Exception as e:
             logger.warning("[Warmup] Embedding warmup failed type=%s", type(e).__name__)
+
+    if stop.is_set():
+        return
 
     # RAG 인덱싱
     try:
@@ -56,6 +59,9 @@ def _run_startup_warmup_tasks() -> None:
     except Exception as e:
         logger.warning("[RAG] Reindex failed type=%s", type(e).__name__)
 
+    if stop.is_set():
+        return
+
     # 건물/상품/공용공간 alias 캐시 초기화 (Spring 연결 필요 — 실패해도 무시)
     try:
         alias_refresh()
@@ -63,6 +69,8 @@ def _run_startup_warmup_tasks() -> None:
         logger.info("[Startup] alias_registry initialized")
     except Exception as e:
         logger.debug("[Startup] Alias registry initialization failed type=%s", type(e).__name__)
+
+    run_scheduled_reindex(stop)
 
 
 async def _cleanup_documents() -> None:
@@ -77,11 +85,12 @@ async def _cleanup_documents() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    start_reindex_daemon()
     start_stock_alert_daemon()
 
+    stop = threading.Event()
     threading.Thread(
         target=_run_startup_warmup_tasks,
+        args=(stop,),
         name="startup-warmup",
         daemon=True,
     ).start()
@@ -90,6 +99,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        stop.set()
         cleanup.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup

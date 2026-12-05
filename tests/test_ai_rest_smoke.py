@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, current_thread
 from unittest.mock import patch
 
 from fastapi.routing import APIRoute
@@ -66,19 +67,49 @@ if loaded:
     def test_startup_only_warms_embeddings_for_a_configured_vector_store(self) -> None:
         from app.main import _run_startup_warmup_tasks
 
+        stop = Event()
         with (
             patch("app.integrations.milvus_client.embed_text") as embed,
             patch("app.main.trigger_reindex", return_value={"status": "skipped"}),
             patch("app.main.alias_refresh"),
             patch("app.main.start_refresh_daemon"),
+            patch("app.main.run_scheduled_reindex") as schedule,
             patch.object(settings, "milvus_collection", "fixture"),
         ):
             with patch.object(settings, "milvus_uri", ""):
-                _run_startup_warmup_tasks()
+                _run_startup_warmup_tasks(stop)
             embed.assert_not_called()
             with patch.object(settings, "milvus_uri", "http://fixture.invalid"):
-                _run_startup_warmup_tasks()
+                _run_startup_warmup_tasks(stop)
             embed.assert_called_once_with("warmup")
+            schedule.assert_called_with(stop)
+
+    def test_lifespan_runs_one_startup_reindex_and_releases_the_waiting_scheduler(self) -> None:
+        from app.services.rag.reindex_daemon import run_scheduled_reindex
+
+        scheduled = Event()
+        workers = []
+
+        def observe_scheduler(stop):
+            workers.append(current_thread())
+            scheduled.set()
+            run_scheduled_reindex(stop)
+
+        with (
+            patch.multiple(settings, milvus_uri="", rag_auto_reindex_enabled=True, rag_reindex_interval_seconds=300),
+            patch("app.main.start_stock_alert_daemon"),
+            patch("app.main.alias_refresh"),
+            patch("app.main.start_refresh_daemon"),
+            patch("app.main.run_scheduled_reindex", observe_scheduler),
+            patch("app.services.rag.reindex_daemon.reindex_rag", return_value={"status": "ok"}) as reindex,
+        ):
+            with TestClient(app) as client:
+                self.assertEqual(client.get("/health").status_code, 200)
+                self.assertTrue(scheduled.wait(3))
+                reindex.assert_called_once_with(force=False)
+            workers[0].join(timeout=3)
+            self.assertFalse(workers[0].is_alive())
+            reindex.assert_called_once_with(force=False)
 
     def test_payment_drafts_keep_the_original_expiration_when_settings_change(self) -> None:
         initial = datetime(2026, 12, 1, tzinfo=timezone.utc)
