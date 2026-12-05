@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event
 from time import monotonic
 from types import SimpleNamespace
+from unicodedata import normalize
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -19,7 +20,7 @@ from app.integrations import milvus_client
 from app.main import app
 from app.services.orchestrator import admin_tool_orchestrator
 from app.services.rag import generator, index_pipeline
-from app.services.rag.policy_document import PolicyLookup
+from app.services.rag.policy_document import PolicyExcerpt, PolicyLookup
 from app.services.rag.policy_search import NO_POLICY_EVIDENCE, POLICY_SEARCH_UNAVAILABLE
 
 
@@ -202,6 +203,35 @@ class PolicyAccessTest(unittest.TestCase):
         self.assertEqual({source["path"] for source in tenant["metadata"]["policy_sources"]},
                          {"public.txt", "tenant/residents.txt"})
 
+    def test_partial_vector_results_keep_distinct_entries_from_the_same_policy_file(self):
+        relative = Path("tenant") / "facilities.json"
+        rows = [
+            {"text": "시설항목검증 회의실 운영 시간은 오전 9시부터입니다."},
+            {"text": "시설항목검증 세탁실 운영 시간은 오전 7시부터입니다."},
+            {"text": "시설항목검증 체육실 운영 시간은 오전 10시부터입니다."},
+            {"text": "시설항목검증 주차장 운영 시간은 오전 6시부터입니다."},
+        ]
+        (self.source / relative).write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        headers = self.authorized("tenant")
+        entries = self.search_reply(headers, prompt="시설항목검증")["metadata"]["policy_sources"]
+        self.assertEqual([source["entry"] for source in entries], [0, 1, 2])
+        self.assertEqual(self.search_reply(prompt="시설항목검증")["metadata"]["policy_sources"], [])
+
+        indexed = PolicyExcerpt(text=rows[0]["text"], **entries[0])
+        with patch("app.services.rag.policy_search.search_policy_vectors", return_value=PolicyLookup([indexed])):
+            found = self.search_reply(headers, prompt="시설항목검증")
+        self.assertEqual([source["entry"] for source in found["metadata"]["policy_sources"]], [0, 1, 2])
+        self.assertEqual(found["metadata"]["docs"], 3)
+        for entry in range(3):
+            self.assertEqual(found["answer"].count(rows[entry]["text"]), 1)
+
+    def test_policy_search_matches_unicode_variants_and_keeps_the_original_document_text(self):
+        body = normalize("NFD", "시설약관검증") + " Ａ３동 안내입니다."
+        (self.source / "운영.txt").write_text(body, encoding="utf-8")
+        result = self.search_reply(prompt="시설약관검증 A3동")
+        self.assertIn(body, result["answer"])
+        self.assertEqual(result["metadata"]["policy_sources"][0]["revision"], hashlib.sha256(body.encode()).hexdigest())
+
     def test_vector_search_filters_audiences_and_excludes_stale_source_content(self):
         real_uri = os.environ.get("UNIPLACE_RAG_TEST_MILVUS_URI")
         self.start_patch(patch.object(settings, "milvus_uri", real_uri or "http://fixture.invalid"))
@@ -376,6 +406,7 @@ class PolicyAccessTest(unittest.TestCase):
         with patch("app.services.orchestrator.tool_orchestrator._get_chat_endpoint") as endpoint:
             for prompt, expected in (
                 ("반려동물 규정 알려주세요", "반려동물은 허용으로 표시된 방"),
+                (normalize("NFD", "반려동물 규정 알려주세요"), "반려동물은 허용으로 표시된 방"),
                 ("환불 정책 심야출장", NO_POLICY_EVIDENCE),
             ):
                 response = self.client.post("/api/v1/ai/chat/agent-chatbot", json={"prompt": prompt})

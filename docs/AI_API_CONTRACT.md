@@ -316,6 +316,9 @@ With matching passages, `metadata.policy_status` is `source_found` and `metadata
 `path` relative to the corpus root, `title`, `version`, full SHA-256 `revision`, and the zero-based `entry`
 within the file. The list is empty when the lookup has no
 evidence. An explicit JSON or JSONL document version is preserved during vector or file search.
+Separate matching entries in one JSON or JSONL file can be cited independently up to the usual
+three-source limit. Search normalizes Unicode when comparing terms and preserves the original
+text and revision in citations.
 Sources without a version use a content hash. The chat UI displays the title and version and can open
 the cited original text from `POST /api/ai/policies/source`. The browser sends `path`, `revision`, and
 `entry`. Spring checks the caller's current role and forwards the reference in `slots` to

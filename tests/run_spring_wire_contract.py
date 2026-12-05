@@ -32,6 +32,10 @@ def run(backend: Path, gradle_options: list[str]) -> int:
             "tenant/입주.json": json.dumps({"documents": [{
                 "content": "입주정책검증 입주자 전용 기준", "version": "wire-tenant-1",
             }]}, ensure_ascii=False),
+            "tenant/시설.jsonl": "\n".join(
+                json.dumps({"content": text, "version": "wire-facilities-1"}, ensure_ascii=False)
+                for text in ("항목연동검증 회의실 운영 기준", "항목연동검증 세탁실 운영 기준")
+            ),
             "admin/운영.txt": "운영정책검증 제한된 운영 기준",
         }.items():
             document = policies / name

@@ -3,6 +3,7 @@ import os
 import re
 from dataclasses import replace
 from pathlib import Path
+from unicodedata import normalize
 
 from app.config.settings import settings
 from app.integrations.milvus_client import search_policy_vectors
@@ -34,6 +35,7 @@ def policy_query(req: AiRequest) -> str:
 
 
 def retrieve_policy(query: str) -> PolicyLookup:
+    query = normalize("NFKC", query)
     words = re.findall(r"[가-힣a-zA-Z0-9]{2,}", query.lower())
     terms = {
         stripped for word in words if word not in _QUESTION_WORDS
@@ -55,9 +57,16 @@ def retrieve_policy(query: str) -> PolicyLookup:
     if not remaining:
         return PolicyLookup(excerpts, vector.vector_error)
 
-    indexed_paths = {excerpt.path for excerpt in excerpts}
-    fallback = _policy_files(root, indexed_paths)
-    excerpts.extend(_relevant_excerpts(fallback.excerpts, terms)[:remaining])
+    indexed_entries = {(excerpt.path, excerpt.entry) for excerpt in excerpts}
+    indexed_revisions = {excerpt.path: excerpt.revision for excerpt in excerpts}
+    indexed_text_files = {path for path in indexed_revisions if Path(path).suffix.lower() in (".txt", ".md")}
+    fallback = _policy_files(root, indexed_text_files)
+    candidates = [
+        excerpt for excerpt in fallback.excerpts
+        if (excerpt.path, excerpt.entry) not in indexed_entries
+        and indexed_revisions.get(excerpt.path, excerpt.revision) == excerpt.revision
+    ]
+    excerpts.extend(_relevant_excerpts(candidates, terms)[:remaining])
     return PolicyLookup(excerpts, vector.vector_error, fallback.source_unavailable)
 
 
@@ -104,17 +113,17 @@ def policy_tool_context(lookup: PolicyLookup) -> list[str]:
 def _relevant_excerpts(documents: list[PolicyExcerpt], terms: set[str]) -> list[PolicyExcerpt]:
     ranked = []
     for document in documents:
-        title = document.title.lower().replace(" ", "")
+        title = normalize("NFKC", document.title).lower().replace(" ", "")
         for chunk in _policy_sections(document.text):
-            text = chunk.lower().replace(" ", "")
+            text = normalize("NFKC", chunk).lower().replace(" ", "")
             if all(term in title or term in text for term in terms):
                 heading = text.split("\n", 1)[0]
                 score = sum(2 * (term in title) + 2 * (term in heading) + (term in text) for term in terms)
                 ranked.append((score, replace(document, text=chunk)))
 
-    chosen: dict[str, PolicyExcerpt] = {}
+    chosen: dict[tuple[str, int], PolicyExcerpt] = {}
     for _, document in sorted(ranked, key=lambda item: -item[0]):
-        chosen.setdefault(document.path, document)
+        chosen.setdefault((document.path, document.entry), document)
         if len(chosen) == _MAX_POLICY_SOURCES:
             break
     return list(chosen.values())
