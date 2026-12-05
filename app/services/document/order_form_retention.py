@@ -1,11 +1,17 @@
 import logging
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import time
+from typing import Literal
 
 from app.config.settings import resolve_runtime_path, settings
 
 logger = logging.getLogger(__name__)
+
+
+class OrderFormRetentionUnavailable(ValueError):
+    pass
 
 
 def _marker(form: Path) -> Path:
@@ -27,11 +33,20 @@ def register_order_form_expiration(form: Path) -> None:
             staged.unlink(missing_ok=True)
 
 
-def order_form_expired(form: Path) -> bool:
+def order_form_retention_state(form: Path) -> Literal["untracked", "active", "expired"]:
     try:
-        return float(_marker(form).read_text(encoding="ascii")) <= time()
+        deadline = float(_marker(form).read_text(encoding="ascii"))
     except FileNotFoundError:
-        return False
+        return "untracked"
+    except (OSError, ValueError) as exc:
+        raise OrderFormRetentionUnavailable from exc
+    if not isfinite(deadline):
+        raise OrderFormRetentionUnavailable
+    return "expired" if deadline <= time() else "active"
+
+
+def order_form_expired(form: Path) -> bool:
+    return order_form_retention_state(form) == "expired"
 
 
 def purge_expired_order_forms() -> None:

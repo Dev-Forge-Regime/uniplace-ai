@@ -370,6 +370,71 @@ class OrderFormRetriesTest(unittest.TestCase):
             self.assertEqual(self.order_status().json()["status"], "ready")
             events.assert_called_once()
 
+    def test_incomplete_restore_never_reissues_a_completed_order_form(self):
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            created = self.submit_order(json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            paths = order_form_requests._paths_for("test-admin", self.payload["slots"]["requestId"])
+            paths.lock.unlink()
+            self.assertEqual(self.order_status().json()["status"], "ready")
+
+            for missing in ((paths.workbook,), (paths.receipt,), (paths.workbook, paths.receipt)):
+                with self.subTest(missing=missing):
+                    contents = {file: file.read_bytes() for file in missing}
+                    for file in missing:
+                        file.unlink()
+                    self.assertEqual(self.order_status().json(), {"status": "unavailable"})
+                    unavailable = self.submit_order(json=self.payload)
+                    self.assertEqual(unavailable.status_code, 503, unavailable.text)
+                    self.assertEqual(unavailable.json()["error"]["code"], "FILE_AI_503")
+                    self.assertEqual(unavailable.headers["cache-control"], "no-store")
+                    for file, content in contents.items():
+                        self.assertFalse(file.exists())
+                        file.write_bytes(content)
+                    self.assertEqual(self.submit_order(json=self.payload).json(), created.json())
+            events.assert_called_once()
+
+    def test_invalid_expiration_blocks_access_until_the_original_metadata_returns(self):
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            created = self.submit_order(json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            file_name = created.json()["metadata"]["file_name"]
+            download_path = f"{self.path}/downloads/{file_name}"
+            marker = self.output / ".expirations" / file_name
+            deadline = marker.read_bytes()
+            workbook = (self.output / file_name).read_bytes()
+            headers = {"X-Internal-Token": "synthetic-download-token"}
+            for invalid in (b"NaN", b"inf", b"invalid", b"\xff"):
+                with self.subTest(invalid=invalid):
+                    marker.write_bytes(invalid)
+                    for response in (self.order_status(), self.submit_order(json=self.payload),
+                                     self.client.get(download_path, headers=headers)):
+                        self.assertEqual(response.status_code, 503, response.text)
+                        self.assertEqual(response.headers["cache-control"], "no-store")
+            marker.write_bytes(deadline)
+            self.assertEqual(self.order_status().json()["status"], "ready")
+            self.assertEqual(self.submit_order(json=self.payload).json(), created.json())
+            self.assertEqual(self.client.get(download_path, headers=headers).content, workbook)
+            events.assert_called_once()
+
+    def test_unreadable_receipt_cannot_be_replaced_by_a_retry(self):
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            created = self.submit_order(json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            paths = order_form_requests._paths_for("test-admin", self.payload["slots"]["requestId"])
+            saved = paths.receipt.read_text(encoding="utf-8")
+            invalid = json.loads(saved)
+            invalid["metadata"]["file_name"] = "purchase_order_unrelated.xlsx"
+            for corruption in ("{", "[]", '{"fingerprint":"invalid"}', json.dumps(invalid)):
+                with self.subTest(corruption=corruption):
+                    paths.receipt.write_text(corruption, encoding="utf-8")
+                    self.assertEqual(self.order_status().status_code, 503)
+                    self.assertEqual(self.submit_order(json=self.payload).status_code, 503)
+                    self.assertEqual(paths.receipt.read_text(encoding="utf-8"), corruption)
+            paths.receipt.write_text(saved, encoding="utf-8")
+            self.assertEqual(self.submit_order(json=self.payload).json(), created.json())
+            events.assert_called_once()
+
     def test_concurrent_retries_return_one_download_and_send_one_event(self):
         with (
             patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,

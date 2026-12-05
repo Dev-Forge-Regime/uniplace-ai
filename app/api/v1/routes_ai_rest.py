@@ -23,7 +23,7 @@ from app.api.v1.contract import CONTRACT_VERSION, INTENT_CONTRACT
 from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
-from app.services.document.order_form_retention import order_form_expired
+from app.services.document.order_form_retention import OrderFormRetentionUnavailable, order_form_expired
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
 from app.services.rag.index_pipeline import get_rag_status
@@ -282,7 +282,7 @@ def payment_order_form(
 ) -> AiResponse | JSONResponse:
     from app.services.document.order_form_generator import OrderFormTemplateInvalid
     from app.services.document.order_form_requests import (
-        OrderFormExpired, OrderFormRequestConflict, OrderFormRequestInvalid, generate_order_form,
+        OrderFormExpired, OrderFormFileUnavailable, OrderFormRequestConflict, OrderFormRequestInvalid, generate_order_form,
     )
     parsed = _parse_owned_request(payload, "PAYMENT_ORDER_FORM_CREATE", x_internal_token, x_order_owner)
     if isinstance(parsed, JSONResponse):
@@ -297,6 +297,10 @@ def payment_order_form(
         return response
     except OrderFormRequestInvalid as exc:
         return error_response(400, "AI_ORDER_REQUEST_INVALID", str(exc), {})
+    except (OrderFormFileUnavailable, OrderFormRetentionUnavailable):
+        response = error_response(503, "FILE_AI_503", "The stored order form is unavailable.", {})
+        response.headers["Cache-Control"] = "no-store"
+        return response
     except OrderFormTemplateInvalid as exc:
         return error_response(503, "FILE_AI_503", str(exc), {})
     return AiResponse(answer=answer, confidence=0.85, metadata=metadata)
@@ -336,7 +340,7 @@ def payment_order_form_status(
     request_id: str, x_internal_token: str | None = Header(default=None),
     x_order_owner: str | None = Header(default=None),
 ) -> JSONResponse:
-    from app.services.document.order_form_requests import OrderFormRequestInvalid, get_order_form_status
+    from app.services.document.order_form_requests import OrderFormFileUnavailable, OrderFormRequestInvalid, get_order_form_status
 
     _require_internal_token(x_internal_token, "Internal document access is unavailable")
     headers = {"Cache-Control": "no-store"}
@@ -345,11 +349,17 @@ def payment_order_form_status(
         status = get_order_form_status(owner, request_id)
     except OrderFormRequestInvalid as exc:
         raise HTTPException(400, str(exc), headers=headers) from exc
+    except (OrderFormFileUnavailable, OrderFormRetentionUnavailable):
+        raise HTTPException(503, "The order form status could not be verified.", headers=headers) from None
     return JSONResponse(status, headers=headers)
 
 
 def _require_active_order_form(form: Path) -> None:
-    if order_form_expired(form):
+    try:
+        expired = order_form_expired(form)
+    except OrderFormRetentionUnavailable:
+        raise HTTPException(503, "The order form expiration could not be verified.", headers={"Cache-Control": "no-store"}) from None
+    if expired:
         raise HTTPException(410, "The order form has expired.", headers={"Cache-Control": "no-store"})
 
 

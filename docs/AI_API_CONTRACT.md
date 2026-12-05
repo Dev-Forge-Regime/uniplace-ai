@@ -217,6 +217,13 @@ The lookup is scoped to the generating account and does not write files, submit 
 | `missing`, `retryable` | Retry with the same request ID and inputs. |
 | `expired`, `unavailable` | Ask the administrator to create a new form. |
 
+Replaying a completed request whose workbook is missing returns `503 FILE_AI_503`.
+The same response applies when a workbook or its expiration record has been restored without the
+request receipt. Restoring both the workbook and the receipt allows reuse of the original response.
+An unreadable or invalid receipt returns `503` for both status checks and creation retries.
+If the stored expiration is invalid or unreadable, creation retries, status checks, and downloads
+return `503` until the original expiration record can be read again.
+
 FastAPI stores the receipt and workbook under `PAYMENT_ORDER_OUTPUT_DIR`. Retry coverage lasts as long as
 that directory preserves both files. A receipt is recorded before sending the optional action event, which
 carries a stable `action_id`. An interrupted event leaves the workbook downloadable and the event state

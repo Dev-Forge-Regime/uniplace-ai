@@ -18,7 +18,7 @@ from app.services.document.order_form_generator import (
     create_order_form_from_suggestion,
     validate_order_amounts,
 )
-from app.services.document.order_form_retention import order_form_expired
+from app.services.document.order_form_retention import order_form_retention_state
 
 
 class OrderFormRequestConflict(Exception):
@@ -26,6 +26,10 @@ class OrderFormRequestConflict(Exception):
 
 
 class OrderFormExpired(Exception):
+    pass
+
+
+class OrderFormFileUnavailable(Exception):
     pass
 
 
@@ -49,14 +53,19 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         receipt = _read_receipt(paths.receipt)
         new_request = receipt is None
+        if receipt is not None and receipt["fingerprint"] != fingerprint:
+            raise OrderFormRequestConflict
+        retention = order_form_retention_state(paths.workbook)
+        if retention == "expired":
+            raise OrderFormExpired
         if receipt is not None:
-            if receipt["fingerprint"] != fingerprint:
-                raise OrderFormRequestConflict
-            if order_form_expired(paths.workbook):
-                raise OrderFormExpired
             if "answer" in receipt:
+                if not paths.workbook.is_file():
+                    raise OrderFormFileUnavailable
                 return receipt["answer"], receipt["metadata"]
         else:
+            if retention == "active" or paths.workbook.is_file():
+                raise OrderFormFileUnavailable
             _validate_approval(req)
             receipt = {"fingerprint": fingerprint}
             _save_receipt(paths.receipt, receipt)
@@ -101,7 +110,7 @@ def get_order_form_status(owner: str, request_id: str) -> dict:
     try:
         lock = paths.lock.open("rb")
     except FileNotFoundError:
-        return {"status": "missing"}
+        return _read_order_form_status(paths, processing=False)
 
     with lock:
         try:
@@ -110,16 +119,25 @@ def get_order_form_status(owner: str, request_id: str) -> dict:
             processing = True
         else:
             processing = False
-        receipt = _read_receipt(paths.receipt)
-        if order_form_expired(paths.workbook):
-            return {"status": "expired"}
-        if receipt is not None and "answer" in receipt:
-            if not paths.workbook.is_file():
-                return {"status": "unavailable"}
-            return {"status": "ready", "answer": receipt["answer"], "metadata": receipt["metadata"]}
-        if processing:
-            return {"status": "processing"}
-        return {"status": "missing" if receipt is None else "retryable"}
+        return _read_order_form_status(paths, processing=processing)
+
+
+def _read_order_form_status(paths: _OrderFormPaths, *, processing: bool) -> dict:
+    receipt = _read_receipt(paths.receipt)
+    retention = order_form_retention_state(paths.workbook)
+    if retention == "expired":
+        return {"status": "expired"}
+    if receipt is not None and "answer" in receipt:
+        if not paths.workbook.is_file():
+            return {"status": "unavailable"}
+        return {"status": "ready", "answer": receipt["answer"], "metadata": receipt["metadata"]}
+    if processing:
+        return {"status": "processing"}
+    if receipt is not None:
+        return {"status": "retryable"}
+    if retention == "active" or paths.workbook.is_file():
+        return {"status": "unavailable"}
+    return {"status": "missing"}
 
 
 def _paths_for(owner: str | None, request_id: object) -> _OrderFormPaths:
@@ -138,9 +156,20 @@ def _paths_for(owner: str | None, request_id: object) -> _OrderFormPaths:
 
 def _read_receipt(path: Path) -> dict | None:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        receipt = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise OrderFormFileUnavailable from exc
+    fingerprint = receipt.get("fingerprint") if isinstance(receipt, dict) else None
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise OrderFormFileUnavailable
+    if "answer" in receipt:
+        metadata = receipt.get("metadata")
+        if (not isinstance(receipt["answer"], str) or not isinstance(metadata, dict)
+                or metadata.get("file_name") != f"purchase_order_{path.stem}.xlsx"):
+            raise OrderFormFileUnavailable
+    return receipt
 
 
 def _digest(value: object) -> str:
