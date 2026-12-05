@@ -3,12 +3,35 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 from app.config.settings import settings
 from app.integrations import milvus_client
 from app.services.rag import index_pipeline
+from app.services.rag.reindex_daemon import run_scheduled_reindex
+
+
+class RagReindexScheduleTest(unittest.TestCase):
+    def test_scheduler_waits_before_the_first_run_and_stops_on_shutdown(self):
+        lifecycle = Mock()
+        lifecycle.wait.side_effect = [False, True]
+        lifecycle.reindex.return_value = {"status": "ok"}
+        with (
+            patch.multiple(settings, rag_auto_reindex_enabled=True, rag_reindex_interval_seconds=30),
+            patch("app.services.rag.reindex_daemon.trigger_reindex", lifecycle.reindex),
+        ):
+            run_scheduled_reindex(lifecycle)
+        self.assertEqual(lifecycle.mock_calls, [call.wait(30), call.reindex(force=False), call.wait(30)])
+
+    def test_disabled_scheduler_does_not_wait_or_reindex(self):
+        lifecycle = Mock()
+        with (
+            patch.object(settings, "rag_auto_reindex_enabled", False),
+            patch("app.services.rag.reindex_daemon.trigger_reindex", lifecycle.reindex),
+        ):
+            run_scheduled_reindex(lifecycle)
+        self.assertEqual(lifecycle.mock_calls, [])
 
 
 class RagReindexTest(unittest.TestCase):

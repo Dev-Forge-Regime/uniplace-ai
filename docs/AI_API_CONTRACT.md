@@ -264,6 +264,8 @@ Set `AI_ADMIN_API_KEY` on FastAPI to enable RAG status and manual reindexing. Se
 Missing or invalid keys return HTTP 401 when a key is configured. If the service has no configured key,
 these operations return HTTP 503. POST accepts the existing `force` query parameter. In each FastAPI
 process, startup, scheduled indexing, and manual requests share the same reindex lock.
+After startup indexing, the scheduler waits for `RAG_REINDEX_INTERVAL_SECONDS` before its first
+scheduled run when `RAG_AUTO_REINDEX_ENABLED` is enabled. Shutdown interrupts that wait.
 
 Incremental indexing synchronizes Milvus with the policy corpus in `RAG_SOURCE_DIR`. Each chunk has a
 stable ID based on its relative file path and position. A successful reindex replaces amended chunks
