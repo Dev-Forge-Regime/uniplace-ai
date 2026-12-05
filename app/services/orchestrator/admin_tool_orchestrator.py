@@ -752,6 +752,38 @@ def _call_with_fallback(endpoint, provider: str, start_model: str, kwargs: dict)
 
 # ── 메인 함수 ─────────────────────────────────────────────────────────────────
 
+_TOUR_REFERENCE = re.compile(r"(?:투어|방문)\s*예약\s*(?:번호\s*[:#]?\s*|#\s*)([0-9]{1,10})(?![0-9])")
+_TOUR_STATUS = {"requested": "신청됨", "confirmed": "확정", "ended": "완료", "cancelled": "취소됨"}
+
+
+def _lookup_tour(tour_id: int, admin_id: str) -> AiResponse:
+    if not 1 <= tour_id <= 2_147_483_647:
+        return AiResponse(answer="방문 예약 번호를 확인해 주세요.", confidence=1.0)
+    result = execute_tool("query_database_admin", {
+        "sql": (
+            "SELECT tour_id, tour_st, "
+            "DATE_FORMAT(tour_start_at, '%Y-%m-%d %H:%i') AS visit_start, "
+            "DATE_FORMAT(tour_end_at, '%Y-%m-%d %H:%i') AS visit_end "
+            f"FROM room_reservation WHERE tour_id = {tour_id} LIMIT 1"
+        ),
+        "description": "관리자 방문 예약 번호 조회",
+    }, user_id=admin_id)
+    if not result.get("success"):
+        return AiResponse(answer="방문 예약 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", confidence=0.0)
+    rows = result.get("data") or []
+    if not rows or rows[0].get("tour_id") != tour_id:
+        return AiResponse(answer=f"방문 예약 #{tour_id}을 찾을 수 없습니다.", confidence=1.0)
+    tour = rows[0]
+    status = _TOUR_STATUS.get(tour.get("tour_st"), "확인 필요")
+    return AiResponse(
+        answer=(f"방문 예약 #{tour_id} · {status}\n"
+                f"방문 시간 {tour['visit_start']} ~ {tour['visit_end']} (한국시간)"),
+        confidence=1.0,
+        metadata={"buttons": [{
+            "label": "방문 예약 열기", "url": f"/admin/reservations/tours?tourId={tour_id}", "icon": "📅",
+        }]},
+    )
+
 def run_admin_tool_orchestrator(req: AiRequest) -> AiResponse:
     """어드민 챗봇 단일 진입점."""
     prompt = (req.prompt or "").strip()
@@ -762,6 +794,9 @@ def run_admin_tool_orchestrator(req: AiRequest) -> AiResponse:
     provider = (settings.llm_provider or "groq").lower()
 
     try:
+        tour_reference = _TOUR_REFERENCE.search(prompt)
+        if tour_reference:
+            return _lookup_tour(int(tour_reference[1]), admin_id)
         slots = req.slots or {}
         with chat_model_session() as session:
             response = _run_admin(prompt, req.get_history(), admin_id, provider, slots=slots, req=req)
