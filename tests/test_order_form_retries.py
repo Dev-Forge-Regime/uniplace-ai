@@ -456,7 +456,11 @@ class OrderFormRetriesTest(unittest.TestCase):
             first, second = first.result(), second.result()
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
-        self.assertEqual(first.json(), second.json())
+        replayed = first.json()
+        simultaneous = second.json()
+        for response in (replayed, simultaneous):
+            self.assertIn(response["metadata"].pop("event_status")["status"], ("sent", "unconfirmed"))
+        self.assertEqual(replayed, simultaneous)
         events.assert_called_once()
         metadata = first.json()["metadata"]
         self.assertEqual(metadata["request_id"], "a" * 32)
@@ -472,6 +476,42 @@ class OrderFormRetriesTest(unittest.TestCase):
         self.assertEqual(rejected.status_code, 409)
         self.assertEqual(rejected.json()["error"]["code"], "AI_ORDER_409")
         self.assertEqual(len(list(self.output.glob("*.xlsx"))), 1)
+
+    def test_replay_can_download_while_the_creation_event_is_still_sending(self):
+        started, release = Event(), Event()
+
+        def slow_event(*_args):
+            started.set()
+            if not release.wait(6):
+                raise RuntimeError("The fixture did not release the event")
+            return {"status": "sent"}
+
+        with (
+            patch.object(order_form_requests, "publish_action_event", side_effect=slow_event) as events,
+            ThreadPoolExecutor(max_workers=2) as workers,
+        ):
+            first = workers.submit(self.submit_order, json=self.payload)
+            try:
+                self.assertTrue(started.wait(5))
+                retry = workers.submit(self.submit_order, json=self.payload).result(timeout=3)
+                self.assertEqual(retry.status_code, 200, retry.text)
+                pending = retry.json()["metadata"]
+                self.assertEqual(pending["event_status"], {"status": "unconfirmed"})
+                self.assertEqual(self.order_status().json()["status"], "ready")
+                file_response = self.client.get(f"{self.path}/downloads/{pending['file_name']}", headers={
+                    "X-Internal-Token": "synthetic-download-token",
+                })
+                self.assertEqual(file_response.status_code, 200)
+                self.assertEqual(file_response.content, (self.output / pending["file_name"]).read_bytes())
+                self.assertFalse(first.done())
+            finally:
+                release.set()
+            submitted = first.result(timeout=5)
+            self.assertEqual(submitted.status_code, 200, submitted.text)
+            self.assertEqual(submitted.json()["metadata"]["event_status"], {"status": "sent"})
+            self.assertEqual(self.submit_order(json=self.payload).json(), submitted.json())
+            self.assertEqual(len(list(self.output.glob("*.xlsx"))), 1)
+            events.assert_called_once()
 
     def test_reuses_workbook_when_event_result_was_interrupted(self):
         with patch.object(order_form_requests, "publish_action_event", side_effect=RuntimeError) as events:

@@ -80,14 +80,15 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
             return answer, metadata
         metadata.update({"request_id": request_id, "event_status": {"status": "unconfirmed"}})
         receipt.update({"answer": answer, "metadata": metadata})
-        # Persist the download before attempting the optional webhook. A lost acknowledgement
-        # leaves the event unconfirmed and a retry can still download the original file.
+        # The completed receipt reserves event delivery for this caller and makes the file available.
         _save_receipt(paths.receipt, receipt)
-        metadata["event_status"] = publish_action_event(
-            "payment_order_form_created", {"user_id": req.user_id, "action_id": paths.action_id, **metadata},
-        )
-        _save_receipt(paths.receipt, receipt)
-        return answer, metadata
+
+    # The webhook may be slow. Retries can return the committed receipt while it is in flight.
+    metadata["event_status"] = publish_action_event(
+        "payment_order_form_created", {"user_id": req.user_id, "action_id": paths.action_id, **metadata},
+    )
+    _save_receipt(paths.receipt, receipt)
+    return answer, metadata
 
 
 def _validate_approval(req: AiRequest) -> None:
