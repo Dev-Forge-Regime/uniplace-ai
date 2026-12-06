@@ -412,6 +412,34 @@ returns 413, and empty input or invalid synthesis parameters return 422. Each wo
 runs one recognition and one synthesis at a time. A busy engine returns 503 with
 `Retry-After: 1`. Temporary audio files are cleaned up when processing succeeds or fails.
 
+### Facility inspection comparison
+
+`POST /api/v1/ai/inspections/image-compare` accepts `after_image_b64`, `space_type`, and
+`space_id`. Provide `before_image_b64` for a comparison or omit it for the first inspection.
+Each photo is limited to 10 MiB of decoded bytes and 20 million pixels. The JSON body is limited
+to the combined Base64 size of two maximum-size photos plus 4 KiB for the other fields.
+JPEG, PNG, GIF, and WebP are supported. Animated photos use their first frame.
+
+The existing success fields describe a first inspection, a comparison below the 1% threshold,
+or a completed model analysis. The change percentage uses the full decoded images, and the
+annotated PNG is scaled to at most 2,048 pixels on its longest edge. First inspections and
+comparisons below the threshold complete without the model. Model requests, including an alternate
+key on rate limit, share a 20-second deadline.
+
+Errors contain `detail.code` and `detail.message`.
+
+| HTTP | Code |
+|---|---|
+| 400 | `INSPECTION_REQUEST_INVALID`, `INSPECTION_AFTER_INVALID`, `INSPECTION_BEFORE_INVALID` |
+| 413 | `INSPECTION_REQUEST_TOO_LARGE`, `INSPECTION_AFTER_TOO_LARGE`, `INSPECTION_BEFORE_TOO_LARGE` |
+| 503 | `INSPECTION_ANALYSIS_UNAVAILABLE` |
+
+`BEFORE` errors identify a problem with the previous photo after the current photo has been
+validated. A busy worker, missing key, provider failure, invalid model response, or deadline returns 503.
+Each worker handles up to two inspection comparisons at a time.
+Run `python -m unittest discover -s tests -p 'test_inspection_images.py'` to exercise these outcomes
+with synthetic photos and provider responses.
+
 ### Contract verification
 
 With JDK 21 and the Python dependencies from `requirements.txt`, run this from the AI repository:
