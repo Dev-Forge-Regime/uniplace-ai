@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -9,6 +10,7 @@ from app.services.rag.policy_access import can_read_policy_file
 
 
 POLICY_SOURCE_SUFFIXES = {".md", ".txt", ".json", ".jsonl"}
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -38,25 +40,30 @@ class PolicyLookup:
         )
 
 
-def read_policy_file(relative: Path, root: Path) -> list[PolicyExcerpt]:
+def read_policy_file(relative: Path, root: Path) -> PolicyLookup:
     path = root / relative
     suffix = path.suffix.lower()
     if relative.is_absolute() or suffix not in POLICY_SOURCE_SUFFIXES or not can_read_policy_file(path, root):
-        return []
+        return PolicyLookup([])
     try:
         if not path.is_file() or path.resolve() == Path(settings.rag_manifest_path).resolve():
-            return []
+            return PolicyLookup([])
         raw = path.read_bytes()
         content = raw.decode("utf-8")
         rows = [{"text": content}] if suffix in {".txt", ".md"} else structured_policy_rows(content, suffix)
-    except (OSError, RuntimeError, ValueError):
-        return []
+    except FileNotFoundError:
+        return PolicyLookup([])
+    except OSError as exc:
+        logger.warning("Policy source read failed type=%s", type(exc).__name__)
+        return PolicyLookup([], source_unavailable=True)
+    except (RuntimeError, ValueError):
+        return PolicyLookup([])
     revision = hashlib.sha256(raw).hexdigest()
-    return [
+    return PolicyLookup([
         PolicyExcerpt(text=text, path=relative.as_posix(), title=str(row.get("title") or path.stem),
                       version=str(row.get("version") or revision[:12]), revision=revision, entry=entry)
         for entry, row in enumerate(rows) if (text := policy_row_text(row))
-    ]
+    ])
 
 
 def structured_policy_rows(content: str, suffix: str) -> list[Any]:

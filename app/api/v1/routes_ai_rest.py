@@ -156,10 +156,14 @@ class PolicySourceRequest(BaseModel):
 @router.post("/policies/source", response_model=AiResponse, responses={
     404: {"description": "The source is unavailable to the caller"},
     409: {"description": "The source has been revised"},
+    503: {"description": "An authorized source could not be read"},
 })
 def policy_source(request: PolicySourceRequest, response: Response) -> AiResponse:
     reference = request.slots
-    excerpts = read_policy_file(Path(reference.path), Path(settings.rag_source_dir))
+    result = read_policy_file(Path(reference.path), Path(settings.rag_source_dir))
+    if result.source_unavailable:
+        raise HTTPException(503, "Policy source temporarily unavailable", headers={"Cache-Control": "no-store"})
+    excerpts = result.excerpts
     if not excerpts:
         raise HTTPException(404, "Policy source unavailable", headers={"Cache-Control": "no-store"})
     if excerpts[0].revision != reference.revision:

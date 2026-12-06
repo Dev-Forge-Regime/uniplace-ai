@@ -83,7 +83,7 @@ def _lookup_policy_vectors(query: str, deadline: float) -> PolicyLookup:
             consistency_level="Strong",
             timeout=_remaining(deadline),
         )
-    return PolicyLookup(_extract_policy_excerpts(results, threshold=settings.similarity_threshold))
+    return _extract_policy_excerpts(results, threshold=settings.similarity_threshold)
 
 
 def _remaining(deadline: float) -> float:
@@ -171,17 +171,17 @@ def _embed_with_watsonx(text: str) -> list[float]:
     return []
 
 
-def _extract_policy_excerpts(results: Any, threshold: float) -> list[PolicyExcerpt]:
+def _extract_policy_excerpts(results: Any, threshold: float) -> PolicyLookup:
     if not isinstance(results, list) or not results:
-        return []
+        return PolicyLookup([])
 
     first = results[0] if isinstance(results[0], list) else results
     if not isinstance(first, list):
-        return []
+        return PolicyLookup([])
 
     docs: dict[tuple[Path, int], PolicyExcerpt] = {}
     root = Path(settings.rag_source_dir)
-    sources: dict[Path, list[PolicyExcerpt]] = {}
+    sources: dict[Path, PolicyLookup] = {}
     for hit in first:
         if not isinstance(hit, dict):
             continue
@@ -196,7 +196,7 @@ def _extract_policy_excerpts(results: Any, threshold: float) -> list[PolicyExcer
         relative = Path(row["policy_path"])
         if relative not in sources:
             sources[relative] = read_policy_file(relative, root)
-        excerpts = sources[relative]
+        excerpts = sources[relative].excerpts
         if not excerpts or row.get("policy_revision") != excerpts[0].revision:
             continue
         if relative.suffix.lower() in {".txt", ".md"}:
@@ -206,7 +206,9 @@ def _extract_policy_excerpts(results: Any, threshold: float) -> list[PolicyExcer
                             == (row.get("text"), row.get("title"), row.get("version"))), None)
         if excerpt is not None:
             docs.setdefault((relative, excerpt.entry), excerpt)
-    return list(docs.values())
+    return PolicyLookup(list(docs.values()), source_unavailable=any(
+        source.source_unavailable for source in sources.values()
+    ))
 
 
 def _to_float(value: object) -> float | None:

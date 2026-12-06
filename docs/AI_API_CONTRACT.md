@@ -325,7 +325,10 @@ before returning a vector hit, so moving or editing a file takes effect for acce
 catches up. For structured documents it resolves each hit to its original JSON or JSONL entry.
 Reindex existing rows to add audience and revision metadata. If vector search finds fewer than three
 relevant sources, keyword search supplements them from authorized Markdown, text, JSON and JSONL files.
-It skips unreadable or malformed files and the indexing manifest.
+Unreadable authorized files set `policy_source_unavailable` in search metadata. Search still returns
+other matching sources, or reports a temporary outage when no evidence is available. Opening an
+authorized source that cannot be read returns HTTP 503. Missing and unauthorized sources return
+HTTP 404. Search skips malformed files and the indexing manifest.
 Deploy these search changes to every instance that reads the collection before adding restricted documents.
 
 Run `python -m unittest discover -s tests -p 'test_rag_policy_access.py'` to verify policy access. Set
