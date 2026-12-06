@@ -30,9 +30,14 @@ pipeline {
             steps {
                 dir("${SERVICE_DIR}") {
                     sh '''
-                        python3 -m pip install --upgrade pip
-                        pip3 install fastapi==0.116.1 uvicorn[standard]==0.35.0 pydantic==2.11.7 pydantic-settings==2.10.1 httpx==0.28.1
-                        python3 -m unittest discover -s tests -p "test_ai_rest_smoke.py" -v
+                        set -eu
+                        python3.11 -m venv .venv
+                        .venv/bin/python -m pip install -r requirements.txt
+                        .venv/bin/python -m pip check
+                        for mode in true false; do
+                            LEGACY_EXECUTE_ENABLED="$mode" RAG_MANIFEST_PATH="$PWD/.venv/rag-manifest-$mode.json" \
+                                .venv/bin/python -m unittest discover -s tests -v
+                        done
                     '''
                 }
             }
