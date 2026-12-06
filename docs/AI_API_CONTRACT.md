@@ -223,6 +223,9 @@ The lookup is scoped to the generating account and does not write files, submit 
 | `unavailable` | Keep the original request and check again after storage is restored. |
 
 Replaying a completed request whose workbook is missing returns `503 FILE_AI_503`.
+An active expiration record also protects a missing workbook when its request receipt is still
+pending. Status returns `unavailable` and creation returns `503` until the original workbook is
+restored. The same request can then finish saving its receipt with the existing file.
 Downloading a missing workbook with a stored request receipt or retention record also returns
 `503`. Unknown filenames return `404`, and expired workbooks return `410`.
 The same response applies when a workbook or its expiration record has been restored without the
