@@ -135,6 +135,39 @@ class PolicyAccessTest(unittest.TestCase):
         self.assertEqual(partial["metadata"]["policy_status"], "source_found")
         self.assertTrue(partial["metadata"]["policy_source_unavailable"])
 
+    def test_unreadable_policy_degrades_search_and_source_only_for_authorized_callers(self):
+        role = self.authorized("tenant")
+        reference = next(source for source in self.search_reply(role)["metadata"]["policy_sources"]
+                         if source["path"] == "tenant/residents.txt")
+        policy = self.source / reference["path"]
+        read_bytes = Path.read_bytes
+
+        def read_with_offline_source(path):
+            if path == policy:
+                raise PermissionError("synthetic policy volume")
+            return read_bytes(path)
+
+        def open_source(headers):
+            return self.client.post("/api/v1/ai/policies/source", headers=list(headers), json={"slots": reference})
+
+        with patch.object(Path, "read_bytes", read_with_offline_source):
+            unavailable = self.search_reply(role, prompt="입주자")
+            self.assertEqual(unavailable["answer"], POLICY_SEARCH_UNAVAILABLE)
+            self.assertTrue(unavailable["metadata"]["policy_source_unavailable"])
+            self.assertEqual(self.search_reply(prompt="입주자")["metadata"]["policy_status"], "no_evidence")
+            still_available = self.search_reply(role)
+            self.assert_visible(still_available["answer"])
+            self.assertEqual(still_available["metadata"]["policy_status"], "source_found")
+            self.assertTrue(still_available["metadata"]["policy_source_unavailable"])
+            source = open_source(role)
+            self.assertEqual(source.status_code, 503)
+            self.assertEqual(source.headers["cache-control"], "no-store")
+            self.assertEqual(open_source([]).status_code, 404)
+
+        restored = open_source(role)
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.json()["answer"], self.tenant)
+
     def test_source_view_rechecks_role_and_requires_the_original_revision(self):
         policy = self.source / "tenant" / "entries.json"
         rows = [
@@ -195,7 +228,7 @@ class PolicyAccessTest(unittest.TestCase):
         from app.services.rag.policy_document import read_policy_file
 
         indexed = read_policy_file(Path("public.txt"), self.source)
-        with patch("app.services.rag.policy_search.search_policy_vectors", return_value=PolicyLookup(indexed)):
+        with patch("app.services.rag.policy_search.search_policy_vectors", return_value=indexed):
             guest = self.search_reply()
             tenant = self.search_reply(self.authorized("tenant"))
         self.assert_visible(guest["answer"])
@@ -269,6 +302,19 @@ class PolicyAccessTest(unittest.TestCase):
         self.assertNotIn("이전 인덱스", self.search(self.authorized("admin")))
         sources = self.search_reply(self.authorized("admin"))["metadata"]["policy_sources"]
         self.assertEqual({source["path"] for source in sources}, {"public.txt", "tenant/residents.txt", "admin/operations.txt"})
+
+        read_bytes = Path.read_bytes
+
+        def read_with_offline_admin_file(path):
+            if path == self.source / "admin/operations.txt":
+                raise PermissionError
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", read_with_offline_admin_file):
+            administrator = self.search_reply(self.authorized("admin"))
+            self.assert_visible(administrator["answer"], tenant=True)
+            self.assertTrue(administrator["metadata"]["policy_source_unavailable"])
+            self.assertNotIn("policy_source_unavailable", self.search_reply(self.authorized("tenant"))["metadata"])
 
         (self.source / "public.txt").rename(self.source / "admin/reclassified.txt")
         (self.source / "tenant/residents.txt").write_text("정책검증 개정된 입주 안내", encoding="utf-8")

@@ -75,7 +75,7 @@ def retrieve_policy(query: str) -> PolicyLookup:
     excerpts = _relevant_excerpts(vector.excerpts, terms)
     remaining = _MAX_POLICY_SOURCES - len(excerpts)
     if not remaining:
-        return PolicyLookup(excerpts, vector.vector_error)
+        return PolicyLookup(excerpts, vector.vector_error, vector.source_unavailable)
 
     indexed_entries = {(excerpt.path, excerpt.entry) for excerpt in excerpts}
     indexed_revisions = {excerpt.path: excerpt.revision for excerpt in excerpts}
@@ -87,7 +87,7 @@ def retrieve_policy(query: str) -> PolicyLookup:
         and indexed_revisions.get(excerpt.path, excerpt.revision) == excerpt.revision
     ]
     excerpts.extend(_relevant_excerpts(candidates, terms)[:remaining])
-    return PolicyLookup(excerpts, vector.vector_error, fallback.source_unavailable)
+    return PolicyLookup(excerpts, vector.vector_error, vector.source_unavailable or fallback.source_unavailable)
 
 
 def policy_metadata(lookup: PolicyLookup) -> dict:
@@ -175,6 +175,11 @@ def _policy_files(root: Path, excluded: set[str]) -> PolicyLookup:
             ]
         paths.extend(relative / name for name in files)
 
-    excerpts = [excerpt for path in sorted(paths) if path.as_posix() not in excluded
-                for excerpt in read_policy_file(path, root)]
+    excerpts = []
+    for path in sorted(paths):
+        if path.as_posix() in excluded:
+            continue
+        result = read_policy_file(path, root)
+        excerpts.extend(result.excerpts)
+        source_unavailable |= result.source_unavailable
     return PolicyLookup(excerpts, source_unavailable=source_unavailable)
