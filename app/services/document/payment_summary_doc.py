@@ -33,12 +33,8 @@ def make_payment_summary(req: AiRequest, *, enrich_from_excel: bool = True) -> t
         _enrich_slots_from_excel(req)
     if req.intent == "PAYMENT_STATUS_SUMMARY":
         answer, payload = _build_payment_status_summary(req)
-        draft_path = write_document_draft("payment_status_summary", payload=payload, user_id=req.user_id)
         event_summary = {key: payload[key] for key in ("billing_month", "payment_status", "charge_status", "due_text")}
-        event = publish_action_event(
-            "payment_status_summary_created",
-            {"user_id": req.user_id, "draft_path": draft_path, "summary": event_summary},
-        )
+        draft_path, event = _record_payment_draft("payment_status_summary", req.user_id, payload, event_summary)
         return answer, {
             "draft_path": draft_path, "draft_type": "payment_status_summary", "event_status": event,
             "payment_status_summary": payload,
@@ -71,11 +67,7 @@ def make_payment_summary(req: AiRequest, *, enrich_from_excel: bool = True) -> t
         logger.warning("Payment summary export failed type=%s", type(exc).__name__)
         xlsx_fname = None
 
-    draft_path = write_document_draft("payment_summary_document", payload=payload, user_id=req.user_id)
-    event = publish_action_event(
-        "payment_summary_document_created",
-        {"user_id": req.user_id, "draft_path": draft_path, "summary": payload},
-    )
+    draft_path, event = _record_payment_draft("payment_summary_document", req.user_id, payload, payload)
     heading = "결제 요약서가 준비되었습니다." if payload.get("download_url") else "결제 내역 요약입니다."
     return f"{heading}\n{answer}", {
         "draft_path": draft_path,
@@ -87,6 +79,19 @@ def make_payment_summary(req: AiRequest, *, enrich_from_excel: bool = True) -> t
         "payment_amounts": payload["payment_amounts"],
         "payment_source": payload["payment_source"],
     }
+
+
+def _record_payment_draft(
+    kind: str, user_id: str | None, payload: dict, event_summary: dict,
+) -> tuple[str | None, dict]:
+    try:
+        draft_path = write_document_draft(kind, payload=payload, user_id=user_id)
+    except OSError as exc:
+        logger.warning("Payment summary draft could not be saved type=%s", type(exc).__name__)
+        return None, {"status": "skipped", "reason": "draft_unavailable"}
+    return draft_path, publish_action_event(
+        f"{kind}_created", {"user_id": user_id, "draft_path": draft_path, "summary": event_summary},
+    )
 
 
 def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path:

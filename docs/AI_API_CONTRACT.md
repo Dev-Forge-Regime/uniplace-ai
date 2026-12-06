@@ -263,6 +263,9 @@ from private file records in batches. FastAPI removes expired order workbooks on
 keeps the expiration markers and request receipts on the order-form volume. Retrying an expired order
 request returns HTTP 410. An explicit new request with a fresh `requestId` generates a new workbook.
 New payment summary and payment status JSON drafts also record their own expiration at creation.
+If draft storage is unavailable, the answer and any successfully uploaded workbook are still
+returned. In that case, `metadata.draft_path` is `null` and the draft notification is skipped
+with `metadata.event_status.reason` set to `draft_unavailable`.
 An hourly FastAPI sweep removes expired drafts. Earlier drafts without an expiration and order
 suggestion drafts keep their existing retention behavior.
 
