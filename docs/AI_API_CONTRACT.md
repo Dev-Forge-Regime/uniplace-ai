@@ -368,6 +368,11 @@ prompt. The caller's verified role still determines which policies can appear in
 format. When the date is absent, it checks today and the next six days. Spring uses the same
 availability rules as the public reservation form. The result retains `date`, `start_time`,
 `end_time`, and `available`. Chat uses the rows marked available when offering times.
+The chat reservation action sets `tour_prefill_verified` and includes the verified tool response's
+`building_id` and `room_id` in `tour_reserve` metadata. It includes `date`, `start_at`, and `end_at`
+when an explicitly requested Seoul date and time match one available slot. When the flag is true,
+the browser uses those fields for prefill. The existing `/reservations/tour/create` button can open the
+same room even when the room or building falls outside the first listing page.
 
 Policy search waits up to `RAG_VECTOR_TIMEOUT_SECONDS` for query embedding and Milvus together. The
 default is three seconds. Each process runs up to `RAG_VECTOR_CONCURRENCY` vector searches, four by

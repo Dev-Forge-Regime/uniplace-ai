@@ -1343,7 +1343,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
                             return AiResponse(
                                 answer=_tour_answer,
                                 confidence=0.95,
-                                metadata={
+                                metadata=_verified_tour_prefill(_slot_result, prompt) or {
                                     "recommend_type": "tour_reserve",
                                     "room_id": _resolved_room_id,
                                 },
@@ -1559,6 +1559,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     all_context: list[str] = []
     tool_result_msgs       = []
     _actual_space_list     = []  # Step2 common_space 실제 조회 결과 저장
+    tour_slot_results = []
     policy_lookup = PolicyLookup([])
     policy_requested = False
 
@@ -1598,6 +1599,9 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
                 tool_args["sql"] = _normalize_options_in_sql(tool_args["sql"])
                 tool_args["sql"] = _normalize_prod_nm_in_sql(tool_args["sql"])
             result = execute_tool(tool_name, tool_args, user_id)
+
+        if tool_name == "get_tour_available_slots":
+            tour_slot_results.append(result)
 
         # ★ Step2 결과 상세 로그 — 실패 원인 파악용
         if not result.get("success"):
@@ -1864,12 +1868,15 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
             clean_answer = f"{empty_policy_message(policy_lookup)}\n\n{clean_answer}"
     if buttons:
         resp_metadata["action_buttons"] = buttons
+    tour_prefill = _verified_tour_prefill(tour_slot_results[0], prompt) if len(tour_slot_results) == 1 else {}
+    resp_metadata.update(tour_prefill)
 
     # ── 투어 예약 신청 의도 감지 → recommend_type: tour_reserve 주입 ──────────
     # "방문신청해줘", "예약해줘", "신청해줘" 등에서 building_id를 대화 컨텍스트에서 추출해
     # 프론트에서 TourReservationCreate 모달을 자동으로 열 수 있도록 메타데이터 주입.
     _tour_apply_keywords = ["방문신청", "신청해줘", "예약해줘", "예약신청", "신청할게", "예약할게", "바로 예약"]
-    if any(kw in prompt for kw in _tour_apply_keywords):
+    tour_apply_requested = any(kw in prompt for kw in _tour_apply_keywords)
+    if tour_apply_requested and not tour_prefill:
         # 대화 이력에서 building_id 추출 (query_database 결과 컨텍스트에서 찾기)
         _tour_building_id = None
         for _ctx in all_context:
@@ -1906,18 +1913,55 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
             if _tour_room_id:
                 resp_metadata["room_id"] = _tour_room_id
             logger.info("[ToolOrchestrator] Attached tour reservation metadata")
-        # 버튼이 없으면 기본 투어 예약 버튼 추가
-        if not buttons:
-            resp_metadata["action_buttons"] = [
-                {"label": "📅 바로 예약하기", "url": "/reservations/tour/create", "icon": "📅"},
-                {"label": "📋 내 예약 조회", "url": "/reservations/tour/list", "icon": "📋"},
-            ]
+    if tour_apply_requested and not buttons:
+        resp_metadata["action_buttons"] = [
+            {"label": "📅 바로 예약하기", "url": "/reservations/tour/create", "icon": "📅"},
+            {"label": "📋 내 예약 조회", "url": "/reservations/tour/list", "icon": "📋"},
+        ]
 
     return AiResponse(
         answer=clean_answer,
         confidence=0.93,
         metadata=resp_metadata,
     )
+
+
+def _verified_tour_prefill(result: dict, prompt: str) -> dict:
+    """Keep the room and any selected Seoul slot that Spring confirmed."""
+    meta = result.get("meta")
+    if result.get("success") is not True or not isinstance(meta, dict):
+        return {}
+    building_id = meta.get("building_id")
+    room_id = meta.get("room_id")
+    if type(building_id) is not int or building_id <= 0 or type(room_id) is not int or room_id <= 0:
+        return {}
+    prefill = {
+        "recommend_type": "tour_reserve",
+        "tour_prefill_verified": True,
+        "building_id": building_id,
+        "room_id": room_id,
+    }
+    selections = _re.findall(
+        r"(?<!\d)(\d{4}-\d{2}-\d{2})[T ]+([01]?\d|2[0-3]):([0-5]\d)(?::00)?(?![\d:]|Z\b|[+-]\d{2}:)",
+        prompt,
+    )
+    if len(selections) != 1:
+        return prefill
+
+    date, hour, minute = selections[0]
+    start = f"{date}T{int(hour):02d}:{minute}"
+    matches = []
+    for row in result.get("data") or []:
+        if not isinstance(row, dict) or row.get("date") != date or row.get("available") is not True:
+            continue
+        start_at, end_at = row.get("start_time"), row.get("end_time")
+        if (isinstance(start_at, str) and start_at[:16] == start
+                and isinstance(end_at, str) and end_at.startswith(f"{date}T") and end_at > start_at):
+            matches.append((start_at, end_at))
+    if len(matches) == 1:
+        start_at, end_at = matches[0]
+        prefill.update(date=date, start_at=start_at, end_at=end_at)
+    return prefill
 
 
 # ── Rate Limit Fallback ────────────────────────────────────────────────────────
