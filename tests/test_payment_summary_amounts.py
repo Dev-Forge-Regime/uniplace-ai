@@ -191,6 +191,47 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         self.assertIn("Payment summary export failed type=OSError", logs.output[0])
         self.assertNotIn("synthetic-private-file.xlsx", logs.output[0])
 
+    def test_payment_summaries_stay_available_while_draft_storage_is_unavailable(self):
+        payload = {"userId": "tenant", "slots": {"paymentId": 34, "totalPrice": 0, "paymentSt": "paid"}}
+        with TemporaryDirectory() as directory:
+            drafts = Path(directory) / "drafts"
+            drafts.touch()
+            exports = Path(directory) / "workbooks"
+            with (
+                patch.object(settings, "document_output_dir", str(drafts)),
+                patch.object(settings, "payment_order_output_dir", str(exports)),
+                patch.object(payment_summary_doc, "upload_generated_file", return_value={
+                    "file_id": 34, "file_name": "summary.xlsx",
+                    "download_url": "/api/files/34/download", "view_url": "/api/files/34/view",
+                }) as upload,
+                patch.object(payment_summary_doc, "publish_action_event", return_value={"status": "sent"}) as event,
+            ):
+                document = self.client.post(self.path, json=payload, headers=self.headers())
+                legacy = self.client.post("/api/v1/ai/execute", json={
+                    **payload, "intent": "PAYMENT_SUMMARY_DOCUMENT",
+                }, headers=self.headers())
+                status_path = "/api/v1/ai/payments/status-summaries"
+                status = self.client.post(status_path, json=payload)
+                for response in (document, legacy, status):
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertIn("요청 금액: 0원", response.json()["answer"])
+                    self.assertIsNone(response.json()["metadata"]["draft_path"])
+                    self.assertEqual(response.json()["metadata"]["event_status"], {
+                        "status": "skipped", "reason": "draft_unavailable",
+                    })
+                for response in (document, legacy):
+                    self.assertEqual(response.json()["metadata"]["download_url"], "/api/files/34/download")
+                self.assertEqual(upload.call_count, 2)
+                self.assertEqual(upload.call_args.kwargs["document_owner_id"], "tenant")
+                self.assertEqual(list(exports.iterdir()), [])
+                event.assert_not_called()
+
+                drafts.unlink()
+                restored = self.client.post(status_path, json=payload).json()
+                self.assertTrue(Path(restored["metadata"]["draft_path"]).is_file())
+                self.assertEqual(restored["metadata"]["event_status"], {"status": "sent"})
+                event.assert_called_once()
+
     def test_status_summary_uses_exact_amounts_without_reporting_a_paid_payment_as_overdue(self):
         endpoint = "/api/v1/ai/payments/status-summaries"
         amounts = {"currency": "KRW", "unit": "major", "requested": "2147483648", "captured": "0"}
