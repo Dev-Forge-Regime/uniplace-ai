@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -19,6 +20,9 @@ from app.services.document.order_form_generator import (
     validate_order_amounts,
 )
 from app.services.document.order_form_retention import order_form_retention_state
+
+
+logger = logging.getLogger(__name__)
 
 
 class OrderFormRequestConflict(Exception):
@@ -84,11 +88,16 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
         _save_receipt(paths.receipt, receipt)
 
     # The webhook may be slow. Retries can return the committed receipt while it is in flight.
-    metadata["event_status"] = publish_action_event(
+    event_status = publish_action_event(
         "payment_order_form_created", {"user_id": req.user_id, "action_id": paths.action_id, **metadata},
     )
-    _save_receipt(paths.receipt, receipt)
-    return answer, metadata
+    updated_metadata = {**metadata, "event_status": event_status}
+    try:
+        _save_receipt(paths.receipt, {**receipt, "metadata": updated_metadata})
+    except OSError:
+        logger.warning("Could not save the order form event status")
+        return answer, metadata
+    return answer, updated_metadata
 
 
 def _validate_approval(req: AiRequest) -> None:

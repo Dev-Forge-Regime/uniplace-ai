@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from hmac import compare_digest
 from os import fstat
 from threading import BoundedSemaphore, Lock
-from typing import Any, Dict, Literal, NoReturn, Optional
+from typing import Any, BinaryIO, Dict, Literal, NoReturn, Optional
 from pathlib import Path
 import tempfile
 from urllib.parse import quote
@@ -298,7 +298,7 @@ def payment_order_form(
         return response
     except OrderFormRequestInvalid as exc:
         return error_response(400, "AI_ORDER_REQUEST_INVALID", str(exc), {})
-    except (OrderFormFileUnavailable, OrderFormRetentionUnavailable):
+    except (OrderFormFileUnavailable, OrderFormRetentionUnavailable, OSError):
         response = error_response(503, "FILE_AI_503", "The stored order form is unavailable.", {})
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -350,7 +350,7 @@ def payment_order_form_status(
         status = get_order_form_status(owner, request_id)
     except OrderFormRequestInvalid as exc:
         raise HTTPException(400, str(exc), headers=headers) from exc
-    except (OrderFormFileUnavailable, OrderFormRetentionUnavailable):
+    except (OrderFormFileUnavailable, OrderFormRetentionUnavailable, OSError):
         raise HTTPException(503, "The order form status could not be verified.", headers=headers) from None
     return JSONResponse(status, headers=headers)
 
@@ -373,17 +373,7 @@ def _raise_missing_order_form(form: Path) -> NoReturn:
     raise HTTPException(404, "File not found")
 
 
-@router.get("/payments/order-forms/downloads/{file_name}", responses=_ORDER_FORM_RESPONSES)
-def download_payment_order_form(
-    file_name: str, x_internal_token: str | None = Header(default=None),
-) -> StreamingResponse:
-    _require_internal_token(x_internal_token, "Internal document access is unavailable")
-
-    safe_name = Path(file_name).name
-    if safe_name != file_name or not safe_name.lower().startswith("purchase_order_") or not safe_name.lower().endswith(".xlsx"):
-        raise HTTPException(400, "Invalid file name")
-
-    # 1. AI output 디렉토리에서 찾기
+def _open_order_form(safe_name: str) -> tuple[BinaryIO, int]:
     base_dir = resolve_runtime_path(settings.payment_order_output_dir)
     form = base_dir / safe_name
     _require_active_order_form(form)
@@ -406,6 +396,26 @@ def download_payment_order_form(
         stream = target.open("rb")
     except FileNotFoundError:
         _raise_missing_order_form(form)
+    try:
+        return stream, fstat(stream.fileno()).st_size
+    except OSError:
+        stream.close()
+        raise
+
+
+@router.get("/payments/order-forms/downloads/{file_name}", responses=_ORDER_FORM_RESPONSES)
+def download_payment_order_form(
+    file_name: str, x_internal_token: str | None = Header(default=None),
+) -> StreamingResponse:
+    _require_internal_token(x_internal_token, "Internal document access is unavailable")
+
+    safe_name = Path(file_name).name
+    if safe_name != file_name or not safe_name.lower().startswith("purchase_order_") or not safe_name.lower().endswith(".xlsx"):
+        raise HTTPException(400, "Invalid file name")
+    try:
+        stream, content_length = _open_order_form(safe_name)
+    except OSError:
+        raise HTTPException(503, "The stored order form file is unavailable.", headers={"Cache-Control": "no-store"}) from None
 
     def chunks():
         with stream:
@@ -417,7 +427,7 @@ def download_payment_order_form(
         headers={
             "Cache-Control": "no-store",
             "Content-Disposition": "attachment; filename*=UTF-8''" + quote(safe_name),
-            "Content-Length": str(fstat(stream.fileno()).st_size),
+            "Content-Length": str(content_length),
         },
     )
 
