@@ -16,32 +16,39 @@ on:
 
 jobs:
   smoke:
-    name: AI REST smoke gate
+    name: AI REST (legacy execute ${{ matrix.legacy_execute }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        legacy_execute: ["true", "false"]
+    env:
+      PYTHONUTF8: "1"
+      LEGACY_EXECUTE_ENABLED: ${{ matrix.legacy_execute }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+          cache: pip
       - name: Install smoke dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-      - name: Verify structured AI contracts
-        env:
-          PYTHONUTF8: "1"
+          python -m pip install -r requirements.txt
+          python -m pip check
+      - name: Verify all AI contracts and smoke tests
+        shell: bash
         run: |
-          for suite in space_recommendations room_availability_costs payment_summary_amounts order_form_retries request_tracing rag_reindex rag_policy_access chat_model_limits; do
-            python -m unittest discover -s tests -p "test_${suite}.py" -v
-          done
-      - name: Run AI smoke tests
-        # Kept as in IBM-1st-Project's ai-docker workflow, which reports the smoke tests without failing on them.
-        continue-on-error: true
-        env:
-          PYTHONUTF8: "1"
-        run: python -m unittest discover -s tests -p "test_ai_rest_smoke.py" -v
+          export RAG_MANIFEST_PATH="$RUNNER_TEMP/uniplace-rag-manifest.json"
+          log="$RUNNER_TEMP/uniplace-tests.log"
+          if ! python -m unittest discover -s tests -v 2>&1 | tee "$log"; then
+            while IFS= read -r failure; do
+              echo "::error::$failure"
+            done < <(sed -nE 's/^((FAIL|ERROR): [[:alnum:]_.]+).*/\1/p' "$log")
+            exit 1
+          fi
 
   image:
     name: Build and push the AI image
@@ -52,7 +59,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v3
       - uses: aws-actions/configure-aws-credentials@v4
         with:
