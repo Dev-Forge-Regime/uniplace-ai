@@ -7,18 +7,21 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 def _find_env_file() -> str:
     """여러 경로에서 .env 파일 탐색."""
-    candidates = [
-        BASE_DIR / ".env",
-        BASE_DIR.parent / ".env",
-        Path.home() / ".env",
-        Path("/app/.env"),
-        Path("/home/ubuntu/app/.env"),
-        Path("/opt/app/.env"),
-    ]
-    for p in candidates:
-        if p.exists():
-            return str(p)
-    return str(BASE_DIR / ".env")  # fallback
+    project_env = BASE_DIR / ".env"
+    for path in (project_env, BASE_DIR.parent / ".env", Path.home() / ".env", Path("/app/.env")):
+        if path.exists():
+            return str(path)
+
+    ubuntu_env = Path("/home/ubuntu/app/.env")
+    try:
+        if ubuntu_env.exists():
+            return str(ubuntu_env)
+    except PermissionError:
+        # Other service accounts may be unable to traverse the Ubuntu deployment user's home.
+        pass
+
+    install_env = Path("/opt/app/.env")
+    return str(install_env if install_env.exists() else project_env)
 
 
 def resolve_runtime_path(path_value: str) -> Path:
