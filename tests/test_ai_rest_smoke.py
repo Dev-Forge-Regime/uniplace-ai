@@ -71,8 +71,12 @@ if loaded:
             "X-Policy-Role": "admin", "X-Internal-Token": settings.ai_internal_token,
             "X-Document-Owner": urlsafe_b64encode(admin.encode()).decode(),
         }
+        credentials = {
+            "tour_tel": "synthetic-contact", "tour_pwd": "synthetic-tour-pin",
+            "tour_pin_token": "v-test:" + "a" * 64,
+        }
         row = {"tour_id": 47, "tour_st": "confirmed", "visit_start": "2027-01-02 09:00",
-               "visit_end": "2027-01-02 10:00", "tour_tel": "synthetic-contact"}
+               "visit_end": "2027-01-02 10:00", **credentials}
         module = "app.services.orchestrator.admin_tool_orchestrator"
         with (
             patch(f"{module}.execute_tool", return_value={"success": True, "data": [row]}) as tool,
@@ -82,18 +86,55 @@ if loaded:
                                       json={"userId": admin, "prompt": "투어 예약 #47 조회"})
             self.assertEqual(denied.status_code, 403)
             tool.assert_not_called()
-            response = self.client.post(path, headers=headers, json={"userId": admin, "prompt": "투어 예약 #47 조회"})
+            with self.assertLogs(level="DEBUG") as logs:
+                response = self.client.post(path, headers=headers, json={"userId": admin, "prompt": "투어 예약 #47 조회"})
         self.assertEqual(response.status_code, 200, response.text)
         result = response.json()
         self.assertIn("2027-01-02 09:00", result["answer"])
         self.assertIn("확정", result["answer"])
-        self.assertNotIn("synthetic-contact", response.text)
+        for value in credentials.values():
+            self.assertNotIn(value, response.text)
+            self.assertNotIn(value, "\n".join(logs.output))
         self.assertEqual(result["metadata"]["buttons"][0]["url"], "/admin/reservations/tours?tourId=47")
         tool.assert_called_once()
         self.assertEqual(tool.call_args.args[0], "query_database_admin")
         self.assertIn("WHERE tour_id = 47 LIMIT 1", tool.call_args.args[1]["sql"])
         self.assertEqual(tool.call_args.kwargs["user_id"], admin)
         model.assert_not_called()
+
+    def test_verified_tour_lookup_formats_only_the_display_fields_without_a_model(self) -> None:
+        credentials = {
+            "tour_tel": "010-0000-0901", "tour_pwd": "synthetic-tour-pin",
+            "tour_pin_token": "v-test:" + "b" * 64,
+        }
+        row = {
+            "building_nm": "합성 건물",
+            "room_no": "201",
+            "start_at": "2027-01-02T09:00",
+            "end_at": "2027-01-02T10:00",
+            "tour_st": "confirmed",
+            **credentials,
+        }
+        with (
+            patch("app.services.orchestrator.intent_router.generate_answer") as model,
+            patch("app.services.orchestrator.tool_orchestrator._get_chat_endpoint") as chat,
+            self.assertLogs(level="DEBUG") as logs,
+        ):
+            response = self.client.post(
+                "/api/v1/ai/my/tour", json={"intent": "MY_TOUR", "slots": {"items": [row]}},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["answer"], "합성 건물 201호 투어 | 2027-01-02T09:00 ~ 2027-01-02T10:00 | 상태: 확정")
+        self.assertEqual(response.json()["metadata"], {"count": 1})
+        output = "\n".join(logs.output)
+        self.assertIn("route=/api/v1/ai/my/tour", output)
+        self.assertIn("model_calls=0", output)
+        for value in credentials.values():
+            self.assertNotIn(value, response.text)
+            self.assertNotIn(value, output)
+        model.assert_not_called()
+        chat.assert_not_called()
 
     def test_admin_tour_lookup_only_links_a_matching_reservation(self) -> None:
         path = "/api/v1/ai/chat/admin-chatbot"
