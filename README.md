@@ -11,14 +11,37 @@ service. The service does not connect to UniPlace's MySQL: what it needs from bu
 
 ## Run locally
 
-Use Python 3.11, which the container image and CI also use.
+Use Python 3.11, which the container image and CI also use. For local vector search, set
+`MILVUS_URI=http://127.0.0.1:19530` in `.env` and configure the embedding provider there.
 
 ```bash
-cp .env.example .env    # then fill in the keys
-docker compose up -d    # the vector store: Milvus with etcd and MinIO
+test -f .env || cp .env.example .env    # then fill in the keys
+```
+
+Generate the local object store credentials once per checkout. The file is private to the local account.
+
+```bash
+(umask 077; set -C; printf 'MINIO_ROOT_PASSWORD=%s\nMILVUS_STORAGE_PASSWORD=%s\n' \
+  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env.compose)
+docker compose --env-file .env.compose up -d --wait
 pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
+
+Milvus accepts client requests on loopback. Set `MILVUS_HOST_PORT` in `.env.compose` to select a different local port
+and update `MILVUS_URI` to match. MinIO and etcd share a private Docker network with Milvus. Milvus uses the
+`uniplace-milvus` account to read and write its `a-bucket` objects. For service health, run
+`docker compose --env-file .env.compose ps` or `docker compose --env-file .env.compose exec etcd etcdctl endpoint health`.
+
+For an existing checkout, run `docker compose down` **before updating the checkout** and back up
+the `etcd-data`, `minio-data` and `milvus-data` volumes together. Use the same Compose project name and directory
+when starting the updated stack so it reuses the three volumes. Generate `.env.compose` on the first upgrade.
+Startup provisions the bucket account and keeps the existing bucket, vector collection names and data paths.
+To rotate either password later, run `docker compose --env-file .env.compose down`, update the corresponding value in
+`.env.compose`, then run `docker compose --env-file .env.compose up -d --wait`. Both commands preserve the volumes.
+
+With the Python environment active, run `bash tests/check_local_vector_store.sh` to verify port bindings, bucket
+permissions, credential rotation and policy indexing in a temporary Compose project.
 
 The container image runs the same app (`uvicorn app.main:app` on port 8000).
 

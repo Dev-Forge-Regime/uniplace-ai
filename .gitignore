@@ -1,4 +1,6 @@
 *.venv/
+/.env
+/.env.compose
 __pycache__/
 *.py[cod]
 runtime/
