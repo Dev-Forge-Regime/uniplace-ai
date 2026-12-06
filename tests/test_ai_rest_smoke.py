@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, current_thread
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.routing import APIRoute
@@ -135,6 +136,78 @@ if loaded:
             self.assertNotIn(value, output)
         model.assert_not_called()
         chat.assert_not_called()
+
+    def test_tour_booking_uses_the_building_room_and_selected_seoul_slot_from_spring(self) -> None:
+        room_id, building_id = 9201, 8000
+        date = "2027-01-03"
+        slots = {"success": True, "meta": {"building_id": building_id, "room_id": room_id}, "data": [
+            {"date": "2027-01-02", "start_time": "2027-01-02T09:00", "end_time": "2027-01-02T10:00", "available": True},
+            {"date": date, "start_time": f"{date}T09:00", "end_time": f"{date}T10:00", "available": True},
+            {"date": date, "start_time": f"{date}T10:00", "end_time": f"{date}T11:00", "available": False},
+        ]}
+        lookup = SimpleNamespace(id="tour-slots", function=SimpleNamespace(
+            name="get_tour_available_slots", arguments=json.dumps({"room_id": room_id, "date": date}),
+        ))
+        route = "/api/v1/ai/chat/agent-chatbot"
+        module = "app.services.orchestrator.tool_orchestrator"
+        answer = '방문 예약을 확인해 주세요.\n__BUTTONS__[{"url":"/reservations/tour/create","label":"예약하기"}]'
+        for hour in ("09", "10"):
+            with (
+                self.subTest(hour=hour),
+                patch(f"{module}._get_chat_endpoint"),
+                patch(f"{module}.execute_tool", return_value=slots) as tool,
+                patch(f"{module}._call_with_fallback", side_effect=[
+                    (self.chat_completion(None, [lookup]), "fixture"),
+                    (self.chat_completion(answer), "fixture"),
+                ]),
+            ):
+                response = self.client.post(route, json={"prompt": f"{date} {hour}:00에 방문 예약할게요"})
+                self.assertEqual(response.status_code, 200, response.text)
+                metadata = response.json()["metadata"]
+                self.assertEqual(metadata["recommend_type"], "tour_reserve")
+                self.assertIs(metadata["tour_prefill_verified"], True)
+                self.assertEqual(metadata["building_id"], building_id)
+                self.assertEqual(metadata["room_id"], room_id)
+                self.assertEqual(metadata["action_buttons"][0]["url"], "/reservations/tour/create")
+                tool.assert_called_once_with("get_tour_available_slots", {"room_id": room_id, "date": date}, None)
+                if hour == "09":
+                    self.assertEqual(metadata["date"], date)
+                    self.assertEqual(metadata["start_at"], f"{date}T09:00")
+                    self.assertEqual(metadata["end_at"], f"{date}T10:00")
+                else:
+                    self.assertTrue({"date", "start_at", "end_at"}.isdisjoint(metadata))
+
+    def test_tour_room_followup_keeps_the_rooms_building_id(self) -> None:
+        module = "app.services.orchestrator.tool_orchestrator"
+        with (
+            patch(f"{module}._get_chat_endpoint"),
+            patch(f"{module}.execute_tool", side_effect=[
+                {"success": True, "data": [{"room_id": 9201}]},
+                {"success": True, "meta": {"building_id": 8000, "room_id": 9201}, "data": []},
+            ]) as tool,
+            patch(f"{module}._call_with_fallback", return_value=(
+                self.chat_completion("현재 예약 가능한 시간대가 없습니다."), "fixture",
+            )),
+        ):
+            response = self.client.post("/api/v1/ai/chat/agent-chatbot", json={
+                "prompt": "9999호",
+                "slots": {"history": [{"role": "assistant", "content": "방 번호를 말씀해 주세요."}]},
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["metadata"], {
+            "recommend_type": "tour_reserve", "tour_prefill_verified": True,
+            "building_id": 8000, "room_id": 9201,
+        })
+        self.assertEqual(tool.call_args.kwargs["tool_name"], "get_tour_available_slots")
+        self.assertEqual(tool.call_args.kwargs["tool_args"], {"room_id": 9201})
+
+    @staticmethod
+    def chat_completion(content, tool_calls=None):
+        return SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="tool_calls" if tool_calls else "stop",
+            message=SimpleNamespace(content=content, tool_calls=tool_calls),
+        )])
 
     def test_admin_tour_lookup_only_links_a_matching_reservation(self) -> None:
         path = "/api/v1/ai/chat/admin-chatbot"
