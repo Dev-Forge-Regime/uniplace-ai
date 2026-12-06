@@ -62,13 +62,16 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
         retention = order_form_retention_state(paths.workbook)
         if retention == "expired":
             raise OrderFormExpired
+        workbook_exists = paths.workbook.is_file()
+        if retention == "active" and not workbook_exists:
+            raise OrderFormFileUnavailable
         if receipt is not None:
             if "answer" in receipt:
-                if not paths.workbook.is_file():
+                if not workbook_exists:
                     raise OrderFormFileUnavailable
                 return receipt["answer"], receipt["metadata"]
         else:
-            if retention == "active" or paths.workbook.is_file():
+            if workbook_exists:
                 raise OrderFormFileUnavailable
             _validate_approval(req)
             receipt = {"fingerprint": fingerprint}
@@ -137,15 +140,18 @@ def _read_order_form_status(paths: _OrderFormPaths, *, processing: bool) -> dict
     retention = order_form_retention_state(paths.workbook)
     if retention == "expired":
         return {"status": "expired"}
+    workbook_exists = paths.workbook.is_file()
+    if retention == "active" and not workbook_exists:
+        return {"status": "unavailable"}
     if receipt is not None and "answer" in receipt:
-        if not paths.workbook.is_file():
+        if not workbook_exists:
             return {"status": "unavailable"}
         return {"status": "ready", "answer": receipt["answer"], "metadata": receipt["metadata"]}
     if processing:
         return {"status": "processing"}
     if receipt is not None:
         return {"status": "retryable"}
-    if retention == "active" or paths.workbook.is_file():
+    if workbook_exists:
         return {"status": "unavailable"}
     return {"status": "missing"}
 

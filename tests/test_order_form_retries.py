@@ -405,6 +405,42 @@ class OrderFormRetriesTest(unittest.TestCase):
                     self.assertEqual(self.client.get(url, headers=headers).content, workbook_bytes)
             events.assert_called_once()
 
+    def test_pending_receipt_with_a_missing_tracked_workbook_waits_for_original_bytes(self):
+        paths = order_form_requests._paths_for("test-admin", self.payload["slots"]["requestId"])
+        save_receipt = order_form_requests._save_receipt
+
+        def interrupt_completion(path, receipt):
+            if "answer" in receipt:
+                raise OSError
+            save_receipt(path, receipt)
+
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            with patch.object(order_form_requests, "_save_receipt", side_effect=interrupt_completion):
+                self.assertEqual(self.submit_order(json=self.payload).status_code, 503)
+            self.assertEqual(self.order_status().json(), {"status": "retryable"})
+            self.assertEqual(order_form_retention.order_form_retention_state(paths.workbook), "active")
+            pending_receipt = paths.receipt.read_bytes()
+            workbook_bytes = paths.workbook.read_bytes()
+            paths.workbook.unlink()
+
+            self.assertEqual(self.order_status().json(), {"status": "unavailable"})
+            rejected = self.submit_order(json=self.payload)
+            self.assertEqual(rejected.status_code, 503, rejected.text)
+            self.assertEqual(rejected.json()["error"]["code"], "FILE_AI_503")
+            self.assertEqual(rejected.headers["cache-control"], "no-store")
+            self.assertFalse(paths.workbook.exists())
+            self.assertEqual(paths.receipt.read_bytes(), pending_receipt)
+            events.assert_not_called()
+
+            paths.workbook.write_bytes(workbook_bytes)
+            completed = self.submit_order(json=self.payload)
+            self.assertEqual(completed.status_code, 200, completed.text)
+            self.assertEqual(self.order_status().json()["status"], "ready")
+            downloaded = self.client.get(f"{self.path}/downloads/{paths.workbook.name}", headers=self.order_headers())
+            self.assertEqual(downloaded.content, workbook_bytes)
+            self.assertEqual(self.submit_order(json=self.payload).json(), completed.json())
+            events.assert_called_once()
+
     def test_invalid_expiration_blocks_access_until_the_original_metadata_returns(self):
         with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
             created = self.submit_order(json=self.payload)
