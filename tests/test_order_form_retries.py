@@ -446,6 +446,64 @@ class OrderFormRetriesTest(unittest.TestCase):
             self.assertEqual(self.submit_order(json=self.payload).json(), created.json())
             events.assert_called_once()
 
+    def test_unavailable_request_registry_can_be_restored_and_retried(self):
+        paths = order_form_requests._paths_for("test-admin", self.payload["slots"]["requestId"])
+        paths.lock.parent.parent.mkdir()
+        paths.lock.parent.touch()
+        with patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events:
+            for response in (self.submit_order(json=self.payload), self.order_status()):
+                self.assertEqual(response.status_code, 503, response.text)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+            events.assert_not_called()
+            self.assertFalse(paths.workbook.exists())
+            paths.lock.parent.unlink()
+            self.assertEqual(self.submit_order(json=self.payload).status_code, 200)
+            self.assertEqual(self.order_status().json()["status"], "ready")
+            events.assert_called_once()
+
+    def test_unreadable_workbook_can_be_downloaded_from_its_original_link_after_recovery(self):
+        created = self.submit_order(json=self.payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        filename = created.json()["metadata"]["file_name"]
+        workbook = self.output / filename
+        content = workbook.read_bytes()
+        download = f"{self.path}/downloads/{filename}"
+        original_open = Path.open
+
+        def open_with_unavailable_file(path, *args, **kwargs):
+            if path == workbook:
+                raise PermissionError
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_with_unavailable_file):
+            unavailable = self.client.get(download, headers=self.order_headers())
+            self.assertEqual(unavailable.status_code, 503, unavailable.text)
+            self.assertEqual(unavailable.headers["cache-control"], "no-store")
+        self.assertEqual(self.client.get(download, headers=self.order_headers()).content, content)
+
+    def test_workbook_remains_ready_if_the_event_result_cannot_be_saved(self):
+        original_save = order_form_requests._save_receipt
+
+        def save_before_event(path, receipt):
+            if receipt.get("metadata", {}).get("event_status") == {"status": "sent"}:
+                raise PermissionError
+            original_save(path, receipt)
+
+        with (
+            patch.object(order_form_requests, "_save_receipt", side_effect=save_before_event),
+            patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,
+        ):
+            created = self.submit_order(json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            metadata = created.json()["metadata"]
+            self.assertEqual(metadata["event_status"], {"status": "unconfirmed"})
+            self.assertEqual(self.order_status().json()["metadata"], metadata)
+            self.assertEqual(self.submit_order(json=self.payload).json(), created.json())
+            filename = metadata["file_name"]
+            downloaded = self.client.get(f"{self.path}/downloads/{filename}", headers=self.order_headers())
+            self.assertEqual(downloaded.content, (self.output / filename).read_bytes())
+            events.assert_called_once()
+
     def test_concurrent_retries_return_one_download_and_send_one_event(self):
         with (
             patch.object(order_form_requests, "publish_action_event", return_value={"status": "sent"}) as events,

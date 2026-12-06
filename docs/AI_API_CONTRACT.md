@@ -228,6 +228,9 @@ Downloading a missing workbook with a stored request receipt or retention record
 The same response applies when a workbook or its expiration record has been restored without the
 request receipt. Restoring both the workbook and the receipt allows reuse of the original response.
 An unreadable or invalid receipt returns `503` for both status checks and creation retries.
+Storage I/O failures before creating or opening a workbook, or while looking up its request state,
+return `503` with `Cache-Control: no-store`. If only the event result cannot be written after a
+successful creation, the same workbook remains available with an `unconfirmed` event status.
 If the stored expiration is invalid or unreadable, creation retries, status checks, and downloads
 return `503` until the original expiration record can be read again.
 
