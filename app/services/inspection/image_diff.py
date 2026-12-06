@@ -7,13 +7,29 @@ OpenCV 기반 Before/After 이미지 비교 서비스
 """
 
 import base64
+import io
 import logging
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_ENCODED_IMAGE_BYTES = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
+MAX_IMAGE_PIXELS = 20_000_000
+MAX_DIFF_EDGE = 2048
+INSPECTION_IMAGE_FORMATS = ("JPEG", "PNG", "GIF", "WEBP")
+
+
+class InvalidInspectionImage(ValueError):
+    pass
+
+
+class InspectionImageTooLarge(InvalidInspectionImage):
+    pass
 
 
 @dataclass
@@ -24,19 +40,31 @@ class DiffResult:
     has_significant_change: bool # 의미 있는 변화 여부 (기준: 1% 이상)
 
 
-def _decode_b64_to_bgr(b64_str: str) -> np.ndarray:
-    """
-    base64 문자열 → OpenCV BGR 이미지(numpy 배열)로 변환
+def decode_inspection_image(encoded: str) -> np.ndarray:
+    if len(encoded) > MAX_ENCODED_IMAGE_BYTES:
+        raise InspectionImageTooLarge
+    try:
+        image_bytes = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise InvalidInspectionImage from None
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise InspectionImageTooLarge
 
-    base64: 이진 데이터를 문자열로 표현하는 인코딩 방식.
-    Spring Boot가 이미지 파일을 읽어서 base64로 변환 후 전송함.
-    """
-    img_bytes = base64.b64decode(b64_str)
-    np_arr = np.frombuffer(img_bytes, dtype=np.uint8)
-    img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-    if img is None:
-        raise ValueError("이미지 디코딩에 실패했습니다. 유효한 이미지 파일인지 확인하세요.")
-    return img
+    try:
+        with Image.open(io.BytesIO(image_bytes), formats=INSPECTION_IMAGE_FORMATS) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise InspectionImageTooLarge
+            image.verify()
+        # Pillow verifies the file and decodes the first frame, including GIFs.
+        with Image.open(io.BytesIO(image_bytes), formats=INSPECTION_IMAGE_FORMATS) as image:
+            rgb = np.asarray(ImageOps.exif_transpose(image).convert("RGB"))
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    except Image.DecompressionBombError:
+        raise InspectionImageTooLarge from None
+    except InspectionImageTooLarge:
+        raise
+    except (OSError, SyntaxError, ValueError, cv2.error):
+        raise InvalidInspectionImage from None
 
 
 def _encode_bgr_to_b64(img: np.ndarray) -> str:
@@ -47,33 +75,22 @@ def _encode_bgr_to_b64(img: np.ndarray) -> str:
     return base64.b64encode(buffer).decode("utf-8")
 
 
-def compare_images(before_b64: str, after_b64: str) -> DiffResult:
+def compare_images(before_bgr: np.ndarray, after_bgr: np.ndarray) -> DiffResult:
     """
     Before / After 이미지를 비교하여 변화 영역을 감지합니다.
 
     처리 흐름:
-    1. base64 → OpenCV 이미지 변환
-    2. 두 이미지를 동일한 크기로 맞춤 (리사이즈)
-    3. 그레이스케일(흑백)로 변환 → 색상 정보 제거, 밝기 차이만 비교
-    4. absdiff: 픽셀별 절댓값 차이 계산
-    5. threshold: 일정 수준 이상의 차이만 '변화'로 인정 (노이즈 제거)
-    6. morphology(팽창): 작은 점들을 연결하여 덩어리로 만듦
-    7. findContours: 변화된 영역의 윤곽선 찾기
-    8. 변화 영역에 빨간 사각형(bounding box) 그리기
-    9. 변화율(%) 계산
+    두 이미지의 크기를 맞춘 뒤 흑백 밝기 차이를 비교합니다.
+    일정 수준 이상 변화한 영역에 사각형을 표시하고 전체 변화율을 계산합니다.
 
     Args:
-        before_b64: 이전 점검 이미지 (base64)
-        after_b64:  금번 점검 이미지 (base64)
+        before_bgr: 디코딩과 입력 검증을 마친 이전 점검 이미지
+        after_bgr: 디코딩과 입력 검증을 마친 금번 점검 이미지
 
     Returns:
         DiffResult: 변화율, 강조 이미지(base64), 유의미 변화 여부
     """
     logger.info("[IMAGE_DIFF] 이미지 비교 시작")
-
-    # ── 1. 디코딩 ───────────────────────────────────────────────────────────
-    before_bgr = _decode_b64_to_bgr(before_b64)
-    after_bgr  = _decode_b64_to_bgr(after_b64)
 
     # ── 2. 크기 통일 ────────────────────────────────────────────────────────
     # 두 이미지 크기가 다르면 비교 불가 → after 크기 기준으로 before를 맞춤
@@ -119,6 +136,11 @@ def compare_images(before_b64: str, after_b64: str) -> DiffResult:
     change_percent = round((changed_pixels / total_pixels) * 100, 2)
 
     logger.info(f"[IMAGE_DIFF] 변화율: {change_percent}%, 변화 픽셀: {changed_pixels}/{total_pixels}")
+
+    if max(h, w) > MAX_DIFF_EDGE:
+        scale = MAX_DIFF_EDGE / max(h, w)
+        result_img = cv2.resize(result_img, (max(1, round(w * scale)), max(1, round(h * scale))),
+                                interpolation=cv2.INTER_AREA)
 
     return DiffResult(
         change_percent=change_percent,

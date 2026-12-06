@@ -1,9 +1,10 @@
 import logging
 import re
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Callable, ParamSpec, TypeVar
+from typing import Awaitable, Callable, ParamSpec, TypeVar
 from uuid import uuid4
 
 from starlette.datastructures import Headers, MutableHeaders
@@ -33,12 +34,24 @@ def request_id_headers() -> dict[str, str]:
 
 
 def time_model_call(call: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    with _model_call_timing():
+        return call(*args, **kwargs)
+
+
+async def time_async_model_call(call: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    with _model_call_timing():
+        return await call(*args, **kwargs)
+
+
+@contextmanager
+def _model_call_timing():
     timing = _model_timing.get()
     if timing is None:
-        return call(*args, **kwargs)
+        yield
+        return
     started = perf_counter()
     try:
-        return call(*args, **kwargs)
+        yield
     finally:
         timing.calls += 1
         timing.seconds += perf_counter() - started

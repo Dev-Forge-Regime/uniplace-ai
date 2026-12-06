@@ -14,9 +14,10 @@ from pathlib import Path
 import tempfile
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, File, Form, UploadFile, HTTPException, Header
+from fastapi import APIRouter, Body, Depends, File, Form, UploadFile, HTTPException, Header, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from app.config.settings import resolve_runtime_path, settings
 from app.core.request_trace import time_model_call
@@ -40,6 +41,7 @@ _voice_pipeline = None
 _voice_pipeline_lock = Lock()
 _stt_slots = BoundedSemaphore(1)
 _tts_slots = BoundedSemaphore(1)
+_inspection_slots = BoundedSemaphore(2)
 _DOCUMENT_AUTH_RESPONSES = {
     401: {"description": "Internal authentication required"},
     403: {"description": "Document owner or role does not match"},
@@ -645,54 +647,88 @@ class InspectionImageResponse(BaseModel):
     change_percent: float
     has_significant_change: bool
     diff_image_b64: Optional[str] = None   # 차이 강조 이미지 (base64)
-    detected_issues: list[DetectedIssueResponse] = []
+    detected_issues: list[DetectedIssueResponse] = Field(default_factory=list)
     ai_summary: str = ""
     is_first_inspection: bool = False       # 첫 점검(before 없음) 여부
 
 
-@router.post("/inspections/image-compare", response_model=InspectionImageResponse)
-def inspection_image_compare(req: InspectionImageRequest):
-    """
-    건물 점검 Before/After 이미지 비교 엔드포인트
+def _inspection_error(status: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status, {"code": f"INSPECTION_{code}", "message": message})
 
-    처리 흐름:
-    1. before 이미지가 없으면 (첫 점검) → 비교 없이 저장만 안내
-    2. OpenCV로 before/after 이미지 차이 계산
-    3. 변화율이 1% 이상이면 Gemini Vision으로 손상 분석
-    4. 결과 반환 → Spring Boot가 DB에 저장
-    """
-    from app.services.inspection.image_diff import compare_images
-    from app.services.inspection.damage_analyzer import analyze_damage
 
-    # ── 첫 점검 (before 이미지 없음) ────────────────────────────────────────
-    if not req.before_image_b64:
-        logger.info("[INSPECTION] 첫 점검 → 비교 없이 저장")
-        return InspectionImageResponse(
-            change_percent=0.0,
-            has_significant_change=False,
-            diff_image_b64=None,
-            detected_issues=[],
-            ai_summary="첫 번째 점검입니다. 이 이미지가 다음 점검의 기준(Before)으로 사용됩니다.",
-            is_first_inspection=True,
-        )
+async def _reserve_inspection_slot():
+    if not _inspection_slots.acquire(blocking=False):
+        raise _inspection_error(503, "ANALYSIS_UNAVAILABLE", "다른 점검 사진을 분석하고 있습니다. 잠시 후 다시 시도해 주세요.")
+    try:
+        yield
+    finally:
+        _inspection_slots.release()
+
+
+def _read_inspection_photo(encoded: str, side: str, label: str):
+    from app.services.inspection.image_diff import (
+        InspectionImageTooLarge, InvalidInspectionImage, decode_inspection_image,
+    )
 
     try:
-        # ── OpenCV 이미지 비교 ────────────────────────────────────────────────
-        diff_result = compare_images(req.before_image_b64, req.after_image_b64)
-        logger.info(f"[INSPECTION] 변화율: {diff_result.change_percent}%")
+        return decode_inspection_image(encoded)
+    except InspectionImageTooLarge:
+        raise _inspection_error(413, f"{side}_TOO_LARGE", f"{label} 사진이 허용 용량이나 해상도를 초과했습니다.") from None
+    except InvalidInspectionImage:
+        raise _inspection_error(400, f"{side}_INVALID", f"{label} 사진을 읽을 수 없습니다.") from None
 
-        # ── 변화 없으면 Gemini 호출 생략 (API 비용/시간 절약) ────────────────
+
+@router.post(
+    "/inspections/image-compare",
+    response_model=InspectionImageResponse,
+    dependencies=[Depends(_reserve_inspection_slot)],
+    responses={
+        400: {"description": "Invalid inspection request or image"},
+        413: {"description": "Inspection request or image exceeds its limit"},
+        503: {"description": "Inspection analysis unavailable"},
+    },
+    openapi_extra={"requestBody": {"required": True, "content": {
+        "application/json": {"schema": InspectionImageRequest.model_json_schema()},
+    }}},
+)
+async def inspection_image_compare(request: Request):
+    from app.services.inspection.damage_analyzer import analyze_damage
+    from app.services.inspection.image_diff import MAX_ENCODED_IMAGE_BYTES, compare_images
+
+    limit = 2 * MAX_ENCODED_IMAGE_BYTES + 4096
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > limit - len(body):
+            raise _inspection_error(413, "REQUEST_TOO_LARGE", "점검 요청이 허용 용량을 초과했습니다.")
+        body.extend(chunk)
+
+    try:
+        req = await run_in_threadpool(InspectionImageRequest.model_validate_json, body)
+    except ValidationError:
+        raise _inspection_error(400, "REQUEST_INVALID", "점검 요청 형식이 올바르지 않습니다.") from None
+    del body
+
+    try:
+        after = await run_in_threadpool(_read_inspection_photo, req.after_image_b64, "AFTER", "현재")
+        if req.before_image_b64 is None:
+            return InspectionImageResponse(
+                change_percent=0.0,
+                has_significant_change=False,
+                ai_summary="첫 번째 점검입니다. 이 이미지가 다음 점검의 기준(Before)으로 사용됩니다.",
+                is_first_inspection=True,
+            )
+
+        before = await run_in_threadpool(_read_inspection_photo, req.before_image_b64, "BEFORE", "이전")
+        diff_result = await run_in_threadpool(compare_images, before, after)
         if not diff_result.has_significant_change:
             return InspectionImageResponse(
                 change_percent=diff_result.change_percent,
                 has_significant_change=False,
                 diff_image_b64=diff_result.diff_image_b64,
-                detected_issues=[],
                 ai_summary="이전 점검 대비 유의미한 변화가 감지되지 않았습니다.",
             )
 
-        # ── Gemini Vision 손상 분석 ───────────────────────────────────────────
-        analysis = analyze_damage(
+        analysis = await analyze_damage(
             after_image_b64=req.after_image_b64,
             diff_image_b64=diff_result.diff_image_b64,
             change_percent=diff_result.change_percent,
@@ -715,9 +751,8 @@ def inspection_image_compare(req: InspectionImageRequest):
             ai_summary=analysis.ai_summary,
         )
 
-    except ValueError as e:
-        logger.info("[INSPECTION] Invalid image input")
-        raise HTTPException(status_code=400, detail=f"이미지 처리 오류: {str(e)}")
-    except Exception as e:
-        logger.error("[INSPECTION] Inspection failed type=%s", type(e).__name__)
-        raise HTTPException(status_code=500, detail="이미지 분석 중 서버 오류가 발생했습니다.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Inspection analysis failed type=%s", type(exc).__name__)
+        raise _inspection_error(503, "ANALYSIS_UNAVAILABLE", "사진 분석이 일시적으로 지연되고 있습니다.") from None
