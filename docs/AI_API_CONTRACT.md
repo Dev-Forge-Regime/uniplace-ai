@@ -511,6 +511,19 @@ decided in one place, `AiDataContract` in `uni-place-backend/.../domain/ai/appli
 | `query_my_data` (signed in) | The same, plus the personal tables restricted to the signed-in user's rows. The restriction is applied to each table the SQL reads, so conditions in the SQL cannot widen it. |
 | `query_database_admin` (administrators) | Administrative data excluding credentials, biometrics, login tokens, internal booking request receipts, password hashes, and resident registration numbers. |
 
+For an account's personal chat lookup, Spring sends `X-Internal-Token` and the signed-in
+account ID as Base64url-encoded UTF-8 in `X-AI-Actor` after checking the active account.
+Both legacy and modern chat verify the service token and match the actor to the account in
+the request before enabling personal tools. FastAPI forwards that verified actor on
+`query_my_data`, and Spring checks the actor and current account status again before reading.
+General chat dispatches only the tools listed in its user-facing schema. The dedicated
+administrator chatbot uses its existing administrator authorization. Structured `/my/*`
+and `/payments/status-summaries` format data supplied in their request. Spring retrieves
+the account's records and verifies tour credentials before forwarding that data.
+Roll out Spring and FastAPI together to keep personal chat available. For a staged rollout,
+update FastAPI first. Personal chat tool calls without the actor proof require sign-in
+and public chat stays available throughout the rollout.
+
 Before running a statement, Spring replaces every table it reads with what the contract allows. Comments and other
 schemas are refused. `AiDataContractMySqlTest` applies the Flyway migrations to MySQL and checks the contract against
 the real schema, so a migration that drops a column the contract reads fails there. `app/services/tools/db_schema.py`

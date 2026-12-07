@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from app.config.settings import settings
+from app.core.ai_actor import AI_ACTOR_HEADER, authenticated_actor, encode_actor
 from app.core.request_trace import REQUEST_ID_HEADER, request_id_headers
 from app.services.tools.tool_definitions import tool_log_name
 
@@ -22,6 +23,13 @@ def execute_tool(tool_name: str, tool_args: dict, user_id: str | None = None) ->
         {"success": True, "data": [...], "meta": {...}}
         {"success": False, "error": "AUTH_REQUIRED" | "오류 메시지"}
     """
+    actor_headers = {}
+    if tool_name == "query_my_data":
+        user_id = authenticated_actor(user_id)
+        if user_id is None:
+            return {"success": False, "error": "AUTH_REQUIRED"}
+        actor_headers[AI_ACTOR_HEADER] = encode_actor(user_id)
+
     payload = {
         "tool":    tool_name,
         "args":    tool_args,
@@ -51,6 +59,7 @@ def execute_tool(tool_name: str, tool_args: dict, user_id: str | None = None) ->
                 headers={
                     "Content-Type": "application/json; charset=utf-8",
                     "X-Internal-Token": internal_token,
+                    **actor_headers,
                     **trace,
                 },
             )

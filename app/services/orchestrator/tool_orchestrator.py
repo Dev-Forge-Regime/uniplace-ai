@@ -20,6 +20,7 @@ from unicodedata import normalize
 from itertools import count
 
 from app.config.settings import settings
+from app.core.ai_actor import authenticated_actor
 from app.integrations.chat_model_client import (
     ChatEndpoint, chat_model_session, complete_with_fallback, configured_chat_endpoint,
     gemini_api_keys, model_failure_metadata,
@@ -27,7 +28,7 @@ from app.integrations.chat_model_client import (
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.tools.db_schema import DB_SCHEMA
-from app.services.tools.tool_definitions import TOOL_DEFINITIONS, AUTH_REQUIRED_TOOLS, tool_log_name
+from app.services.tools.tool_definitions import AUTH_REQUIRED_TOOLS, TOOL_DEFINITIONS, TOOL_MAP, tool_log_name
 from app.services.tools.tool_executor import execute_tool
 from app.services.tools.tool_result_formatter import format_tool_result
 from app.services.rag.policy_document import PolicyLookup
@@ -656,14 +657,7 @@ def run_tool_orchestrator(req: AiRequest) -> AiResponse:
     if not prompt:
         return AiResponse(answer="무엇을 도와드릴까요?", confidence=1.0)
 
-    # user_id 다중 경로 fallback: req.user_id → slots.userId → slots.slots.userId
-    user_id = req.user_id
-    if not user_id:
-        slots = req.slots or {}
-        user_id = (slots.get("userId")
-                   or slots.get("user_id")
-                   or (slots.get("slots") or {}).get("userId")
-                   or (slots.get("slots") or {}).get("user_id"))
+    user_id = authenticated_actor(req.user_id)
     provider = (settings.llm_provider or "groq").lower()
     try:
         with chat_model_session() as session:
@@ -1565,6 +1559,10 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
 
     for tc in tool_calls:
         tool_name = tc.function.name
+        if tool_name not in TOOL_MAP:
+            logger.warning("[ToolOrchestrator] Tool is unavailable to this chat")
+            tool_result_msgs.append({"tool_call_id": tc.id, "role": "tool", "content": "사용할 수 없는 도구입니다."})
+            continue
         try:
             tool_args = json.loads(tc.function.arguments or "{}")
         except json.JSONDecodeError:
