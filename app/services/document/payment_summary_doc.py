@@ -156,11 +156,15 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
         ("결제 일자",  _format_paid_at(payload.get("paid_at"))),
         ("결제 요청 금액", _format_amount(amounts.get("requested"), currency)),
         ("실결제금액", _format_amount(amounts.get("captured"), currency)),
+    ]
+    if "refunded" in amounts:
+        fields.append(("확정 환불액", _format_amount(amounts["refunded"], currency)))
+    fields.extend([
         ("공급업체",   payload.get("supplier_name") or "-"),
         ("연락처",     payload.get("supplier_contact") or "-"),
         ("문서 유형",  payload.get("target_type") or "-"),
         ("원본 파일",  payload.get("source_file") or "-"),
-    ]
+    ])
     if source:
         fields.extend([
             ("금액 출처", source.get("source") or "-"),
@@ -242,13 +246,10 @@ def _build_payment_document_summary(req: AiRequest) -> tuple[str, dict]:
     supplier    = str(req.get_slot("supplier_name") or "")
     items       = req.get_slot("items") or []
 
-    currency = amounts.get("currency")
-    requested_text = _format_amount(amounts.get("requested"), currency)
-    captured_text = _format_amount(amounts.get("captured"), currency)
     answer = (
         f"📅 정산월: {month} | 🔖 결제ID: {payment_id}\n"
         f"결제 상태: {status_label}\n"
-        f"요청 금액: {requested_text} | 실결제금액: {captured_text} | 결제일: {_format_paid_at(paid_at)}"
+        f"{_payment_amount_text(amounts)} | 결제일: {_format_paid_at(paid_at)}"
         + (f" | 🏢 공급업체: {supplier}" if supplier else "")
         + (f"\n📦 품목 수: {len(items)}건" if items else "")
     )
@@ -299,6 +300,16 @@ def _payment_amounts(req: AiRequest, total_price: int | None) -> dict:
             "requested": str(total_price) if total_price is not None else None, "captured": None}
 
 
+def _payment_amount_text(amounts: dict) -> str:
+    currency = amounts.get("currency")
+    requested = _format_amount(amounts.get("requested"), currency)
+    captured = _format_amount(amounts.get("captured"), currency)
+    text = f"요청 금액: {requested} | 실결제금액: {captured}"
+    if "refunded" in amounts:
+        text += f" | 확정 환불액: {_format_amount(amounts['refunded'], currency)}"
+    return text
+
+
 def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:
     billing_month = str(req.get_slot("billing_month") or req.get_slot("month") or "N/A")
     payment_st    = str(req.get_slot("payment_st") or "UNKNOWN").upper()
@@ -316,9 +327,6 @@ def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:
 
     paid_at = req.get_slot("paid_at")
     amounts = _payment_amounts(req, _to_int(req.get_slot("total_price")))
-    currency = amounts.get("currency")
-    requested = _format_amount(amounts.get("requested"), currency)
-    captured = _format_amount(amounts.get("captured"), currency)
     parts = [f"결제 현황 요약: 조회월={billing_month}, 결제상태={payment_st}."]
     if charge_status != "UNKNOWN":
         parts.append(f"연결 청구 상태: {charge_status}")
@@ -327,7 +335,7 @@ def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:
         parts.append(f"결제일: {paid_at_text}")
     if due_date is not None:
         parts.append(f"납부 마감: {due_text}")
-    parts.append(f"요청 금액: {requested} | 실결제금액: {captured}")
+    parts.append(_payment_amount_text(amounts))
     return "\n".join(parts), {
         "billing_month": billing_month, "payment_status": payment_st, "charge_status": charge_status,
         "payment_id": req.get_slot("payment_id"), "paid_at": paid_at, "due_text": due_text,

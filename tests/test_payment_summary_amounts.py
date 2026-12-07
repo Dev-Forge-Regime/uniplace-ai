@@ -1,12 +1,17 @@
+import json
 import unittest
 from base64 import urlsafe_b64encode
+from contextlib import closing
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
+from starlette.staticfiles import StaticFiles
 
 from app.config.settings import settings
 from app.main import app
@@ -118,6 +123,60 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         self.assertEqual(result["metadata"]["payment_source"], source)
         self.assertEqual(result["metadata"]["file_id"], 34)
         self.assertIn("결제 요약서가 준비되었습니다.", result["answer"])
+
+    def test_confirmed_refund_matches_status_drafts_and_downloaded_workbook(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            downloads = root / "downloads"
+            download_url = "/api/files/34/download"
+            stored = downloads / download_url.lstrip("/")
+            stored.parent.mkdir(parents=True)
+
+            def upload(path, *, document_owner_id, **kwargs):
+                self.assertEqual(document_owner_id, "tenant")
+                copyfile(path, stored)
+                return {"file_id": 34, "file_name": path.name, "download_url": download_url, "view_url": "/view"}
+
+            with (
+                closing(TestClient(StaticFiles(directory=downloads))) as files,
+                patch.object(settings, "document_output_dir", str(root / "drafts")),
+                patch.object(settings, "payment_order_output_dir", str(root / "exports")),
+                patch.object(payment_summary_doc, "upload_generated_file", side_effect=upload),
+                patch.object(payment_summary_doc, "publish_action_event", return_value={"status": "sent"}),
+            ):
+                for refund, expected in (({}, None), ({"refunded": None}, "-"), ({"refunded": "0"}, "0원"),
+                                         ({"refunded": "5000"}, "5,000원")):
+                    with self.subTest(refund=refund):
+                        amounts = {"currency": "KRW", "unit": "major", "requested": "12000",
+                                   "captured": "10000", **refund}
+                        body = {"userId": "tenant", "paymentId": 34, "paymentAmounts": amounts}
+                        document = self.client.post(self.path, json=body, headers=self.headers())
+                        status = self.client.post("/api/v1/ai/payments/status-summaries", json=body)
+                        for response in (document, status):
+                            self.assertEqual(response.status_code, 200, response.text)
+                            result = response.json()
+                            self.assertIn("실결제금액: 10,000원", result["answer"])
+                            if expected is None:
+                                self.assertNotIn("확정 환불액", result["answer"])
+                            else:
+                                self.assertIn(f"확정 환불액: {expected}", result["answer"])
+                            draft = json.loads(Path(result["metadata"]["draft_path"]).read_text(encoding="utf-8"))
+                            self.assertEqual(draft["payload"]["payment_amounts"], amounts)
+                        metadata = document.json()["metadata"]
+                        self.assertEqual(metadata["payment_amounts"], amounts)
+                        self.assertEqual(status.json()["metadata"]["payment_status_summary"]["payment_amounts"], amounts)
+                        downloaded = files.get(metadata["download_url"])
+                        self.assertEqual(downloaded.status_code, 200)
+                        workbook = load_workbook(BytesIO(downloaded.content), read_only=True)
+                        try:
+                            fields = {row[0]: row[1] for row in workbook["결제 요약"].values}
+                            self.assertEqual(fields["실결제금액"], "10,000원")
+                            if expected is None:
+                                self.assertNotIn("확정 환불액", fields)
+                            else:
+                                self.assertEqual(fields["확정 환불액"], expected)
+                        finally:
+                            workbook.close()
 
     def test_billing_report_uses_seoul_month_and_keeps_charge_and_capture_totals_separate(self):
         endpoint = "/api/v1/ai/chat/admin-chatbot"
