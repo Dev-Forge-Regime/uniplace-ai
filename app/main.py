@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import router as api_v1_router
 from app.config.settings import settings
+from app.core.ai_actor import AiActorMiddleware
 from app.core.request_trace import REQUEST_ID_HEADER, RequestTraceMiddleware
 from app.services.document.draft_writer import purge_expired_payment_drafts
 from app.services.document.order_form_retention import purge_expired_order_forms
@@ -122,6 +123,7 @@ app.add_middleware(
     allow_credentials=True,
 )
 app.add_middleware(PolicyAccessMiddleware)
+app.add_middleware(AiActorMiddleware)
 app.add_middleware(RequestTraceMiddleware)
 
 app.include_router(api_v1_router)

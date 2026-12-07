@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.config.settings import settings
+from app.core.ai_actor import AI_ACTOR_HEADER, encode_actor
 from app.core.request_trace import REQUEST_ID_HEADER, RequestTraceMiddleware, time_model_call
 from app.main import app
 from app.services.orchestrator import tool_orchestrator
@@ -257,7 +258,11 @@ class RequestTracingTest(unittest.TestCase):
         ):
             response = client.post(
                 "/api/v1/ai/chat/agent-chatbot", json={"userId": actor, "prompt": prompt},
-                headers={REQUEST_ID_HEADER: "sample-chat-trace"},
+                headers={
+                    REQUEST_ID_HEADER: "sample-chat-trace",
+                    "X-Internal-Token": "sample-internal-token",
+                    AI_ACTOR_HEADER: encode_actor(actor),
+                },
             )
 
         self.assertEqual(response.status_code, 200)
@@ -265,10 +270,11 @@ class RequestTracingTest(unittest.TestCase):
         self.assertEqual(len(spring_requests), 1)
         request = spring_requests[0]
         self.assertEqual(request.headers[REQUEST_ID_HEADER], "sample-chat-trace")
+        self.assertEqual(request.headers[AI_ACTOR_HEADER], encode_actor(actor))
         payload = json.loads(request.content)
         self.assertEqual(payload["userId"], actor)
         self.assertEqual(payload["args"]["sql"], query)
         output = "\n".join(logs.output)
         self.assertIn("request_id=sample-chat-trace tool=query_my_data success=True rows=1", output)
-        for value in (actor, prompt, query, record, answer, "sample-internal-token"):
+        for value in (actor, encode_actor(actor), prompt, query, record, answer, "sample-internal-token"):
             self.assertNotIn(value, output)
