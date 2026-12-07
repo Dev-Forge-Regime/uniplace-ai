@@ -138,6 +138,10 @@ The payment history and summary expose `paymentAmounts` with `currency`, `unit: 
 `requested`, and `captured`. Payment amounts are exact decimal strings, and unavailable amounts
 are null. Spring reads the signed-in account's payment and sends `payment_amounts` and
 `payment_source` to FastAPI. The summary answer and generated workbook use those values.
+For individual payments, `paymentAmounts.refunded` is the optional total confirmed refund in the same currency.
+Spring supplies an exact decimal string when the total is known, including `"0"`. An explicit null displays as
+`확정 환불액: -`. When older senders omit the field, the summary and workbook omit the refund label. The status
+and document drafts preserve the supplied amounts. `captured` remains the original captured amount.
 For a month-only export, Spring uses the same history window as the payment screen. It matches the
 payment date, or the creation date before payment. An empty month returns `PAYMENT_404`.
 The room price fields and payment `totalPrice` / `capturedPrice` remain available to legacy consumers.
