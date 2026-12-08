@@ -97,8 +97,10 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: ${{ steps.tags.outputs.list }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
       - name: Record the published image digest
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          echo "FastAPI revision: \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Image digest: `$IMAGE_DIGEST`" >> "$GITHUB_STEP_SUMMARY"

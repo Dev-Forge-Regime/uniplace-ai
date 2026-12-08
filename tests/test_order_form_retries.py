@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
-from base64 import urlsafe_b64encode
+from base64 import b64decode, urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
@@ -662,65 +662,131 @@ class OrderFormRetriesTest(unittest.TestCase):
             self.assertNotEqual(fresh.json()["metadata"]["file_name"], filename)
             self.assertEqual(events.call_count, 2)
 
-    def test_replays_from_restored_storage_in_a_replacement_process(self):
-        event_log = self.output.parent / "events.jsonl"
-        worker = """
+    def order_process(self, mode, output, file_name=None):
+        worker = r"""
 import json
 import os
 import sys
-from base64 import urlsafe_b64encode
+from base64 import b64encode, urlsafe_b64encode
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+mode, event_log = sys.argv[1:]
+payload, file_name = json.load(sys.stdin)
+owner = payload["userId"]
+request_id = payload["slots"]["requestId"]
+path = "/api/v1/ai/payments/order-forms"
+token = {"X-Internal-Token": os.environ["AI_INTERNAL_TOKEN"]}
+
+
+def headers(owner):
+    return {**token, "X-Order-Owner": urlsafe_b64encode(owner.encode()).decode()}
+
+
 def publish(_, event):
-    with Path(sys.argv[1]).open("a", encoding="utf-8") as log:
-        log.write(json.dumps(event["action_id"]) + "\\n")
+    with Path(event_log).open("a", encoding="utf-8") as log:
+        log.write(json.dumps(event["action_id"]) + "\n")
+    if mode == "after_delivery":
+        os._exit(76)
     return {"status": "sent"}
+
+
+def stop_after_workbook(_):
+    os._exit(75)
+
 
 with redirect_stdout(sys.stderr):
     from fastapi.testclient import TestClient
     from app.main import app
-    from app.services.document import order_form_requests
+    from app.services.document import order_form_generator, order_form_requests
 
+    client = TestClient(app)
     with patch.object(order_form_requests, "publish_action_event", side_effect=publish):
-        payload = json.load(sys.stdin)
-        response = TestClient(app).post("/api/v1/ai/payments/order-forms", json=payload, headers={
-            "X-Internal-Token": os.environ["AI_INTERNAL_TOKEN"],
-            "X-Order-Owner": urlsafe_b64encode(payload["userId"].encode()).decode(),
-        })
-        response.raise_for_status()
-print(json.dumps(response.json()))
+        if mode == "after_workbook":
+            with patch.object(order_form_generator, "register_order_form_expiration", side_effect=stop_after_workbook):
+                client.post(path, json=payload, headers=headers(owner)).raise_for_status()
+            raise RuntimeError("The workbook checkpoint was not reached")
+        elif mode == "recover":
+            status = f"{path}/requests/{request_id}"
+            before = client.get(status, headers=headers(owner))
+            other = client.get(status, headers=headers("another-admin"))
+            retry = client.post("/api/v1/ai/execute", json={**payload, "intent": "PAYMENT_ORDER_FORM_CREATE"}, headers=headers(owner))
+            after = client.get(status, headers=headers(owner))
+            download = client.get(f"{path}/downloads/{file_name}", headers=token)
+            for response in (before, other, retry, after, download):
+                response.raise_for_status()
+            result = {
+                "before": before.json(), "other": other.json(), "retry": retry.json(), "after": after.json(),
+                "bytes": b64encode(download.content).decode(), "cache_control": download.headers["cache-control"],
+            }
+        else:
+            response = client.post(path, json=payload, headers=headers(owner))
+            response.raise_for_status()
+            result = response.json()
+print(json.dumps(result))
 """
-        env = {
-            **os.environ,
-            "AI_INTERNAL_TOKEN": self.order_headers()["X-Internal-Token"],
-            "PAYMENT_ORDER_TEMPLATE_PATH": str(self.template),
-        }
+        return subprocess.run(
+            [sys.executable, "-c", worker, mode, str(self.output.parent / "events.jsonl")],
+            cwd=Path(__file__).resolve().parents[1],
+            input=json.dumps((self.payload, file_name)), text=True, capture_output=True, timeout=30,
+            env={
+                **os.environ,
+                "AI_INTERNAL_TOKEN": self.order_headers()["X-Internal-Token"],
+                "PAYMENT_ORDER_TEMPLATE_PATH": str(self.template),
+                "PAYMENT_ORDER_OUTPUT_DIR": str(output),
+                "RAG_MANIFEST_PATH": str(self.output.parent / "manifest.json"),
+                "MILVUS_URI": "", "SPRING_BASE_URL": "", "ACTION_WEBHOOK_URL": "",
+            },
+        )
 
-        def request_in_new_process(output_directory):
-            result = subprocess.run(
-                [sys.executable, "-c", worker, str(event_log)],
-                input=json.dumps(self.payload), text=True, capture_output=True, timeout=30,
-                env={**env, "PAYMENT_ORDER_OUTPUT_DIR": str(output_directory)},
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout)
+    def recover_order_in_new_process(self, output, file_name):
+        recovery = self.order_process("recover", output, file_name)
+        self.assertEqual(recovery.returncode, 0, recovery.stderr)
+        recovered = json.loads(recovery.stdout)
+        self.assertEqual(recovered["other"], {"status": "missing"})
+        self.assertEqual(recovered["after"], {
+            "status": "ready", "answer": recovered["retry"]["answer"], "metadata": recovered["retry"]["metadata"],
+        })
+        self.assertEqual(recovered["retry"]["metadata"]["download_url"], f"/api/ai/payment/order-form/download/{file_name}")
+        self.assertEqual(recovered["cache_control"], "no-store")
+        self.assertEqual(list(output.glob("*.xlsx")), [output / file_name])
+        events = (self.output.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(event) for event in events], [Path(file_name).stem.removeprefix("purchase_order_")])
+        return recovered
 
-        first = request_in_new_process(self.output)
+    def test_replays_from_restored_storage_in_a_replacement_process(self):
+        creation = self.order_process("create", self.output)
+        self.assertEqual(creation.returncode, 0, creation.stderr)
+        first = json.loads(creation.stdout)
         filename = first["metadata"]["file_name"]
-        workbook = self.output / filename
-        contents = workbook.read_bytes()
         restored = copytree(self.output, self.output.with_name("restored-forms"))
-        replayed = request_in_new_process(restored)
-        self.assertEqual(replayed, first)
-        with patch.object(settings, "payment_order_output_dir", str(restored)):
-            download = self.client.get(self.path + "/downloads/" + filename, headers={
-                "X-Internal-Token": "synthetic-download-token",
-            })
-        self.assertEqual(download.status_code, 200)
-        self.assertEqual(download.content, contents)
+        recovered = self.recover_order_in_new_process(restored, filename)
+        self.assertEqual(recovered["before"], recovered["after"])
+        self.assertEqual(recovered["retry"], first)
+        self.assertEqual(b64decode(recovered["bytes"]), (self.output / filename).read_bytes())
         self.assertEqual((restored / ".expirations" / filename).read_bytes(),
                          (self.output / ".expirations" / filename).read_bytes())
-        self.assertEqual(len(list(restored.glob("*.xlsx"))), 1)
-        self.assertEqual(len(event_log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_restarts_on_the_same_volume_after_writing_the_workbook_or_delivering_the_event(self):
+        event_log = self.output.parent / "events.jsonl"
+        for mode, exit_code, status, event_status in (
+            ("after_workbook", 75, "retryable", "sent"),
+            ("after_delivery", 76, "ready", "unconfirmed"),
+        ):
+            with self.subTest(mode=mode):
+                event_log.unlink(missing_ok=True)
+                output = self.output / mode
+                stopped = self.order_process(mode, output)
+                self.assertEqual(stopped.returncode, exit_code, stopped.stderr)
+                paths = list(output.glob("*.xlsx"))
+                self.assertEqual(len(paths), 1)
+                original = paths[0].read_bytes()
+                self.assertEqual(event_log.is_file(), mode == "after_delivery")
+
+                recovered = self.recover_order_in_new_process(output, paths[0].name)
+                self.assertEqual(recovered["before"]["status"], status)
+                self.assertEqual(recovered["retry"]["metadata"]["event_status"], {"status": event_status})
+                self.assertEqual(b64decode(recovered["bytes"]), original)
+                if mode == "after_delivery":
+                    self.assertEqual(recovered["before"], recovered["after"])

@@ -244,11 +244,13 @@ return `503` until the original expiration record can be read again.
 FastAPI stores the receipt and workbook under `PAYMENT_ORDER_OUTPUT_DIR`. Retry coverage lasts as long as
 that directory preserves both files. A receipt is recorded before sending the optional action event, which
 carries a stable `action_id`. An interrupted event leaves the workbook downloadable and the event state
-`unconfirmed` during replay.
+`unconfirmed` during replay. A retry reuses the existing workbook if FastAPI exited after saving it and
+before completing its receipt. If the event was delivered before FastAPI could record the outcome, the
+request stays `ready` with the same link and `unconfirmed` event status. Form replay does not resend the event.
 
 The Kubernetes deployment mounts an order-form volume at `PAYMENT_ORDER_OUTPUT_DIR` so the replacement
-process can read the same files. When migrating from container-local storage, copy any workbooks and
-`.requests` receipts that need to be retained into the volume before replacing the old instance.
+process can read the same files. When migrating from container-local storage, copy the workbooks together
+with their `.requests` receipts and `.expirations` markers to keep the original links and retention deadlines.
 
 ### Document downloads
 
@@ -280,7 +282,7 @@ Run `bash gradlew test --tests '*AiDownloadAccessMySqlTest'` from `uni-place-bac
 JDK 21 to verify the account checks. From the AI repository, run
 `python -m unittest discover -s tests -p 'test_payment_summary_amounts.py'` to verify ownership checks
 and workbook facts. Run `python -m unittest discover -s tests -p 'test_order_form_retries.py'` to verify
-order status lookup, process replacement, and replay on the same storage.
+order status lookup, restoration, and replay after abrupt process exit on the same storage.
 
 ### Policy index administration
 
