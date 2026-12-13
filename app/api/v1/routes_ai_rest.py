@@ -476,30 +476,24 @@ def roomservice_stock(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONR
     return _run(payload, structured_intent="ROOMSERVICE_STOCK_MONITOR")
 
 
-@compatibility_router.post("/operations/complaint-priority-classification")
-def complaint_priority(payload: Dict[str, Any] = Body(...)):
-    """
-    Java ComplainAiClient 전용 엔드포인트.
+@router.post("/operations/complaint-priority-classification")
+def complaint_priority(payload: Dict[str, Any] = Body(...)) -> dict:
+    """ComplainAiClient and the Spring gateway use the same route in both modes."""
+    slots = payload.get("slots")
 
-    Java 요청: {"comp_title": "...", "comp_ctnt": "..."}
-    Java 기대 응답: {"importance": "high|medium|low", "ai_reason": "한 문장 근거"}
+    def field(key: str, alias: str) -> str:
+        for source in (payload, slots):
+            if isinstance(source, dict):
+                for name in (key, alias):
+                    value = source.get(name)
+                    if isinstance(value, str) and value.strip():
+                        return value
+        return ""
 
-    intent_router(키워드 기반)를 거치지 않고
-    LLM 기반 classify_complain() 직접 호출.
-    """
     try:
         from app.services.anomaly.complain_priority_classify import classify_complain
 
-        slots   = payload.get("slots") or {}
-        title   = payload.get("comp_title") or slots.get("comp_title") or ""
-        content = payload.get("comp_ctnt")  or slots.get("comp_ctnt")  or ""
-
-        result = classify_complain(title, content)
-        return {
-            "importance": result.get("importance", "medium"),
-            "ai_reason":  result.get("ai_reason", ""),
-        }
-
+        return classify_complain(field("comp_title", "compTitle"), field("comp_ctnt", "compCtnt"))
     except Exception as e:
         logger.error("[COMPLAIN_CLASSIFY] Classification failed type=%s", type(e).__name__)
         return {"importance": "medium", "ai_reason": ""}

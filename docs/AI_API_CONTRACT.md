@@ -52,6 +52,32 @@ provides contact information to administrators who need it.
 An explicit request such as `투어 예약 #123` or `방문 예약 번호 123` reads that reservation through
 Spring without calling a model. A matching row includes a link to `/admin/reservations/tours?tourId=123`.
 
+### Complaint priority
+
+Both execution modes accept `POST /api/v1/ai/operations/complaint-priority-classification`.
+Spring's `ComplainAiClient` sends the following request.
+
+```json
+{"comp_title":"복도","comp_ctnt":"복도에서 가스 냄새가 납니다."}
+```
+
+For the gateway, `compTitle` and `compCtnt` are also accepted. Each field is read from
+the top level before `slots`, with snake case first at each level. Missing, null and
+blank values are skipped. A missing detail is allowed.
+
+The HTTP 200 response contains `importance` (`high`, `medium` or `low`) and `ai_reason`
+(a string of up to 500 characters to fit the complaint record).
+
+```json
+{"importance":"high","ai_reason":"안전사고 징후가 신고되어 즉시 확인이 필요합니다."}
+```
+
+Clear reports of immediate danger such as a gas leak receive `high` before any model
+call. A short gas-smell heading followed by an explicit denial in the detail leaves
+the other reported symptoms eligible for immediate review. Routine billing and gas
+detector inspection questions follow normal classification. Spring owns persistence
+and delivery of the administrator notification.
+
 ### Contract renewal room recommendations
 
 The active contract card in **My room** sends `roomId` to Spring's `POST /ai/contract/recommend`.

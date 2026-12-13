@@ -25,13 +25,21 @@ _IMMEDIATE_DANGER = re.compile(
     r"|화재가?발생(?!시|대비|예방|훈련)|불이?(?:났|붙었)"
     r"|감전(?:됐|되었|당했)|의식이?없(?:어|습|는|고|다)"
 )
+_GAS_TITLE = re.compile(r"가스냄새가?[.!]?$")
+_NO_SMELL = r"(?:안나|안납|나지않|없)"
+_ROUTINE_GAS = re.compile(rf"가스(?=냄새가?{_NO_SMELL}|누(?:출|설)경보기점검|비|요금)")
 
 
 def classify_complain(title: str, content: str) -> dict:
     """
     반환값: {"importance": "high|medium|low", "ai_reason": "한 문장 근거"}
     """
-    if any(_IMMEDIATE_DANGER.search("".join(field.split())) for field in (title, content)):
+    heading = "".join(title.split())
+    detail = "".join(content.split())
+    # 제목의 '가스 냄새'를 본문에서 부정해도 다른 사고 징후는 계속 검사한다.
+    if re.match(rf"(?:가스냄새)?가?{_NO_SMELL}", detail):
+        heading = _GAS_TITLE.sub("", heading)
+    if _IMMEDIATE_DANGER.search(heading) or _IMMEDIATE_DANGER.search(detail):
         return {"importance": "high", "ai_reason": "안전사고 징후가 신고되어 즉시 확인이 필요합니다."}
 
     text = f"{title} {content}"
@@ -50,7 +58,8 @@ def classify_complain(title: str, content: str) -> dict:
     # 3단계: LLM 실패 시 키워드 결과를 그대로 사용
     if not llm_result:
         if keyword_score == 1.0:
-            importance = "high"
+            remaining = _ROUTINE_GAS.sub("", f"{heading} {detail}")
+            importance = "high" if any(k in remaining for k in HIGH_KEYWORDS) else "medium"
         elif keyword_score == 0.0:
             importance = "low"
         else:
@@ -70,10 +79,10 @@ def classify_complain(title: str, content: str) -> dict:
     else:
         importance = "low"
 
-    return {
-        "importance": importance,
-        "ai_reason": llm_result.get("reason", "AI 분석 완료"),
-    }
+    reason = llm_result.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = "AI 분석 완료"
+    return {"importance": importance, "ai_reason": reason[:500]}
 
 
 # ── LLM 폴백 체인 ──────────────────────────────────────────────────────────────
