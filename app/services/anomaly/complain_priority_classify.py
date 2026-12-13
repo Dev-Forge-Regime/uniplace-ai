@@ -18,11 +18,22 @@ HIGH_KEYWORDS = ["화재", "가스", "폭발", "감전", "긴급", "위험",
                  "쓰러", "의식", "범죄", "폭력", "칼", "자해", "비상", "출동"]
 LOW_KEYWORDS  = ["문의", "건의", "추가", "알려주", "가능한가요", "궁금"]
 
+# 구체적인 사고 징후만 즉시 검토한다. 가스 요금, 경보기 점검 등은 기존 분류를 따른다.
+_IMMEDIATE_DANGER = re.compile(
+    r"가스냄새가?(?:계속)?(?:납|났|난다|나(?:요|고|서|는|네요)|심|진동|느껴|[.!]|$)"
+    r"|가스가?(?:새(?:요|고|는|어|나와)|샙니다|누(?:출|설)이?(?:의심|발생|사고|됐|되고|중|입니다|[.!]|$))"
+    r"|화재가?발생(?!시|대비|예방|훈련)|불이?(?:났|붙었)"
+    r"|감전(?:됐|되었|당했)|의식이?없(?:어|습|는|고|다)"
+)
+
 
 def classify_complain(title: str, content: str) -> dict:
     """
     반환값: {"importance": "high|medium|low", "ai_reason": "한 문장 근거"}
     """
+    if any(_IMMEDIATE_DANGER.search("".join(field.split())) for field in (title, content)):
+        return {"importance": "high", "ai_reason": "안전사고 징후가 신고되어 즉시 확인이 필요합니다."}
+
     text = f"{title} {content}"
 
     # 1단계: 키워드 규칙으로 빠르게 판단 (keyword_weight = 0.4)
