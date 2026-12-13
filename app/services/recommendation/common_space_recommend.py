@@ -1,9 +1,7 @@
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
+from app.core.business_time import SEOUL, parse_seoul_datetime
 from app.schemas.ai_request import AiRequest
-
-SEOUL = ZoneInfo("Asia/Seoul")
 
 
 def recommend_common_space(req: AiRequest) -> tuple[str, list[dict]]:
@@ -16,7 +14,7 @@ def recommend_common_space(req: AiRequest) -> tuple[str, list[dict]]:
     usage_pattern = str(req.get_slot("usage_pattern") or "").lower()
     requested_start = req.get_slot("sr_start_at")
     preferred_hour = _extract_hour(requested_start)
-    start_time, end_time = _parse_local_datetime(requested_start), _parse_local_datetime(req.get_slot("sr_end_at"))
+    start_time, end_time = parse_seoul_datetime(requested_start), parse_seoul_datetime(req.get_slot("sr_end_at"))
     requested_duration = end_time - start_time if start_time and end_time and end_time > start_time else None
     requested_date = req.get_slot("date")
     people = _to_int(req.get_slot("sr_no_people"))
@@ -73,7 +71,7 @@ def _first_matching_slot(times, now: datetime, requested_date, preferred_hour: i
             continue
         start_at = _item_value(slot, "start_at", "startAt")
         end_at = _item_value(slot, "end_at", "endAt")
-        start, end = _parse_local_datetime(start_at), _parse_local_datetime(end_at)
+        start, end = parse_seoul_datetime(start_at), parse_seoul_datetime(end_at)
         if start is None or end is None or start <= now or end <= start:
             continue
         if requested_date and start.date().isoformat() != requested_date:
@@ -83,19 +81,6 @@ def _first_matching_slot(times, now: datetime, requested_date, preferred_hour: i
         if _matches_time(start.hour, preferred_hour, usage_pattern):
             return start_at, end_at, start, end
     return None
-
-
-def _parse_local_datetime(value) -> datetime | None:
-    if not isinstance(value, str) or len(value) <= 10 or value[10] not in ("T", " "):
-        return None
-    # Python 3.10 expects an explicit UTC offset where Java Instant writes a trailing Z.
-    try:
-        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=SEOUL)
-        return parsed.astimezone(SEOUL)
-    except (ValueError, OverflowError):
-        return None
 
 
 def _to_int(value) -> int | None:
@@ -108,7 +93,7 @@ def _to_int(value) -> int | None:
 def _extract_hour(value) -> int | None:
     text = str(value or "").strip()
     if len(text) > 10 and text[10] in ("T", " "):
-        parsed = _parse_local_datetime(text)
+        parsed = parse_seoul_datetime(text)
         return parsed.hour if parsed else None
     try:
         hour = int(text.split(":", 1)[0][:2])
