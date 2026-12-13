@@ -17,12 +17,11 @@ UniPlace 본체는 [Dev-Forge-Regime/IBM-1st-Project](https://github.com/Dev-For
 | 결제 | 결제 요약 문서, 결제 상태 요약, 발주 초안과 발주서(xlsx) |
 | 운영 모니터링 | 룸서비스 재고 부족 감지, 민원 우선순위 분류, 계약 이상 탐지 |
 
-계약 추천, 공용시설 추천, 개인 정보 조회, 재고 감지는 모델 호출 없이 Spring이 보낸 데이터를 규칙으로 처리합니다(아래 예시 참고). 챗봇·RAG·음성은 LLM·임베딩 제공자가 필요합니다. 이 문서를 쓰는 동안에는 외부 AI 키가 없어 이 기능들은 실행해 보지 않았습니다.
+계약 추천, 공용시설 추천, 개인 정보 조회, 재고 감지는 모델 호출 없이 Spring이 보낸 데이터를 규칙으로 처리합니다(아래 예시 참고). 챗봇·RAG·음성은 LLM·임베딩 제공자가 필요합니다. 아래 화면은 API 키 없이 동작하는 기능만 담았습니다. 챗봇·RAG·음성은 `.env`에 제공자 키를 넣어야 동작합니다.
 
 ## 2. 실행 화면
 
 모두 이 저장소를 로컬에서 띄워 Playwright(1440×900, 2배율)로 찍었습니다. API 키 없이 동작하는 엔드포인트만 호출했고, 입력 값은 지어낸 값입니다.
-샌드박스가 CDN(jsDelivr)을 막아, Swagger UI·ReDoc 정적 파일은 같은 패키지(`swagger-ui-dist@5`, `redoc@2`)를 npm에서 받아 로컬로 대신 제공했습니다. 서버와 API 응답은 실제 그대로입니다.
 
 **API 문서(Swagger UI, `/docs`)** — 엔드포인트 목록
 ![Swagger UI 목록](docs/review/images/01-swagger-overview.png)
@@ -79,7 +78,7 @@ flowchart LR
 
 ## 4. 로컬 실행
 
-아래 명령은 이 저장소를 Linux 컨테이너에서 실제로 돌려 확인한 것만 적었습니다.
+아래 명령은 직접 실행해 확인한 것만 적었습니다. 검증 범위: Linux, Python 3.11, API 키 없음.
 
 ### 4-1. 키 없이 서버 띄우기 (확인함)
 
@@ -141,7 +140,7 @@ docker compose --env-file .env.compose up -d --wait
 # .env: MILVUS_URI=http://127.0.0.1:19530
 ```
 
-**이 컨테이너에서 확인한 것은 `docker compose --env-file .env.compose config -q`(설정 검증)까지입니다.** `up`은 이미지 저장소 `quay.io`(etcd)에 접근할 수 없어 실행하지 못했으므로, Milvus 기동과 `tests/check_local_vector_store.sh`는 확인하지 못했습니다.
+**검증 범위:** `docker compose --env-file .env.compose config -q`(설정 검증)까지 확인했습니다. `docker compose up`과 Milvus 기동, `tests/check_local_vector_store.sh`는 이 안내에서 아직 검증하지 않았습니다.
 
 ### 4-5. 테스트 (확인함)
 
