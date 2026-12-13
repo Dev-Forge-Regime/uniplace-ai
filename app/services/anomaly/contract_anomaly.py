@@ -1,11 +1,16 @@
-from app.schemas.ai_request import AiRequest
 from datetime import datetime
+from math import isfinite
+
+from app.core.business_time import SEOUL, parse_seoul_datetime
+from app.schemas.ai_request import AiRequest
 from app.services.actions.event_sink import publish_action_event
 
 
 def detect_contract_anomaly(req: AiRequest) -> tuple[float, str, dict]:
     items = _load_items(req.get_slot("items"))
-    score = _to_float(req.get_slot("pattern_score")) or 0.35
+    score = _to_float(req.get_slot("pattern_score"))
+    if score is None:
+        score = 0.35
     contract_count = _to_int(req.get_slot("contract_count"))
     if contract_count is None:
         contract_count = len(items)
@@ -17,12 +22,12 @@ def detect_contract_anomaly(req: AiRequest) -> tuple[float, str, dict]:
     created_at = req.get_slot("created_at")
     if created_at is None and items:
         created_at = items[0].get("created_at")
-    created_hour = _extract_hour(created_at)
+    created = _to_datetime(created_at)
 
     score += _count_boost(contract_count)
     if contract_count >= 5 and contract_st in {"REQUESTED", "PENDING", "CREATED"}:
         score += 0.1
-    if created_hour is not None and 0 <= created_hour <= 5:
+    if created is not None and 0 <= created.hour <= 5:
         score += 0.1
     score += _burst_boost(items)
 
@@ -68,21 +73,9 @@ def _to_float(value: object) -> float | None:
     if value is None or value == "":
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _extract_hour(value: object) -> int | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt.hour
-    except ValueError:
+        number = float(value)
+        return number if isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -114,7 +107,7 @@ def _burst_boost(items: list[dict]) -> float:
     if not items:
         return 0.0
 
-    now = datetime.now()
+    now = datetime.now(SEOUL)
     within_24h = 0
     within_1h = 0
     requested_like = 0
@@ -127,10 +120,10 @@ def _burst_boost(items: list[dict]) -> float:
         created_at = _to_datetime(item.get("created_at"))
         if created_at is None:
             continue
-        delta = now - created_at
-        if delta.total_seconds() <= 3600:
+        age_seconds = (now - created_at).total_seconds()
+        if 0 <= age_seconds <= 3600:
             within_1h += 1
-        if delta.total_seconds() <= 86400:
+        if 0 <= age_seconds <= 86400:
             within_24h += 1
 
     total = len(items)
@@ -148,9 +141,5 @@ def _to_datetime(value: object) -> datetime | None:
     if value is None:
         return None
     text = str(value).strip()
-    if not text:
-        return None
-    try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00").replace(" ", "T"))
-    except ValueError:
-        return None
+    # The admin overview also supplies date-only values, historically read as midnight.
+    return parse_seoul_datetime(text + "T00:00" if len(text) == 10 else text)
