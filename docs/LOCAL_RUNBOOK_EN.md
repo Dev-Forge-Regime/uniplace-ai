@@ -1,0 +1,56 @@
+# uniplace-ai
+
+UniPlace's AI service: a FastAPI app for the general and agent chatbots, the voice assistant, RAG search, community
+search and moderation, contract and room recommendations, payment summaries and operations monitoring. It was split out
+of [IBM-1st-Project](https://github.com/Dev-Forge-Regime/IBM-1st-Project) (`AI/`) with its history.
+
+The UniPlace backend (Spring) is its only caller. The endpoints and the contract version are in
+[docs/AI_API_CONTRACT.md](docs/AI_API_CONTRACT.md), which this repository owns; change it here, together with the
+service. The service does not connect to UniPlace's MySQL: what it needs from business data goes through the backend's
+`AiDataContract`.
+
+## Run locally
+
+Use Python 3.11, which the container image and CI also use. For local vector search, set
+`MILVUS_URI=http://127.0.0.1:19530` in `.env` and configure the embedding provider there.
+
+```bash
+test -f .env || cp .env.example .env    # then fill in the keys
+```
+
+Generate the local object store credentials once per checkout. The file is private to the local account.
+
+```bash
+(umask 077; set -C; printf 'MINIO_ROOT_PASSWORD=%s\nMILVUS_STORAGE_PASSWORD=%s\n' \
+  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env.compose)
+docker compose --env-file .env.compose up -d --wait
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+Milvus accepts client requests on loopback. Set `MILVUS_HOST_PORT` in `.env.compose` to select a different local port
+and update `MILVUS_URI` to match. MinIO and etcd share a private Docker network with Milvus. Milvus uses the
+`uniplace-milvus` account to read and write its `a-bucket` objects. For service health, run
+`docker compose --env-file .env.compose ps` or `docker compose --env-file .env.compose exec etcd etcdctl endpoint health`.
+
+For an existing checkout, run `docker compose down` **before updating the checkout** and back up
+the `etcd-data`, `minio-data` and `milvus-data` volumes together. Use the same Compose project name and directory
+when starting the updated stack so it reuses the three volumes. Generate `.env.compose` on the first upgrade.
+Startup provisions the bucket account and keeps the existing bucket, vector collection names and data paths.
+To rotate either password later, run `docker compose --env-file .env.compose down`, update the corresponding value in
+`.env.compose`, then run `docker compose --env-file .env.compose up -d --wait`. Both commands preserve the volumes.
+
+With the Python environment active, run `bash tests/check_local_vector_store.sh` to verify port bindings, bucket
+permissions, credential rotation and policy indexing in a temporary Compose project.
+
+The container image runs the same app (`uvicorn app.main:app` on port 8000).
+
+## Image
+
+The Image workflow runs the REST smoke tests and pushes `uniplace-ai:<commit>` and `uniplace-ai:main` to Amazon ECR on
+each push to `main`. It needs the `AWS_ROLE_ARN`, `AWS_REGION` and `AWS_ACCOUNT_ID` secrets, and the AWS role must trust
+this repository (`repo:Dev-Forge-Regime/uniplace-ai:*`).
+
+The cluster runs `uniplace-ai:latest` (IBM-1st-Project `deploy/k8s/ai`), which IBM-1st-Project's `dev` pipeline still
+pushes. Move `latest` here only by running the Image workflow by hand with "promote to latest", once the UniPlace
+backend deployed with it matches this service.
