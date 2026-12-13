@@ -16,11 +16,13 @@ Groq 429 오류 시 TPD 한도가 별도인 모델로 자동 전환:
 """
 import json
 import logging
+from datetime import date, timedelta
 from unicodedata import normalize
 from itertools import count
 
 from app.config.settings import settings
 from app.core.ai_actor import authenticated_actor
+from app.core.business_time import parse_seoul_datetime, seoul_today
 from app.integrations.chat_model_client import (
     ChatEndpoint, chat_model_session, complete_with_fallback, configured_chat_endpoint,
     gemini_api_keys, model_failure_metadata,
@@ -185,19 +187,20 @@ _SYSTEM_PROMPT_TEMPLATE = """당신은 UNI PLACE 주거 플랫폼 AI입니다. �
 
   Step3 — 예약 현황 조회 (★ "추천", "예약 가능", "비는 시간", "언제 가능" 등 가용성 확인 요청 시 반드시 실행):
   ★ 날짜가 명시된 경우 → 해당 날짜로 조회
-  ★ 날짜가 없는 경우 → 오늘({today})과 내일({today}+1일 양쪽을 조회
+  ★ 날짜가 없는 경우 → 오늘({today})과 내일({today}+1일) 양쪽을 조회
   각 space_id별 별도 실행:
   Step3(query_database): SELECT sr.sr_start_at,sr.sr_end_at FROM space_reservations sr WHERE sr.space_id=<각 space_id> AND DATE(sr.sr_start_at)='YYYY-MM-DD' AND sr.sr_st NOT IN('cancelled','ended')
   Step3 규칙:
-    rows=0 → "전일 이용 가능" (시간대 임의 생성 절대 금지)
+    조회 실패 → 시간표에서 직접 확인하도록 안내
+    조회 성공 후 rows=0 → "예약 내역 없음" (이용 가능 여부는 예약 시간표에서 확인)
     rows>0 → 실제 sr_start_at~sr_end_at 값만 "예약됨" 표시
     ★ Step3 실행 없이 시간대를 만들어내는 것은 엄격히 금지
 
   출력 형식 (추천/가용성 확인 요청 시):
   📍 [building_nm] 공용공간 예약 현황
   - [space_nm] ([floor]층, 수용 [capacity]명)
-    오늘: [전일 이용 가능 / HH:MM~HH:MM 예약됨]
-    내일: [전일 이용 가능 / HH:MM~HH:MM 예약됨]
+    오늘: [예약 내역 없음 / HH:MM~HH:MM 예약됨]
+    내일: [예약 내역 없음 / HH:MM~HH:MM 예약됨]
 
   비로그인 →
     - 단순 조회 → query_database로 전체 공용공간 목록 안내 (예약 버튼 제외)
@@ -672,12 +675,66 @@ def run_tool_orchestrator(req: AiRequest) -> AiResponse:
         )
 
 
-def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
+def _space_rows(result: object) -> list[dict] | None:
+    """Only an explicit successful list can represent a calendar with no reservations."""
+    if not isinstance(result, dict) or result.get("success") is not True or result.get("error"):
+        return None
+    rows = result.get("data")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not row for row in rows):
+        return None
+    meta = result.get("meta", {})
+    if not isinstance(meta, dict):
+        return None
+    total = meta.get("total", len(rows))
+    if type(total) is not int or total != len(rows):
+        return None
+    return rows
+
+
+def _valid_space_id(value: object) -> bool:
+    return (type(value) is int and value > 0) or (
+        isinstance(value, str) and value.isascii() and value.isdecimal() and not value.startswith("0")
+    )
+
+
+def _space_list(result: object) -> list[dict] | None:
+    rows = _space_rows(result)
+    if rows is None:
+        return None
+    for row in rows:
+        name = row.get("space_nm")
+        if not isinstance(name, str) or not name.strip() or not _valid_space_id(row.get("space_id")):
+            return None
+    return rows
+
+
+def _space_lookup_unavailable() -> AiResponse:
+    return AiResponse(
+        answer="지금은 공용공간 예약 현황을 확인할 수 없습니다. 예약 시간표에서 직접 확인해 주세요.",
+        confidence=0.0,
+        metadata={"action_buttons": [
+            {"label": "예약 시간표 확인", "url": "/reservations/space/create", "icon": "📅"},
+        ]},
+    )
+
+
+def _reservation_times(rows: list[dict], day: str | None = None) -> list[str] | None:
+    times = []
+    for row in rows:
+        start = parse_seoul_datetime(row.get("sr_start_at"))
+        end = parse_seoul_datetime(row.get("sr_end_at"))
+        if not start or not end or start >= end or (day and start.date().isoformat() != day):
+            return None
+        times.append(f"{start:%H:%M}~{end:%H:%M}")
+    return times
+
+
+def _force_space_query(user_id: str, prompt: str, today: date | None = None) -> "AiResponse":
     """LLM이 tool을 실행하지 않을 때 공용공간 조회를 Python에서 직접 실행."""
-    import datetime as _dt
     import difflib as _difflib
     import re as _re2
 
+    today = today or seoul_today()
     # 예약 의도 감지 — 조회는 계약 없어도 허용, 예약만 계약 필요
     _reserve_keywords = ["예약", "신청", "쓰고 싶", "이용하고 싶", "빌리고", "사용하고 싶"]
     _is_reserve = any(kw in prompt for kw in _reserve_keywords)
@@ -687,15 +744,10 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
         "sql": f"SELECT b.building_id, b.building_nm FROM contract c JOIN rooms r ON c.room_id=r.room_id JOIN building b ON r.building_id=b.building_id WHERE c.user_id='{user_id}' AND c.contract_st='active' LIMIT 1",
         "description": "계약 빌딩 조회"
     }, user_id)
-    _s1_data = (_s1 or {}).get("data") or []
+    _s1_data = _space_rows(_s1)
+    if _s1_data is None:
+        return _space_lookup_unavailable()
     if not _s1_data:
-        _s1_err = (_s1 or {}).get('error', '')
-        _s1_success = (_s1 or {}).get('success', False)
-        if not _s1_success and _s1_err:
-            return AiResponse(
-                answer="공용공간 정보를 불러오는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.",
-                confidence=0.95,
-            )
         # 예약 요청이면 계약 필요 안내
         if _is_reserve:
             return AiResponse(
@@ -715,7 +767,9 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
             ),
             "description": "전체 공용공간 목록 조회"
         }, user_id)
-        _all_data = (_all or {}).get("data") or []
+        _all_data = _space_list(_all)
+        if _all_data is None:
+            return _space_lookup_unavailable()
         if not _all_data:
             return AiResponse(answer="현재 등록된 공용공간이 없습니다.", confidence=0.90)
 
@@ -727,14 +781,14 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
         # 건물별 그룹
         _by_b: dict[str, list] = {}
         for _row in _all_data:
-            _bnm = _row.get("building_nm", "기타")
+            _bnm = str(_row.get("building_nm") or "기타")
             _by_b.setdefault(_bnm, []).append(_row)
 
         _lines = ["공용공간 목록입니다.\n"]
         for _bnm, _rows in _by_b.items():
             _lines.append(f"**{_bnm}**")
             for _r in _rows:
-                _opt = _OPT_MAP.get(str(_r.get("space_options", "")).lower(), _r.get("space_options", ""))
+                _opt = _OPT_MAP.get(str(_r.get("space_options", "")).lower(), str(_r.get("space_options") or ""))
                 _lines.append(
                     f"- {_r.get('space_nm')} ({_r.get('space_floor')}층, "
                     f"수용 {_r.get('space_capacity')}명{', ' + _opt if _opt else ''})"
@@ -747,12 +801,16 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
         )
     _building_id = _s1_data[0].get("building_id")
     _building_nm = _s1_data[0].get("building_nm", "")
+    if not _valid_space_id(_building_id):
+        return _space_lookup_unavailable()
 
     _s2 = execute_tool("query_database", {
         "sql": f"SELECT cs.space_id, cs.space_nm, cs.space_capacity, cs.space_floor, cs.space_options FROM common_space cs WHERE cs.building_id={_building_id}",
         "description": "공용공간 목록 조회"
     }, user_id)
-    _s2_data = (_s2 or {}).get("data") or []
+    _s2_data = _space_list(_s2)
+    if _s2_data is None:
+        return _space_lookup_unavailable()
     logger.info("[ToolOrchestrator] Space query rows=%d", len(_s2_data))
     if not _s2_data:
         return AiResponse(answer=f"{_building_nm} 건물에 등록된 공용공간이 없습니다.", confidence=0.90)
@@ -888,25 +946,26 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
     _target_dates = []  # 조회할 날짜 목록 (단일 또는 오늘+내일)
     _dm = _re2.search(r"(\d{4}-\d{2}-\d{2})", prompt)
     if _dm:
-        _target_dates = [_dm.group(1)]
+        try:
+            _target_dates = [date.fromisoformat(_dm.group(1)).isoformat()]
+        except ValueError:
+            return AiResponse(answer="날짜를 확인한 뒤 YYYY-MM-DD 형식으로 다시 입력해 주세요.", confidence=0.0)
+    elif "오늘" in prompt or "내일" in prompt:
+        _target_dates = [(today + timedelta(days=i)).isoformat()
+                         for i, word in enumerate(("오늘", "내일")) if word in prompt]
     else:
         _wmap = {"월": 0, "화": 1, "수": 2, "목": 3, "금": 4, "토": 5, "일": 6}
         _found_weekday = False
         for _wd, _wn in _wmap.items():
             if _wd + "요일" in prompt or _wd + "날" in prompt:
-                _today_d = _dt.date.today()
-                _diff = (_wn - _today_d.weekday()) % 7 or 7
-                _target_dates = [(_today_d + _dt.timedelta(days=_diff)).strftime("%Y-%m-%d")]
+                _diff = (_wn - today.weekday()) % 7 or 7
+                _target_dates = [(today + timedelta(days=_diff)).isoformat()]
                 _found_weekday = True
                 break
         # 날짜/요일 미언급 + "추천", "예약 가능", "비는 시간", "언제" 포함 → 오늘+내일 자동 조회
-        _availability_keywords = ["추천", "예약 가능", "비는", "언제", "가능한", "이용 가능", "빈 시간"]
-        if not _found_weekday and any(kw in prompt for kw in _availability_keywords):
-            _today_d = _dt.date.today()
-            _target_dates = [
-                _today_d.strftime("%Y-%m-%d"),
-                (_today_d + _dt.timedelta(days=1)).strftime("%Y-%m-%d"),
-            ]
+        _availability_keywords = ["추천", "예약가능", "예약현황", "비는", "언제", "가능한", "이용가능", "빈시간"]
+        if not _found_weekday and any(kw in _prompt_norm for kw in _availability_keywords):
+            _target_dates = [today.isoformat(), (today + timedelta(days=1)).isoformat()]
 
     _OPT_MAP = {
         "fitness": "피트니스", "gym": "헬스장", "lounge": "라운지",
@@ -919,8 +978,8 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
         _snm  = _sp.get("space_nm", "")
         _flr  = _sp.get("space_floor", "")
         _cap  = _sp.get("space_capacity", "")
-        _raw_opt = _sp.get("space_options", "")
-        _opt  = _OPT_MAP.get(str(_raw_opt).lower(), _raw_opt)
+        _raw_opt = str(_sp.get("space_options") or "")
+        _opt  = _OPT_MAP.get(_raw_opt.lower(), _raw_opt)
         _lines.append(f"**{_snm}** ({_flr}층, 수용인원 {_cap}명{', ' + _opt if _opt else ''})")
         if _target_dates:
             for _date in _target_dates:
@@ -928,16 +987,15 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
                     "sql": f"SELECT sr.sr_start_at, sr.sr_end_at FROM space_reservations sr WHERE sr.space_id={_sid} AND DATE(sr.sr_start_at)='{_date}' AND sr.sr_st NOT IN('cancelled','ended')",
                     "description": f"{_snm} {_date} 예약현황"
                 }, user_id)
-                _s3_data = (_s3 or {}).get("data") or []
-                if _s3_data:
-                    _slots = ", ".join([
-                        f"{str(r.get('sr_start_at',''))[11:16]}~{str(r.get('sr_end_at',''))[11:16]}"
-                        for r in _s3_data
-                    ])
-                    _lines.append(f"  · {_date}: {_slots} 예약됨")
-                else:
-                    _lines.append(f"  · {_date}: 전일 이용 가능")
+                _s3_data = _space_rows(_s3)
+                times = _reservation_times(_s3_data, _date) if _s3_data is not None else None
+                if times is None:
+                    return _space_lookup_unavailable()
+                status = f"{', '.join(times)} 예약됨" if times else "예약 내역 없음"
+                _lines.append(f"  · {_date}: {status}")
         _lines.append("")  # 공간 간 빈 줄
+    if _target_dates:
+        _lines.append("예약 가능 시간은 예약 시간표에서 확인해 주세요.")
 
     return AiResponse(
         answer="\n".join(_lines),
@@ -1349,8 +1407,9 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         "openai": settings.openai_model,
         "gemini": settings.gemini_model,
     }.get(provider, settings.groq_model)
+    today = seoul_today()
     _today_prompt = _SYSTEM_PROMPT_TEMPLATE.format(
-        today=__import__("datetime").date.today().strftime("%Y-%m-%d"),
+        today=today.isoformat(),
         DB_SCHEMA=DB_SCHEMA
     )
     # ── 동적 alias 섹션 주입 (건물/공용공간/상품 목록) ───────────────────────
@@ -1487,7 +1546,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         _space_keywords = get_space_keywords()
         if user_id and any(kw in prompt for kw in _space_keywords):
             logger.warning("[ToolOrchestrator] stop + 공용공간 키워드 → _force_space_query")
-            return _force_space_query(user_id, prompt)
+            return _force_space_query(user_id, prompt, today)
         logger.info("[ToolOrchestrator] 직접 답변 model=%s", used_model)
         clean_answer, buttons = _extract_buttons(raw_content)
         if not clean_answer and buttons:
@@ -1534,7 +1593,7 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         _space_keywords = get_space_keywords()
         if user_id and any(kw in prompt for kw in _space_keywords):
             logger.warning("[ToolOrchestrator] tool_calls 비어있음 + 공용공간 키워드 → 강제 DB 조회")
-            return _force_space_query(user_id, prompt)
+            return _force_space_query(user_id, prompt, today)
         cleaned = _clean_function_call_text(raw_content)
         if not cleaned or _is_tool_call_json(cleaned):
             cleaned = "죄송합니다, 답변을 생성하지 못했습니다. 다시 질문해 주세요."
@@ -1553,6 +1612,9 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     all_context: list[str] = []
     tool_result_msgs       = []
     _actual_space_list     = []  # Step2 common_space 실제 조회 결과 저장
+    _had_space_query = False
+    _has_sr_query = False
+    _has_rr_query = False
     tour_slot_results = []
     policy_lookup = PolicyLookup([])
     policy_requested = False
@@ -1601,16 +1663,28 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         if tool_name == "get_tour_available_slots":
             tour_slot_results.append(result)
 
+        if isinstance(result, dict) and result.get("error") == "AUTH_REQUIRED":
+            return AiResponse(
+                answer="해당 정보를 조회할 권한이 없습니다. 로그인 상태를 확인해 주세요.",
+                confidence=0.95,
+                metadata={"action_buttons": [{"label": "로그인하기", "url": "/login", "icon": "🔐"}]},
+            )
+
+        # A failed or incomplete space lookup must never reach the model as a free calendar.
+        sql = str(tool_args.get("sql", "")).lower()
+        is_schedule = "space_reservations" in sql
+        is_spaces = "common_space" in sql
+        if tool_name in ("query_database", "query_my_data") and (is_spaces or is_schedule):
+            rows = _space_rows(result)
+            if rows is None:
+                return _space_lookup_unavailable()
+            if (is_schedule and "sr_start_at" in sql and "sr_end_at" in sql
+                    and _reservation_times(rows) is None):
+                return _space_lookup_unavailable()
+
         # ★ Step2 결과 상세 로그 — 실패 원인 파악용
         if not result.get("success"):
             logger.error("[ToolOrchestrator] Tool execution failed tool=%s", logged_tool)
-            # AUTH_REQUIRED: 로그인은 됐으나 권한 없음 (서버측 거부)
-            if result.get("error") == "AUTH_REQUIRED":
-                return AiResponse(
-                    answer="해당 정보를 조회할 권한이 없습니다. 로그인 상태를 확인해 주세요.",
-                    confidence=0.95,
-                    metadata={"action_buttons": [{"label": "로그인하기", "url": "/login", "icon": "🔐"}]},
-                )
             # DB 오류 시 LLM이 재시도 JSON을 출력하지 않도록 명시적 실패 메시지 주입
             result = {
                 "success": False,
@@ -1631,32 +1705,16 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
 
         context_docs = format_tool_result(tool_name, result)
 
-        # ★ common_space 조회 결과 저장 (hallucination 방지용)
-        _sql_str = str(tool_args.get("sql", ""))
-        if (tool_name == "query_database"
-                and "common_space" in _sql_str
-                and "space_reservations" not in _sql_str
-                and result.get("success")
-                and result.get("data")):
-            _actual_space_list = result["data"]
-            logger.info("[ToolOrchestrator] common_space 실제 조회 결과 저장: %d건", len(_actual_space_list))
-
-        # ★ space_reservations 조회 결과가 비어있으면 "예약 없음" 명시 주입
-        # → LLM이 임의 시간대를 hallucination하는 것 방지
-        if (tool_name == "query_database"
-                and result.get("success")
-                and not (result.get("data") or [])
-                and "space_reservations" in str(tool_args.get("sql", ""))):
-            explicit_msg = "tool 조회 결과: rows=0. 이 날짜에 예약된 시간대가 전혀 없습니다. 반드시 '전일 이용 가능'으로만 답할 것. 어떤 시간대도 임의로 생성하지 말 것."
-            context_docs = [explicit_msg]
-            logger.info("[ToolOrchestrator] space_reservations rows=0 → 전일이용가능 명시 주입")
-
-        # 예약 기록은 시간표의 예약 가능 여부를 대신할 수 없다.
-        if (tool_name == "query_database"
-                and result.get("success")
-                and not (result.get("data") or [])
-                and "room_reservation" in str(tool_args.get("sql", ""))):
-            context_docs = ["조회된 투어 예약 기록이 없습니다. 예약 가능한 시간은 get_tour_available_slots로 확인하세요."]
+        if tool_name == "query_database":
+            _had_space_query |= is_spaces
+            _has_sr_query |= is_schedule
+            _has_rr_query |= "room_reservation" in sql
+            if is_spaces and not is_schedule and result.get("data"):
+                _actual_space_list = result["data"]
+            if is_schedule and not result["data"]:
+                context_docs = ["조회된 공용공간 예약 내역이 없습니다. 이용 가능 시간은 예약 시간표에서 확인하세요."]
+            if "room_reservation" in sql and result.get("success") and not result.get("data"):
+                context_docs = ["조회된 투어 예약 기록이 없습니다. 예약 가능한 시간은 get_tour_available_slots로 확인하세요."]
 
         all_context.extend(context_docs)
         tool_result_msgs.append({
@@ -1665,47 +1723,15 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
             "content":      "\n".join(context_docs),
         })
 
-    # ── space_reservations 결과 검증: hallucination 방지 ─────────────────────────
-    # tool 실행 중 space_reservations 조회가 있었다면 결과를 직접 context에 명시
-    _sr_results = []
-    for tc in tool_calls:
-        try:
-            _args = json.loads(tc.function.arguments or "{}")
-        except Exception:
-            _args = {}
-        if tc.function.name == "query_database" and "space_reservations" in str(_args.get("sql", "")):
-            _sr_results.append(_args)
-
-    # ★ Step3 직전 강제 지시 주입 (공간목록 + 예약현황 hallucination 방지)
-    # tool 결과에서 실제 조회된 공간 목록 추출
-    _actual_spaces = []
-    _has_sr_query = False
-    _has_rr_query = False  # room_reservation 조회 여부
-    for tc in tool_calls:
-        try:
-            _args = json.loads(tc.function.arguments or "{}")
-        except Exception:
-            _args = {}
-        _sql = str(_args.get("sql", ""))
-        if tc.function.name == "query_database" and "common_space" in _sql and "space_reservations" not in _sql:
-            # Step2 결과에서 실제 공간 추출
-            for _msg in tool_result_msgs:
-                if _msg.get("tool_call_id") == tc.id:
-                    _actual_spaces.append(_msg.get("content", ""))
-        if tc.function.name == "query_database" and "space_reservations" in _sql:
-            _has_sr_query = True
-        if tc.function.name == "query_database" and "room_reservation" in _sql:
-            _has_rr_query = True
-
     anti_hallucination_parts = []
-    if _actual_spaces:
+    if _had_space_query:
         anti_hallucination_parts.append(
             "⚠️ 공간 목록은 반드시 위 tool 결과에 있는 공간만 사용하세요. "
             "tool 결과에 없는 공간(라운지, 스터디룸 등)을 임의로 추가하는 것은 엄격히 금지입니다."
         )
     if _has_sr_query:
         anti_hallucination_parts.append(
-            "⚠️ 예약 현황: rows=0인 공간은 반드시 '전일 이용 가능'으로만 표시하세요. "
+            "⚠️ 예약 현황: rows=0은 예약 내역이 없다는 뜻입니다. 이용 가능 시간은 예약 시간표로 안내하세요. "
             "임의의 시간대를 만들지 마세요. rows>0이면 실제 sr_start_at~sr_end_at만 표시하세요."
         )
     if _has_rr_query:
@@ -1725,16 +1751,12 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
 
     # ★ 핵심: common_space 조회가 없고 공용공간 키워드면 → Python이 직접 강제 실행
     _space_keywords = get_space_keywords()
-    _had_space_query = any(
-        tc.function.name == "query_database" and "common_space" in str(json.loads(tc.function.arguments or "{}").get("sql",""))
-        for tc in tool_calls
-    )
     _had_building_result = any("building_id" in c for c in all_context)
 
     if (not _had_space_query and _had_building_result
             and user_id and any(kw in prompt for kw in _space_keywords)):
         logger.warning("[ToolOrchestrator] common_space 조회 누락 → _force_space_query 강제 실행")
-        return _force_space_query(user_id, prompt)
+        return _force_space_query(user_id, prompt, today)
 
     if anti_hallucination_parts:
         logger.info("[ToolOrchestrator] Added availability context spaces=%d", len(_actual_space_list))
@@ -2204,7 +2226,7 @@ def _normalize_prod_nm_in_sql(sql: str) -> str:
     return pattern.sub(_wrap2, sql)
 
 def _build_messages(prompt: str, history: list[dict], user_id: str | None, system_prompt: str | None = None) -> list[dict]:
-    system = system_prompt or _SYSTEM_PROMPT_TEMPLATE.format(today=__import__("datetime").date.today().strftime("%Y-%m-%d"), DB_SCHEMA=DB_SCHEMA)
+    system = system_prompt or _SYSTEM_PROMPT_TEMPLATE.format(today=seoul_today().isoformat(), DB_SCHEMA=DB_SCHEMA)
     if user_id:
         system += f"\n\n[현재 로그인 사용자 ID: {user_id}]"
         system += "\n★ " + "/".join(get_space_keywords()[:8]) + " 언급 즉시 → query_my_data(계약 빌딩 조회) → query_database(공간 목록) 순서로 실행. 되묻기 금지."
