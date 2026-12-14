@@ -483,20 +483,27 @@ def download_payment_order_form(
     )
 
 # ── admin stock alerts ───────────────────────────────────────────────────────
-@router.get("/admin/stock-alerts")
-def get_stock_alerts(adminId: str = "", x_internal_token: str | None = Header(default=None)) -> dict:
+@router.get("/admin/stock-alerts", responses={
+    401: {"description": "Internal authentication required"},
+    503: {"description": "Stock alerts unavailable"},
+})
+def get_stock_alerts(response: Response, adminId: str = "", x_internal_token: str | None = Header(default=None)) -> dict:
     """
     챗봇 open 시 호출 — 오늘 재고 부족 알림 반환.
     부족 상품 없으면 {"alert": null} 반환.
     """
-    _require_internal_token(x_internal_token, "Internal stock alerts are unavailable")
+    response.headers["Cache-Control"] = "no-store"
     try:
+        _require_internal_token(x_internal_token, "Internal stock alerts are unavailable")
         from app.services.monitor.stock_alert_service import get_pending_alert
         message = get_pending_alert(adminId)
         return {"alert": message}
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+        raise
     except Exception as exc:
         logger.warning("[stock-alerts] Failed type=%s", type(exc).__name__)
-        return {"alert": None}
+        raise HTTPException(503, "Internal stock alerts are unavailable", headers={"Cache-Control": "no-store"}) from None
 
 
 @router.get("/admin/rag/status")
