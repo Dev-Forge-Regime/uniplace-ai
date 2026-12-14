@@ -82,6 +82,31 @@ This check sends a Korean phrase through synthesis, validates the WAV and posts 
 recognition. It requires model access or a populated local model cache. The ordinary test suite
 uses synthetic inference responses so it can run offline.
 
+### Measure HTTP latency
+
+Run `python tests/benchmark_http.py` on Linux with either Python 3.11 installation. The script
+starts a private loopback server over a passed TCP socket and uses a temporary policy directory.
+The four cases cover recommendations with 5 and 50 spaces, file search across 50 synthetic
+policies under a tenant role and opening a verified policy revision. The benchmark disables
+startup tasks, Milvus and external model calls. No existing policy files or accounts are needed.
+
+To compare the current checkout with a trusted local revision, run the following from this
+repository. The two servers share the same fixtures and alternate first place each round.
+
+```bash
+baseline=$(mktemp -d)
+git archive 30e1997 app data | tar -x -C "$baseline"
+python tests/benchmark_http.py --baseline "$baseline" --batch-size 80 > "$baseline/latency.json"
+```
+
+Each case runs four rounds with one client and four rounds with eight concurrent clients.
+`--batch-size` sets requests per round across all clients and must be divisible by eight.
+The JSON reports median and nearest-rank p95 in milliseconds from sending the request through
+receiving the full body, excluding warm-up. It also records response SHA-256 hashes. The run
+fails on a wrong recommendation, unexpected source, changed response bytes or incorrect access
+after losing a role, revising a document or withdrawing it. These measurements describe the
+local fixture workload and will vary with host load.
+
 ## Image
 
 The Image workflow runs the REST smoke tests and pushes `uniplace-ai:<commit>` and `uniplace-ai:main` to Amazon ECR on
