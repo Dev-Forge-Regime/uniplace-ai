@@ -431,6 +431,7 @@ if loaded:
         headers = {"X-Internal-Token": "synthetic-alert-token"}
         with (
             patch.object(settings, "ai_internal_token", headers["X-Internal-Token"]),
+            patch.object(settings, "stock_alert_state_dir", ""),
             patch.object(stock, "_last_alert", None),
             patch.object(stock, "datetime") as clock,
             patch.object(stock, "execute_tool", side_effect=[{"success": False}, {"success": True, "data": rows}]) as tool,
