@@ -45,6 +45,43 @@ permissions, credential rotation and policy indexing in a temporary Compose proj
 
 The container image runs the same app (`uvicorn app.main:app` on port 8000).
 
+### Choose a runtime
+
+The default `requirements.txt` and Docker build retain the full service, including local BGE
+embeddings and speech. The search profile runs the same text and document APIs with file-based
+policy search and optional Milvus using OpenAI or WatsonX embeddings. It omits PyTorch,
+SentenceTransformers, Whisper, MeloTTS, the speech dictionaries and FFmpeg. Use a fresh Python
+3.11 environment for this profile so previous speech packages cannot mask missing dependencies.
+
+```bash
+python -m pip install -r requirements/search.txt
+python -m pip check
+python -m unittest discover -s tests -p check_search_runtime.py
+uvicorn app.main:app --port 8000
+```
+
+Build and check the search image locally with the same isolated test used on pull requests.
+
+```bash
+docker build --build-arg INSTALL_PROFILE=search -t uniplace-search:test .
+docker run --rm --network none -v "$PWD/tests:/app/tests:ro" uniplace-search:test \
+  python -m unittest discover -s tests -p check_search_runtime.py
+```
+
+The image published by the existing release job continues to use the full profile. Keep the
+full install for `EMBEDDING_PROVIDER=bge`. Speech pins live in `requirements/speech.txt`.
+For a local full installation, provision FFmpeg and libsndfile, install `requirements.txt`,
+then run `python -m unidic download`. Provision the MeloTTS tokenizers, Korean model and
+the configured Whisper model before running the explicit Korean round trip.
+
+```bash
+python -m unittest discover -s tests -p check_korean_voice.py
+```
+
+This check sends a Korean phrase through synthesis, validates the WAV and posts the result to
+recognition. It requires model access or a populated local model cache. The ordinary test suite
+uses synthetic inference responses so it can run offline.
+
 ## Image
 
 The Image workflow runs the REST smoke tests and pushes `uniplace-ai:<commit>` and `uniplace-ai:main` to Amazon ECR on

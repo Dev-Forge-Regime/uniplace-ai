@@ -25,6 +25,11 @@ from app.voice.tts.melo_tts import MeloTTS
 
 
 class RequestTracingTest(unittest.TestCase):
+    def setUp(self):
+        # These tests provide the inference functions, even in a search-only install.
+        self.enterContext(patch.object(settings, "voice_enabled", True))
+        self.enterContext(patch("app.api.v1.speech.engine_installed", return_value=True))
+
     def test_httpx2_transport_does_not_log_request_urls(self):
         transport_logger = logging.getLogger("httpx2")
         with patch.object(transport_logger, "handle", wraps=transport_logger.handle) as write_log:

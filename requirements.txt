@@ -1,35 +1,7 @@
-# Runtime and HTTP
-fastapi==0.165.1
-# FastAPI 0.165.1 calls the pre-1.46 OpenTelemetry logging API.
-opentelemetry-api==1.45.3
-uvicorn[standard]==0.55.0
-pydantic==2.14.4
-pydantic-settings==2.16.4
-PyJWT==2.15.1
-openpyxl==3.1.5
-python-multipart==0.0.34
-httpx==0.28.1
-requests==2.34.2
+# Full installation used by existing deployments.
+-r requirements/search.txt
+-r requirements/speech.txt
 
-# Model providers and vector search
-openai==3.63.0
-ibm-watsonx-ai==1.9.1
-pymilvus==3.0.4
-
-# MeloTTS pins Transformers 4.27.4 and librosa 0.9.1.
-# Keep the embedding and numerical stack compatible with that speech backend.
-faster-whisper==1.2.1
-melotts @ git+https://github.com/myshell-ai/MeloTTS.git@209145371cff8fc3bd60d7be902ea69cbdb7965a
-python-mecab-ko==1.3.7
-python-mecab-ko-dic==2.1.1.post2
-unidic==1.1.0
-setuptools>=80,<81
+# Local BGE embeddings share the Transformers version required by MeloTTS.
 sentence-transformers==2.2.2
 huggingface-hub==0.25.2
-soxr==1.2.0
-
-# Search and image processing
-ddgs==9.16.1
-Pillow==13.0.0
-opencv-python-headless==4.11.0.86
-numpy==1.26.4

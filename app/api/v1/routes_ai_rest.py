@@ -26,6 +26,7 @@ from app.config.settings import resolve_runtime_path, settings
 from app.core.request_trace import time_model_call
 from app.api.v1.contract import CONTRACT_VERSION, INTENT_CONTRACT
 from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
+from app.api.v1.speech import SpeechRoute
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
 from app.services.building_status import BuildingStatusCounts
@@ -36,6 +37,7 @@ from app.services.rag.index_pipeline import get_rag_status
 from app.services.rag.policy_access import allowed_policy_audiences
 from app.services.rag.policy_document import read_policy_file
 from app.services.rag.reindex_daemon import trigger_reindex
+from app.voice import SpeechEngineUnavailable
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
@@ -599,11 +601,17 @@ def _voice_model(slots: BoundedSemaphore, service: str):
         if pipeline is None:
             raise HTTPException(503, f"{service} 서비스 미준비")
         yield pipeline
+    except SpeechEngineUnavailable as exc:
+        logger.warning("Speech engine %s unavailable type=%s", service, type(exc.__cause__).__name__)
+        raise HTTPException(503, f"{service} 서비스 미준비", headers={"Cache-Control": "no-store"}) from None
     finally:
         slots.release()
 
 
-@router.post("/voice/stt")
+speech_router = APIRouter(route_class=SpeechRoute, responses={503: {"description": "Speech unavailable or busy"}})
+
+
+@speech_router.post("/voice/stt")
 def speech_to_text(
     response: Response,
     file: UploadFile = File(...),
@@ -638,7 +646,7 @@ def speech_to_text(
     response.headers["Cache-Control"] = "no-store"
     return {"text": result.text, "language": result.language}
 
-@router.post("/voice/tts")
+@speech_router.post("/voice/tts")
 def text_to_speech(
     text: str = Form(...),
     lang: Optional[str] = Form(None),
@@ -660,6 +668,9 @@ def text_to_speech(
         raise HTTPException(500, "음성 합성 중 오류가 발생했습니다.") from None
     media_types = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
     return Response(content=result.audio_bytes, media_type=media_types[output_format], headers={"Cache-Control": "no-store"})
+
+
+router.include_router(speech_router)
 
 
 # ── inspections ───────────────────────────────────────────────────────────────

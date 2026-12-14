@@ -9,6 +9,8 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional, Iterator
 
+from app.voice import SpeechEngineUnavailable
+
 logger = logging.getLogger(__name__)
 
 
@@ -75,11 +77,8 @@ class WhisperSTT:
                 compute_type=self.compute_type,
             )
             logger.info("Whisper model loaded ✓")
-        except ImportError:
-            raise ImportError(
-                "faster-whisper가 설치되지 않았습니다.\n"
-                "설치: pip install faster-whisper"
-            )
+        except Exception as exc:
+            raise SpeechEngineUnavailable("Whisper") from exc
 
     def transcribe(
         self,
