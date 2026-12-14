@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass, field
 
 import httpx
+from anyio.lowlevel import checkpoint
 from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 
@@ -99,6 +100,7 @@ async def _call_gemini(request_body: dict, keys: tuple[str, ...]) -> httpx.Respo
             client.post, url, headers={"x-goog-api-key": keys[first]}, json=request_body,
         )
         if response.status_code == 429 and len(keys) > 1:
+            await checkpoint()
             alternate = keys[(first + 1) % len(keys)]
             response = await time_async_model_call(
                 client.post, url, headers={"x-goog-api-key": alternate}, json=request_body,
