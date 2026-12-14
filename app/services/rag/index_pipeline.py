@@ -14,7 +14,7 @@ from app.config.settings import settings
 from app.integrations.milvus_client import embed_text, embedding_model_identity
 from app.services.rag.policy_access import policy_audience
 from app.services.rag.policy_document import (
-    POLICY_SOURCE_SUFFIXES, chunk_policy_text, policy_row_text, structured_policy_rows,
+    POLICY_SOURCE_SUFFIXES, chunk_policy_text, is_source_file, policy_row_text, structured_policy_rows,
 )
 
 logger = logging.getLogger(__name__)
@@ -197,10 +197,9 @@ def _load_source_documents(source_dir: Path) -> list[dict[str, Any]]:
         for directory, _, names in os.walk(source_dir, onerror=_raise_scan_error)
         for name in names
     )
-    manifest = Path(settings.rag_manifest_path).resolve()
     for path in files:
         suffix = path.suffix.lower()
-        if suffix not in POLICY_SOURCE_SUFFIXES or path.is_symlink() or path.resolve() == manifest:
+        if suffix not in POLICY_SOURCE_SUFFIXES or not is_source_file(path):
             continue
         raw = path.read_bytes()
         content = raw.decode("utf-8")
