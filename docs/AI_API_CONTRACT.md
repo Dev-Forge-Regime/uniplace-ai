@@ -252,6 +252,39 @@ The Kubernetes deployment mounts an order-form volume at `PAYMENT_ORDER_OUTPUT_D
 process can read the same files. When migrating from container-local storage, copy the workbooks together
 with their `.requests` receipts and `.expirations` markers to keep the original links and retention deadlines.
 
+### Purchase order notifications
+
+Deploy Spring with the V27 notification receipt table and configure `SPRING_BASE_URL` and the shared
+`AI_INTERNAL_TOKEN` before setting `PAYMENT_ORDER_NOTIFICATION_VIA_SPRING=true`. The default is
+`false`. With the option enabled, newly completed requests with a `requestId` use the generating
+administrator's in-app inbox. Each completed request retains its delivery method across restarts and
+configuration changes. Older webhook receipts and orders without a request ID keep their original behavior.
+
+The workbook can be `ready` in all three states below. Read `metadata.event_status` independently.
+
+| Status | Retryable | Meaning |
+| --- | --- | --- |
+| `pending` | true | The workbook and receipt are saved. Delivery has yet to start. |
+| `unconfirmed` | true | The attempt was recorded. The notice may already be in the inbox. |
+| `sent` | false | Spring confirmed a committed in-app notice for the same action ID. |
+
+To retry, the generating administrator calls
+`POST /api/ai/payment/order-form/requests/{requestId}/notification/retry` without a body. Spring checks
+the current role and forwards the same owner and token headers as the status lookup to
+`POST /api/v1/ai/payments/order-forms/requests/{requestId}/notification/retry`. The response has the
+same shape as the status lookup. A concurrent attempt returns the current state. A status lookup,
+file download or order replay never sends another notice. Only show a retry action for an explicit
+`retryable: true`. An older webhook's `unconfirmed` state carries no safe retry guarantee.
+
+FastAPI sends `actionId`, `requestId` and `ownerId` with `X-Internal-Token` to Spring's
+`POST /api/v1/ai/order-notifications`. Every attempt reuses the same action ID. Only HTTP 200 with
+`status` equal to `accepted` and a matching `actionId` confirms delivery. Spring commits the receipt
+and the notice together. A retry after a lost response returns the original acknowledgement even
+if the administrator has since deleted the notice.
+
+Run `python -m unittest discover -s tests -p 'test_order_form_retries.py'` to check concurrent delivery,
+missing acknowledgements, storage failures, and prior webhook receipts.
+
 ### Document downloads
 
 Payment summaries keep the `/api/files/{id}/download` URL and use the authenticated owner recorded

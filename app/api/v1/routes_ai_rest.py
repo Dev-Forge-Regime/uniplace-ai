@@ -347,13 +347,30 @@ def payment_order_form_status(
     request_id: str, x_internal_token: str | None = Header(default=None),
     x_order_owner: str | None = Header(default=None),
 ) -> JSONResponse:
-    from app.services.document.order_form_requests import OrderFormFileUnavailable, OrderFormRequestInvalid, get_order_form_status
+    return _order_form_request_state(request_id, x_internal_token, x_order_owner, retry=False)
 
-    _require_internal_token(x_internal_token, "Internal document access is unavailable")
+
+@router.post("/payments/order-forms/requests/{request_id}/notification/retry")
+def retry_payment_order_form_notification(
+    request_id: str, x_internal_token: str | None = Header(default=None),
+    x_order_owner: str | None = Header(default=None),
+) -> JSONResponse:
+    return _order_form_request_state(request_id, x_internal_token, x_order_owner, retry=True)
+
+
+def _order_form_request_state(
+    request_id: str, internal_token: str | None, encoded_owner: str | None, *, retry: bool,
+) -> JSONResponse:
+    from app.services.document.order_form_requests import (
+        OrderFormFileUnavailable, OrderFormRequestInvalid, get_order_form_status, retry_order_form_notification,
+    )
+
+    _require_internal_token(internal_token, "Internal document access is unavailable")
     headers = {"Cache-Control": "no-store"}
-    owner = _decode_document_owner(x_order_owner, headers)
+    owner = _decode_document_owner(encoded_owner, headers)
+    state = retry_order_form_notification if retry else get_order_form_status
     try:
-        status = get_order_form_status(owner, request_id)
+        status = state(owner, request_id)
     except OrderFormRequestInvalid as exc:
         raise HTTPException(400, str(exc), headers=headers) from exc
     except (OrderFormFileUnavailable, OrderFormRetentionUnavailable, OSError):
