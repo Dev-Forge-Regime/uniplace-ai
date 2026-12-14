@@ -28,6 +28,7 @@ from app.api.v1.contract import CONTRACT_VERSION, INTENT_CONTRACT
 from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
+from app.services.building_status import BuildingStatusCounts
 from app.services.document.order_form_retention import OrderFormRetentionUnavailable, order_form_retention_state
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
@@ -322,6 +323,28 @@ def _require_internal_token(provided: str | None, unavailable: str) -> None:
         raise HTTPException(503, unavailable)
     if not compare_digest(internal_token.encode(), (provided or "").encode()):
         raise HTTPException(401, "Unauthorized internal caller")
+
+
+@router.post("/buildings/status-summary", response_model=dict[str, str], responses={
+    401: {"description": "Internal authentication required"},
+    413: {"description": "Request body exceeds 4096 bytes"},
+    422: {"description": "Invalid building status counts"},
+    503: {"description": "Building summaries unavailable"},
+}, openapi_extra={"requestBody": {"required": True, "content": {
+    "application/json": {"schema": BuildingStatusCounts.model_json_schema()},
+}}})
+async def building_status_summary(request: Request, x_internal_token: str | None = Header(default=None)):
+    _require_internal_token(x_internal_token, "Building summaries unavailable")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4096:
+            raise HTTPException(413, "Building summary exceeds the allowed size")
+        body.extend(chunk)
+    try:
+        counts = BuildingStatusCounts.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(422, "Invalid building status counts") from None
+    return JSONResponse({"answer": counts.summary()}, headers={"Cache-Control": "no-store"})
 
 
 def _decode_document_owner(encoded_owner: str | None, headers: dict[str, str] | None = None) -> str:
