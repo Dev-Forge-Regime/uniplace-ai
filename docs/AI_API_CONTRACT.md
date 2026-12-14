@@ -481,6 +481,9 @@ Errors contain `detail.code` and `detail.message`.
 `BEFORE` errors identify a problem with the previous photo after the current photo has been
 validated. A busy worker, missing key, provider failure, invalid model response, or deadline returns 503.
 Each worker handles up to two inspection comparisons at a time.
+If the caller disconnects, the server skips analysis that has yet to start or cancels the active
+model request. A local image comparison already running in a worker thread retains its slot until
+the comparison finishes. The server then releases the slot without starting the model.
 Run `python -m unittest discover -s tests -p 'test_inspection_images.py'` to exercise these outcomes
 with synthetic photos and provider responses.
 

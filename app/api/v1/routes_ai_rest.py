@@ -14,10 +14,13 @@ from pathlib import Path
 import tempfile
 from urllib.parse import quote
 
+from anyio import create_task_group
+from anyio.lowlevel import checkpoint
 from fastapi import APIRouter, Body, Depends, File, Form, UploadFile, HTTPException, Header, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from app.config.settings import resolve_runtime_path, settings
 from app.core.request_trace import time_model_call
@@ -709,21 +712,49 @@ def _read_inspection_photo(encoded: str, side: str, label: str):
     }}},
 )
 async def inspection_image_compare(request: Request):
-    from app.services.inspection.damage_analyzer import analyze_damage
-    from app.services.inspection.image_diff import MAX_ENCODED_IMAGE_BYTES, compare_images
+    from app.services.inspection.image_diff import MAX_ENCODED_IMAGE_BYTES
 
     limit = 2 * MAX_ENCODED_IMAGE_BYTES + 4096
     body = bytearray()
-    async for chunk in request.stream():
-        if len(chunk) > limit - len(body):
-            raise _inspection_error(413, "REQUEST_TOO_LARGE", "점검 요청이 허용 용량을 초과했습니다.")
-        body.extend(chunk)
-
     try:
-        req = await run_in_threadpool(InspectionImageRequest.model_validate_json, body)
-    except ValidationError:
-        raise _inspection_error(400, "REQUEST_INVALID", "점검 요청 형식이 올바르지 않습니다.") from None
-    del body
+        async for chunk in request.stream():
+            if len(chunk) > limit - len(body):
+                raise _inspection_error(413, "REQUEST_TOO_LARGE", "점검 요청이 허용 용량을 초과했습니다.")
+            body.extend(chunk)
+    except ClientDisconnect:
+        return Response(status_code=204)
+
+    response: Response | InspectionImageResponse = Response(status_code=204)
+    failure = None
+    async with create_task_group() as tasks:
+        async def cancel_on_disconnect():
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+            tasks.cancel_scope.cancel()
+
+        # The receive channel is now free because request.stream() consumed the full body.
+        tasks.start_soon(cancel_on_disconnect)
+        try:
+            await checkpoint()
+            req = await run_in_threadpool(InspectionImageRequest.model_validate_json, body)
+            del body
+            response = await _compare_inspection_images(req)
+        except ValidationError:
+            failure = _inspection_error(400, "REQUEST_INVALID", "점검 요청 형식이 올바르지 않습니다.")
+        except Exception as exc:
+            # Raise outside the task group so FastAPI receives the original HTTP exception.
+            failure = exc
+        finally:
+            tasks.cancel_scope.cancel()
+
+    if failure is not None:
+        raise failure
+    return response
+
+
+async def _compare_inspection_images(req: InspectionImageRequest) -> InspectionImageResponse:
+    from app.services.inspection.damage_analyzer import analyze_damage
+    from app.services.inspection.image_diff import compare_images
 
     try:
         after = await run_in_threadpool(_read_inspection_photo, req.after_image_b64, "AFTER", "현재")
@@ -745,6 +776,8 @@ async def inspection_image_compare(request: Request):
                 ai_summary="이전 점검 대비 유의미한 변화가 감지되지 않았습니다.",
             )
 
+        # Let a queued disconnect cancel the request before invoking the model.
+        await checkpoint()
         analysis = await analyze_damage(
             after_image_b64=req.after_image_b64,
             diff_image_b64=diff_result.diff_image_b64,
