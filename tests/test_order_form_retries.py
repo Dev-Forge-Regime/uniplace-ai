@@ -14,11 +14,13 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
 from app.config.settings import settings
 from app.main import app
+from app.services.actions import order_form_delivery
 from app.services.document import order_form_generator, order_form_requests, order_form_retention
 
 
@@ -43,6 +45,7 @@ class OrderFormRetriesTest(unittest.TestCase):
         stack.enter_context(patch.object(settings, "ai_internal_token", "synthetic-download-token"))
         stack.enter_context(patch.object(settings, "document_output_dir", str(self.drafts)))
         stack.enter_context(patch.object(settings, "action_webhook_url", ""))
+        stack.enter_context(patch.object(settings, "payment_order_notification_via_spring", False))
         self.payload = {"userId": "test-admin", "slots": {
             "requestId": "a" * 32, "buildingId": 2, "approved": True,
             "approvedItems": [{"prod_nm": "테스트 품목", "order_qty": 2, "unit_price": 3500}],
@@ -60,6 +63,125 @@ class OrderFormRetriesTest(unittest.TestCase):
 
     def order_status(self, owner="test-admin"):
         return self.client.get(f"{self.path}/requests/{self.payload['slots']['requestId']}", headers=self.order_headers(owner))
+
+    def retry_notification(self, owner="test-admin", *, headers=None):
+        path = f"{self.path}/requests/{self.payload['slots']['requestId']}/notification/retry"
+        return self.client.post(path, headers=self.order_headers(owner) if headers is None else headers)
+
+    def test_retry_requires_the_owner_and_a_matching_receipt_and_preserves_the_workbook(self):
+        request_id = self.payload["slots"]["requestId"]
+        action_id = order_form_requests._paths_for("test-admin", request_id).action_id
+        acknowledgement = {"actionId": action_id, "status": "accepted"}
+        with (
+            patch.object(settings, "payment_order_notification_via_spring", True),
+            patch.object(settings, "spring_base_url", "http://spring.invalid/"),
+            patch.object(order_form_requests, "publish_action_event") as webhook,
+            patch.object(order_form_delivery.httpx, "post", side_effect=[
+                httpx.ReadTimeout("lost acknowledgement"),
+                httpx.Response(200, json={**acknowledgement, "actionId": "0" * 64}),
+                httpx.Response(200, json={**acknowledgement, "status": "pending"}),
+                httpx.Response(503, json=acknowledgement),
+                httpx.Response(200, text="invalid"),
+                httpx.Response(200, json=acknowledgement),
+            ]) as send,
+        ):
+            created = self.submit_order(json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            metadata = created.json()["metadata"]
+            self.assertEqual(metadata["event_status"], {"status": "unconfirmed", "retryable": True})
+            link = f"{self.path}/downloads/{metadata['file_name']}"
+            workbook = self.client.get(link, headers=self.order_headers()).content
+            self.assertTrue(workbook.startswith(b"PK"))
+            self.assertEqual(self.submit_order(json=self.payload).json(), created.json())
+            ready = self.order_status().json()
+            self.assertEqual(ready["status"], "ready")
+            self.assertEqual(ready["metadata"], metadata)
+            self.assertEqual(self.retry_notification(headers={}).status_code, 401)
+            self.assertEqual(self.retry_notification(headers={**self.order_headers(), "X-Order-Owner": "%%%"}).status_code, 400)
+            self.assertEqual(self.retry_notification("another-admin").json(), {"status": "missing"})
+            send.assert_called_once()
+            for _ in range(4):
+                self.assertEqual(self.retry_notification().json(), ready)
+            sent = self.retry_notification()
+            self.assertEqual(sent.headers["cache-control"], "no-store")
+            self.assertEqual(sent.json()["metadata"], {**metadata, "event_status": {"status": "sent", "retryable": False}})
+            self.assertEqual(self.retry_notification().json(), sent.json())
+            self.assertEqual(self.order_status().json(), sent.json())
+            self.assertEqual(self.client.get(link, headers=self.order_headers()).content, workbook)
+            self.assertEqual(send.call_count, 6)
+            for call in send.call_args_list:
+                self.assertEqual(call.args, ("http://spring.invalid/api/v1/ai/order-notifications",))
+                self.assertEqual(call.kwargs["headers"]["X-Internal-Token"], "synthetic-download-token")
+                self.assertEqual(call.kwargs["json"], {
+                    "actionId": action_id, "requestId": request_id, "ownerId": "test-admin",
+                })
+            webhook.assert_not_called()
+
+    def test_lock_failure_leaves_a_ready_workbook_and_an_explicitly_retryable_notification(self):
+        paths = order_form_requests._paths_for("test-admin", self.payload["slots"]["requestId"])
+        blocked = paths.lock.with_suffix(".notification.lock")
+        blocked.mkdir(parents=True)
+        with patch.object(order_form_requests, "send_order_form_notification", return_value=True) as send:
+            with patch.object(settings, "payment_order_notification_via_spring", True):
+                created = self.submit_order(json=self.payload)
+            self.assertEqual(created.status_code, 200, created.text)
+            self.assertEqual(created.json()["metadata"]["event_status"], {"status": "pending", "retryable": True})
+            self.assertEqual(self.order_status().json()["status"], "ready")
+            blocked.rmdir()
+            send.assert_not_called()
+            self.assertEqual(self.retry_notification().json()["metadata"]["event_status"]["status"], "sent")
+            send.assert_called_once()
+
+    def test_a_lost_local_receipt_retries_the_same_action_only_while_the_workbook_is_available(self):
+        save = order_form_requests._save_receipt
+
+        def fail_confirmation(path, receipt):
+            if receipt.get("metadata", {}).get("event_status", {}).get("status") == "sent":
+                raise PermissionError
+            save(path, receipt)
+
+        with (
+            patch.object(settings, "payment_order_notification_via_spring", True),
+            patch.object(order_form_requests, "send_order_form_notification", return_value=True) as send,
+        ):
+            with patch.object(order_form_requests, "_save_receipt", side_effect=fail_confirmation):
+                metadata = self.submit_order(json=self.payload).json()["metadata"]
+            self.assertEqual(metadata["event_status"], {"status": "unconfirmed", "retryable": True})
+            self.assertEqual(self.order_status().json()["metadata"], metadata)
+            workbook = self.output / metadata["file_name"]
+            staged = workbook.rename(workbook.with_suffix(".staged"))
+            self.assertEqual(self.retry_notification().json(), {"status": "unavailable"})
+            staged.rename(workbook)
+            with patch.object(order_form_retention, "time", return_value=10**12):
+                self.assertEqual(self.retry_notification().json(), {"status": "expired"})
+            send.assert_called_once()
+            self.assertEqual(self.retry_notification().json()["metadata"]["event_status"]["status"], "sent")
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+
+    def test_retry_during_delivery_observes_the_receipt_without_waiting_or_sending_again(self):
+        started, release = Event(), Event()
+
+        def delayed_ack(*_):
+            started.set()
+            return release.wait(8)
+
+        with (
+            patch.object(settings, "payment_order_notification_via_spring", True),
+            patch.object(order_form_requests, "send_order_form_notification", side_effect=delayed_ack) as send,
+            ThreadPoolExecutor(max_workers=2) as workers,
+        ):
+            first = workers.submit(self.submit_order, json=self.payload)
+            try:
+                self.assertTrue(started.wait(5))
+                state = workers.submit(self.retry_notification).result(timeout=3).json()
+                self.assertEqual(state, self.order_status().json())
+                self.assertEqual(state["status"], "ready")
+                self.assertEqual(state["metadata"]["event_status"], {"status": "unconfirmed", "retryable": True})
+            finally:
+                release.set()
+            self.assertEqual(first.result().json()["metadata"]["event_status"]["status"], "sent")
+            send.assert_called_once()
 
     def test_order_write_routes_require_the_authenticating_service_and_matching_owner(self):
         suggestion_path = "/api/v1/ai/payments/order-suggestions"
@@ -619,6 +741,12 @@ class OrderFormRetriesTest(unittest.TestCase):
         self.assertEqual(recovered["metadata"], retry.json()["metadata"])
         self.assertEqual(len(list(self.output.glob("*.xlsx"))), 1)
         events.assert_called_once()
+        with (
+            patch.object(settings, "payment_order_notification_via_spring", True),
+            patch.object(order_form_requests, "send_order_form_notification") as send,
+        ):
+            self.assertEqual(self.retry_notification().json(), recovered)
+            send.assert_not_called()
 
     def test_expiration_releases_bytes_and_keeps_the_replay_receipt(self):
         with (
@@ -703,7 +831,12 @@ with redirect_stdout(sys.stderr):
 
     client = TestClient(app)
     with patch.object(order_form_requests, "publish_action_event", side_effect=publish):
-        if mode == "after_workbook":
+        if mode == "before_notification":
+            # The completed receipt must be durable before the very first delivery attempt.
+            with patch.object(order_form_requests, "retry_order_form_notification", side_effect=lambda *_: os._exit(77)):
+                client.post(path, json=payload, headers=headers(owner)).raise_for_status()
+            raise RuntimeError("The notification checkpoint was not reached")
+        elif mode == "after_workbook":
             with patch.object(order_form_generator, "register_order_form_expiration", side_effect=stop_after_workbook):
                 client.post(path, json=payload, headers=headers(owner)).raise_for_status()
             raise RuntimeError("The workbook checkpoint was not reached")
@@ -735,6 +868,7 @@ print(json.dumps(result))
                 "AI_INTERNAL_TOKEN": self.order_headers()["X-Internal-Token"],
                 "PAYMENT_ORDER_TEMPLATE_PATH": str(self.template),
                 "PAYMENT_ORDER_OUTPUT_DIR": str(output),
+                "PAYMENT_ORDER_NOTIFICATION_VIA_SPRING": "true" if mode == "before_notification" else "false",
                 "RAG_MANIFEST_PATH": str(self.output.parent / "manifest.json"),
                 "MILVUS_URI": "", "SPRING_BASE_URL": "", "ACTION_WEBHOOK_URL": "",
             },
@@ -754,6 +888,25 @@ print(json.dumps(result))
         events = (self.output.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual([json.loads(event) for event in events], [Path(file_name).stem.removeprefix("purchase_order_")])
         return recovered
+
+    def test_restart_after_the_completed_receipt_preserves_a_pending_delivery(self):
+        stopped = self.order_process("before_notification", self.output)
+        self.assertEqual(stopped.returncode, 77, stopped.stderr)
+        workbook, = self.output.glob("*.xlsx")
+        original = workbook.read_bytes()
+        with patch.object(order_form_requests, "send_order_form_notification", return_value=True) as send:
+            status = self.order_status().json()
+            self.assertEqual(status["status"], "ready")
+            self.assertEqual(status["metadata"]["event_status"], {"status": "pending", "retryable": True})
+            self.assertEqual(self.submit_order(json=self.payload).json()["metadata"], status["metadata"])
+            send.assert_not_called()
+            for _ in range(2):
+                confirmed = self.retry_notification().json()["metadata"]
+                self.assertEqual(confirmed["event_status"], {"status": "sent", "retryable": False})
+                self.assertEqual(confirmed["download_url"], status["metadata"]["download_url"])
+            send.assert_called_once()
+            download = self.client.get(f"{self.path}/downloads/{workbook.name}", headers=self.order_headers())
+            self.assertEqual(download.content, original)
 
     def test_replays_from_restored_storage_in_a_replacement_process(self):
         creation = self.order_process("create", self.output)

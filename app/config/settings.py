@@ -124,6 +124,7 @@ class Settings(BaseSettings):
     # ── 액션 웹훅 ─────────────────────────────────────────────────
     action_webhook_url: str = ""
     action_webhook_timeout_seconds: int = 5
+    payment_order_notification_via_spring: bool = False
 
     # ── 관리자 API ────────────────────────────────────────────────
     ai_admin_api_key: str = ""
