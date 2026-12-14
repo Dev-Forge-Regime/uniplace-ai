@@ -45,6 +45,10 @@ permissions, credential rotation and policy indexing in a temporary Compose proj
 
 The container image runs the same app (`uvicorn app.main:app` on port 8000).
 
+Daily stock alerts stay in memory by default. To share one daily result across Linux workers
+and restarts, provision the [private state directory](docs/AI_API_CONTRACT.md#daily-stock-alerts)
+and set `STOCK_ALERT_STATE_DIR` on every worker.
+
 ### Choose a runtime
 
 The default `requirements.txt` and Docker build retain the full service, including local BGE

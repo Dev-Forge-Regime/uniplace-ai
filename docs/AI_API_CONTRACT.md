@@ -583,11 +583,43 @@ parameters and read through the same public view (`AiPublicReads`):
 | `list_rooms_for_embedding` | none | `python -m app.ai.room_embed` (needs `SPRING_BASE_URL` and `AI_INTERNAL_TOKEN`) |
 | `list_low_stock_alerts` | none | Daily stock alerts for up to 50 rows. Returns building name, product name and stock below five. |
 
-The daily stock check runs after 09:00 in Asia/Seoul. It retries failed reads and saves the first
-successful result for the day. Spring serves `GET /ai/admin/stock-alerts` to administrators with
-`data.alert` set to the message or `null`. Spring supplies `X-Internal-Token` to the FastAPI endpoint.
-Deploy the Spring change first when updating the services separately. The chat shows the message
-once per administrator and Seoul calendar date in the browser.
+## Daily stock alerts
+
+Spring checks administrator access for `GET /ai/admin/stock-alerts` and supplies
+`X-Internal-Token` to `GET /api/v1/ai/admin/stock-alerts`. FastAPI reads the current
+result without querying stock and returns `{"alert": "<message>"}` or `{"alert": null}`.
+The optional `adminId` parameter does not grant access. Missing or invalid credentials
+return 401. An unconfigured token or an unreadable daily result returns 503. All these
+responses set `Cache-Control: no-store`. Spring exposes the message as `data.alert`.
+Deploy the Spring change first when updating the services separately.
+
+The daemon checks every ten minutes starting at 09:00 Asia/Seoul. It retries failures
+and saves the first successful result, including an empty list. The API returns `null`
+before publication, for an empty list and from Seoul midnight until the next result.
+The browser tracks which administrator has seen the message for that Seoul calendar day.
+
+Leave `STOCK_ALERT_STATE_DIR` unset for in-memory state per process. For multiple Linux
+workers or persistence across restarts, configure all workers together.
+
+1. Provision the same persistent directory on every worker, owned by the service UID
+   with mode `0700`. Set `STOCK_ALERT_STATE_DIR` to its absolute path. Keep it private
+   and separate from uploads, documents, order forms, RAG files and any static paths.
+   The service does not create the directory. Ensure the directory exists only on the
+   mounted volume so a lost mount cannot leave a usable local directory.
+2. Use a filesystem supporting cross-worker `flock`, atomic same-directory replacement,
+   immediate visibility and file and directory `fsync`. Keep clocks synchronized.
+   Workers serialize the Spring lookup with `stock-alert.lock`. They replace
+   `stock-alert.json` with the Seoul date and formatted message, using an empty string
+   for a successful empty list. Readers see a complete snapshot without waiting on
+   the lookup. An interruption before publication can lead to another lookup.
+3. Keep both files in place. On storage errors, restore the mount or permissions.
+   For a corrupt or lost snapshot, stop writers, restore the last valid state from
+   backup and restart the workers. A live worker never switches to memory on error.
+   Loss of both files is indistinguishable from a new installation and can cause
+   another lookup. The next successful day replaces the previous snapshot.
+
+Run `python -m unittest discover -s tests -p 'test_daily_stock_alerts.py'` on Linux
+to check two simultaneous workers and a restart with synthetic stock.
 
 ## Building status summaries
 

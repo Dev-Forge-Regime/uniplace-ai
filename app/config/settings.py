@@ -129,6 +129,7 @@ class Settings(BaseSettings):
 
     # ── 관리자 API ────────────────────────────────────────────────
     ai_admin_api_key: str = ""
+    stock_alert_state_dir: str = ""
 
     # ── 기타 ──────────────────────────────────────────────────────
     legacy_execute_enabled: bool = True
