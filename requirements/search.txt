@@ -1,0 +1,23 @@
+# Runtime and HTTP
+fastapi==0.165.1
+# FastAPI 0.165.1 calls the pre-1.46 OpenTelemetry logging API.
+opentelemetry-api==1.45.3
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+PyJWT==2.15.1
+openpyxl==3.1.5
+python-multipart==0.0.34
+httpx==0.28.1
+requests==2.34.2
+
+# Model providers and vector search
+openai==3.63.0
+ibm-watsonx-ai==1.9.1
+pymilvus==3.0.4
+
+# Search and image processing
+ddgs==9.16.1
+Pillow==13.0.0
+opencv-python-headless==4.11.0.86
+numpy==1.26.4
