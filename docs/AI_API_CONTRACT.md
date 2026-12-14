@@ -582,3 +582,22 @@ successful result for the day. Spring serves `GET /ai/admin/stock-alerts` to adm
 `data.alert` set to the message or `null`. Spring supplies `X-Internal-Token` to the FastAPI endpoint.
 Deploy the Spring change first when updating the services separately. The chat shows the message
 once per administrator and Seoul calendar date in the browser.
+
+## Building status summaries
+
+Spring calls `POST /api/v1/ai/buildings/status-summary` with `X-Internal-Token` after checking
+access to one building and one scope. Spring computes the counts. The only request fields
+are `scope` and `counts`. For example, `{"scope":"CONTRACT_READ","counts":{"requested":1,"active":2}}`
+returns `{"answer":"계약 총 3건입니다. 신청 1건, 진행 중 2건입니다."}` with `Cache-Control: no-store`.
+An empty map or all-zero counts produce an explicit empty result.
+
+| Scope | Accepted status keys |
+|---|---|
+| `CONTRACT_READ` | `requested`, `approved`, `active`, `ended`, `cancelled` |
+| `INSPECTION_READ` | `issue_detected`, `analysis_failed`, `analysis_pending`, `analysis_running`, `analysis_cancelled`, `no_change`, `completed` |
+
+Missing or invalid credentials return 401. An unconfigured `AI_INTERNAL_TOKEN` returns 503.
+The endpoint rejects bodies larger than 4096 bytes with 413. Unknown fields, mixed scopes,
+identifiers, and values outside the nonnegative signed 64-bit integer range return 422.
+Formatting is deterministic and requires no database or external model. Deploy this endpoint
+before enabling summaries in Spring. Spring rechecks access after the call.
