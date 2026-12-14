@@ -1,0 +1,8 @@
+# MeloTTS pins Transformers 4.27.4 and librosa 0.9.1.
+faster-whisper==1.2.1
+melotts @ git+https://github.com/myshell-ai/MeloTTS.git@209145371cff8fc3bd60d7be902ea69cbdb7965a
+python-mecab-ko==1.3.7
+python-mecab-ko-dic==2.1.1.post2
+unidic==1.1.0
+setuptools>=80,<81
+soxr==1.2.0

@@ -456,6 +456,12 @@ returns 413, and empty input or invalid synthesis parameters return 422. Each wo
 runs one recognition and one synthesis at a time. A busy engine returns 503 with
 `Retry-After: 1`. Temporary audio files are cleaned up when processing succeeds or fails.
 
+With `VOICE_ENABLED=false` or a missing engine package, the corresponding audio route returns
+503 before parsing the form or uploaded file. Unavailable model weights and dictionary loading
+failures also return 503. These responses have `Cache-Control: no-store` and omit `Retry-After`.
+The text routes, including `/api/v1/ai/chat/voice-assistant` for already transcribed text,
+remain available. The [search profile](../README.md#choose-a-runtime) omits both audio engines.
+
 ### Facility inspection comparison
 
 `POST /api/v1/ai/inspections/image-compare` accepts `after_image_b64`, `space_type`, and

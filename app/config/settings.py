@@ -113,6 +113,7 @@ class Settings(BaseSettings):
     ai_document_retention_days: PositiveInt = 30
 
     # ── 음성 ──────────────────────────────────────────────────────
+    voice_enabled: bool = True
     voice_input_dir: str = str(BASE_DIR / "voice_input")
     voice_output_dir: str = str(BASE_DIR / "voice_output")
     voice_max_upload_bytes: PositiveInt = 50 * 1024 * 1024
