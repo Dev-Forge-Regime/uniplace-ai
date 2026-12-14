@@ -116,6 +116,31 @@ class PolicyAccessTest(unittest.TestCase):
         self.assertEqual(healthy["answer"], NO_POLICY_EVIDENCE)
         self.assertNotIn("policy_source_unavailable", healthy["metadata"])
 
+    def test_manifest_identity_is_checked_again_after_replacement_for_search_index_and_source(self):
+        policy = self.source / "release.json"
+        text = "임시자료검증 개정판"
+        policy.write_text(json.dumps([{"text": text}]), encoding="utf-8")
+        manifest = Path(settings.rag_manifest_path)
+        headers = self.authorized("admin")
+        reference = self.search_reply(headers, prompt="임시자료검증")["metadata"]["policy_sources"][0]
+
+        def open_source():
+            return self.client.post("/api/v1/ai/policies/source", headers=headers, json={"slots": reference})
+
+        self.assertEqual(open_source().status_code, 200)
+        for link in (manifest.hardlink_to, manifest.symlink_to):
+            with self.subTest(link=link.__name__):
+                link(policy)
+                self.assertEqual(self.search_reply(headers, prompt="임시자료검증")["metadata"]["policy_sources"], [])
+                indexed = index_pipeline._load_source_documents(self.source)
+                self.assertNotIn(text, [doc["text"] for doc in indexed])
+                self.assertEqual(open_source().status_code, 404)
+                replacement = self.source / "replacement.tmp"
+                replacement.write_text("{}", encoding="utf-8")
+                replacement.replace(manifest)
+                self.assertEqual(open_source().json()["answer"], text)
+                manifest.unlink()
+
     def test_only_inaccessible_directories_in_the_callers_audience_degrade_search(self):
         def source_walk(root, *, onerror):
             directories = ["tenant", "admin"]
