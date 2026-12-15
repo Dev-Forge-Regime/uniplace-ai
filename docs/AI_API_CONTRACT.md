@@ -358,9 +358,17 @@ strategy to replace the collection when changing the embedding dimension.
 
 #### Restoring a policy index
 
-Restore the complete policy tree (including audience directories) before starting the workers.
-Check the file inventory against the backup. A missing policy in a partial restore looks like a
-retired policy. Keep search traffic paused during recovery. A normal `no_changes` result only
+Pause search traffic and stop all writers to the collection before restoring files. Set
+`RAG_RESTORE_MODE=true` on **every** worker that will start during recovery. This setting
+defaults to `false`. Disabling `RAG_AUTO_REINDEX_ENABLED` alone still allows the startup
+scan. In restore mode, startup, scheduled, ordinary and `force=true` jobs skip indexing
+before creating any lock files. Manual attempts return HTTP 200 with `status=skipped`
+and `reason=restore_mode`. Verify `restore_mode=true` on each worker via the authenticated
+status endpoint. The mode does not change search permissions or disable reads.
+
+Restore the complete policy tree, including audience directories. Check the file inventory
+against the backup **before** requesting reconciliation. A missing policy in a partial
+restore looks like a retired policy. A normal `no_changes` result only
 checks the manifest fingerprint and collection existence. Two snapshots can have the same
 number of rows and different content.
 
@@ -376,6 +384,10 @@ and source access for each audience before resuming traffic. Retry with `reconci
 after resolving errors. An empty restore returns `empty_restore_source` without deleting
 rows. An ID already held by another owner blocks incremental writes with `policy_id_conflict`.
 Resolve ownership or select a dedicated collection before retrying.
+
+Reconciliation leaves restore mode enabled. After verifying the result, restart all workers
+with `RAG_RESTORE_MODE=false` and confirm the setting on each worker. Normal indexing
+again treats an empty source directory as an intentional removal of all policy rows.
 
 Run `python -m unittest discover -s tests -p 'test_rag_reindex.py'` for reindex regression coverage.
 On Linux, run `python -m unittest discover -s tests -p 'test_shared_rag_reindex.py'` for
