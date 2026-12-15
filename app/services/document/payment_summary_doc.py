@@ -23,7 +23,7 @@ from app.services.document.payment_excel_loader import load_payment_slots_from_e
 
 logger = logging.getLogger(__name__)
 _SEOUL = ZoneInfo("Asia/Seoul")
-_PAYMENT_STATUS_LABELS = {
+PAYMENT_STATUS_LABELS = {
     "paid": "결제완료", "ready": "결제대기", "pending": "처리중", "cancelled": "취소됨",
     "failed": "결제실패", "disputed": "분쟁중",
 }
@@ -241,7 +241,7 @@ def _build_payment_document_summary(req: AiRequest) -> tuple[str, dict]:
     payment_source = raw_source if isinstance(raw_source, dict) else None
     paid_at     = str(req.get_slot("paid_at") or "-")
     payment_status = str(req.get_slot("payment_st") or "unknown").strip().lower()
-    status_label = _PAYMENT_STATUS_LABELS.get(payment_status, "미확인")
+    status_label = PAYMENT_STATUS_LABELS.get(payment_status, "미확인")
     target_type = str(req.get_slot("target_type") or "general")
     supplier    = str(req.get_slot("supplier_name") or "")
     items       = req.get_slot("items") or []
