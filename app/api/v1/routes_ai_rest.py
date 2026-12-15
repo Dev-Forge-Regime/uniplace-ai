@@ -264,6 +264,35 @@ def payment_summary(
         return parsed
     return execute_ai_request(parsed, use_intent_router=True)
 
+
+@router.post("/payments/monthly-statements", response_model=AiResponse,
+             responses={**ERROR_RESPONSES, **_DOCUMENT_AUTH_RESPONSES})
+def monthly_payment_statement(
+    response: Response, payload: Dict[str, Any] = Body(...), x_internal_token: str | None = Header(default=None),
+    x_document_owner: str | None = Header(default=None),
+) -> AiResponse:
+    _require_internal_token(x_internal_token, "Internal document service is unavailable")
+    owner = _decode_document_owner(x_document_owner)
+    if payload.get("userId") != owner:
+        raise HTTPException(403, "Document owner does not match the request")
+
+    from app.services.document.monthly_payment_statement import MonthlyStatement, export_statement
+
+    try:
+        statement = MonthlyStatement.model_validate(payload.get("slots"))
+    except ValidationError:
+        raise HTTPException(422, "Invalid monthly payment statement") from None
+    try:
+        download_url = export_statement(statement, owner)
+    except Exception as exc:
+        logger.warning("Monthly payment statement export failed type=%s", type(exc).__name__)
+        raise HTTPException(503, "Monthly payment statement unavailable") from None
+    response.headers["Cache-Control"] = "no-store"
+    return AiResponse(answer="월별 결제 내역이 준비되었습니다.", metadata={
+        "month": statement.month, "payment_count": len(statement.payments), "download_url": download_url,
+    })
+
+
 @router.post("/payments/status-summaries", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_status(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     return _run(payload, structured_intent="PAYMENT_STATUS_SUMMARY")
