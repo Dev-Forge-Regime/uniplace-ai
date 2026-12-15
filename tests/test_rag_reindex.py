@@ -9,10 +9,25 @@ from uuid import uuid4
 from app.config.settings import settings
 from app.integrations import milvus_client
 from app.services.rag import index_pipeline
-from app.services.rag.reindex_daemon import run_scheduled_reindex
+from app.services.rag.reindex_daemon import run_scheduled_reindex, trigger_reindex
 
 
 class RagReindexScheduleTest(unittest.TestCase):
+    def test_missing_source_is_not_created_for_its_lock(self):
+        source = Path(self.enterContext(TemporaryDirectory())) / "offline"
+        with patch.multiple(settings, rag_source_dir=str(source), rag_manifest_path=str(source / "index.json"),
+                            milvus_uri="http://fixture.invalid", milvus_collection="test"):
+            self.assertEqual(trigger_reindex()["reason"], "source_dir_missing")
+            self.assertFalse(source.exists())
+
+    def test_file_only_search_requires_no_writable_index_directory(self):
+        source = Path(self.enterContext(TemporaryDirectory()))
+        (source / "notice.txt").write_text("운영 안내", encoding="utf-8")
+        with patch.multiple(settings, rag_source_dir=str(source), rag_manifest_path=str(source / "index.json"),
+                            milvus_uri=""):
+            self.assertEqual(trigger_reindex()["reason"], "milvus_not_configured")
+            self.assertEqual(list(source.iterdir()), [source / "notice.txt"])
+
     def test_scheduler_waits_before_the_first_run_and_stops_on_shutdown(self):
         lifecycle = Mock()
         lifecycle.wait.side_effect = [False, True]
@@ -68,6 +83,26 @@ class RagReindexTest(unittest.TestCase):
             collection_name=self.collection, filter="", output_fields=["id", "text", "version", "source"],
             limit=40, consistency_level="Strong",
         )
+
+    @unittest.skipUnless(os.name == "posix", "Shared index locking requires POSIX")
+    def test_unusable_lock_preserves_the_previous_index_until_recovery(self):
+        policy = self.source / "guide.txt"
+        policy.write_text("기존 계약 안내", encoding="utf-8")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        previous = self.manifest.read_bytes()
+        old_rows = self.rows()
+        lock = Path(f"{self.manifest}.lock")
+        self.assertTrue(lock.is_file())
+        lock.unlink()
+        lock.symlink_to(policy)
+        policy.write_text("개정된 계약 안내", encoding="utf-8")
+        self.assertEqual(trigger_reindex(force=True), {"status": "error", "reason": "reindex_lock_unavailable"})
+        self.assertEqual(self.manifest.read_bytes(), previous)
+        self.assertEqual(self.rows(), old_rows)
+        self.assertEqual(self.embed.call_count, 1)
+        lock.unlink()
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        self.assertEqual([row["text"] for row in self.rows()], ["개정된 계약 안내"])
 
     def test_replaces_legacy_rows_and_prunes_revised_and_retired_chunks(self):
         self.client.create_collection(

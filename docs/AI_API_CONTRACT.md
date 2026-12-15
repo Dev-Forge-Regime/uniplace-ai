@@ -333,6 +333,20 @@ process, startup, scheduled indexing, and manual requests share the same reindex
 After startup indexing, the scheduler waits for `RAG_REINDEX_INTERVAL_SECONDS` before its first
 scheduled run when `RAG_AUTO_REINDEX_ENABLED` is enabled. Shutdown interrupts that wait.
 
+For multiple Linux workers indexing the same Milvus collection, mount the same policy files
+and the same writable **directory** containing `RAG_MANIFEST_PATH` on each worker. Use the
+same model and indexing settings. The directory must support cross-worker `flock` and
+atomic file replacement. The service locks a persistent sibling named
+`<RAG_MANIFEST_PATH>.lock` before scanning. A waiting worker reads the newly published
+manifest and skips an unchanged index. An explicit `force=true` still runs in turn.
+Process exit releases the lock. The next run retries unfinished work. Keep the lock
+file in place during operation. Separate local filesystems cannot coordinate workers.
+
+If locking fails, the job reports `status=error` and `reason=reindex_lock_unavailable`.
+Restore the shared directory and permissions before retrying. Search and source retrieval
+do not wait for the writer. Without a configured Milvus collection, file search requires
+no lock file. Non-POSIX runtimes retain process-local locking.
+
 Incremental indexing synchronizes Milvus with the policy corpus in `RAG_SOURCE_DIR`. Each chunk has a
 stable ID based on its relative file path and position. A successful reindex replaces amended chunks
 and removes retired chunks, including rows written by the earlier positional-ID indexer. An empty
@@ -343,6 +357,8 @@ provider outage. A model change or `force=true` re-embeds the remaining chunks. 
 strategy to replace the collection when changing the embedding dimension.
 
 Run `python -m unittest discover -s tests -p 'test_rag_reindex.py'` for reindex regression coverage.
+On Linux, run `python -m unittest discover -s tests -p 'test_shared_rag_reindex.py'` for
+multi-process publication and recovery.
 To run the same cases and verify search results against Milvus, set
 `UNIPLACE_RAG_TEST_MILVUS_URI` to an isolated Milvus instance. The suite uses temporary collections
 and deterministic fixture embeddings.

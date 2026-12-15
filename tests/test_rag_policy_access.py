@@ -193,6 +193,22 @@ class PolicyAccessTest(unittest.TestCase):
         self.assertEqual(restored.status_code, 200)
         self.assertEqual(restored.json()["answer"], self.tenant)
 
+    @unittest.skipUnless(os.name == "posix", "Shared index locking requires POSIX")
+    def test_failed_index_lock_keeps_existing_source_links_scoped_to_the_reader(self):
+        headers = self.authorized("tenant")
+        reference = next(source for source in self.search_reply(headers)["metadata"]["policy_sources"]
+                         if source["path"] == "tenant/residents.txt")
+        Path(f"{settings.rag_manifest_path}.lock").mkdir()
+        with patch.multiple(settings, ai_admin_api_key="test-key", milvus_uri="http://fixture.invalid"):
+            for route in ("admin/rag/reindex-if-changed", "rag/reindex"):
+                response = self.client.post(f"/api/v1/ai/{route}", headers={"X-AI-Admin-Key": "test-key"})
+                self.assertEqual(response.json(), {"status": "error", "reason": "reindex_lock_unavailable"})
+            url = "/api/v1/ai/policies/source"
+            result = self.client.post(url, headers=headers, json={"slots": reference})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["answer"], self.tenant)
+            self.assertEqual(self.client.post(url, json={"slots": reference}).status_code, 404)
+
     def test_source_view_rechecks_role_and_requires_the_original_revision(self):
         policy = self.source / "tenant" / "entries.json"
         rows = [
