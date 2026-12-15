@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -157,8 +158,7 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
         ("결제 요청 금액", _format_amount(amounts.get("requested"), currency)),
         ("실결제금액", _format_amount(amounts.get("captured"), currency)),
     ]
-    if "refunded" in amounts:
-        fields.append(("확정 환불액", _format_amount(amounts["refunded"], currency)))
+    fields.extend(_refund_fields(amounts))
     fields.extend([
         ("공급업체",   payload.get("supplier_name") or "-"),
         ("연락처",     payload.get("supplier_contact") or "-"),
@@ -214,7 +214,7 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
             c.fill = TOTAL_FILL
             c.alignment = CENTER if ci != 2 else LEFT
 
-    for i, w in enumerate([6, 22, 12, 6, 12, 14, 12, 18], 1):
+    for i, w in enumerate([24, 28, 12, 6, 12, 14, 12, 18], 1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.row_dimensions[1].height = 28
     ws.freeze_panes = "A4"
@@ -273,7 +273,7 @@ def _format_amount(value: object, currency: object) -> str:
         amount = Decimal(str(value))
     except InvalidOperation:
         return "-"
-    if not amount.is_finite() or not isinstance(currency, str) or len(currency) != 3:
+    if not amount.is_finite() or not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
         return "-"
     formatted = f"{amount:,f}"
     return f"{formatted}원" if currency == "KRW" else f"{formatted} {currency}"
@@ -300,13 +300,32 @@ def _payment_amounts(req: AiRequest, total_price: int | None) -> dict:
             "requested": str(total_price) if total_price is not None else None, "captured": None}
 
 
+def _refund_fields(amounts: dict) -> list[tuple[str, str]]:
+    if "refunded" not in amounts:
+        return []
+    captured, refunded = amounts.get("captured"), amounts["refunded"]
+    currency = amounts.get("currency")
+    net = "-"
+    if amounts.get("unit") == "major" and all(
+        isinstance(value, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value)
+        for value in (captured, refunded)
+    ):
+        # Align both decimal scales without rounding at Decimal's default 28 digits.
+        with localcontext() as context:
+            context.prec = len(captured) + len(refunded)
+            remaining = Decimal(captured) - Decimal(refunded)
+            if remaining >= 0:
+                net = _format_amount(remaining, currency)
+    return [("확정 환불액", _format_amount(refunded, currency)), ("환불 후 결제금액", net)]
+
+
 def _payment_amount_text(amounts: dict) -> str:
     currency = amounts.get("currency")
     requested = _format_amount(amounts.get("requested"), currency)
     captured = _format_amount(amounts.get("captured"), currency)
     text = f"요청 금액: {requested} | 실결제금액: {captured}"
-    if "refunded" in amounts:
-        text += f" | 확정 환불액: {_format_amount(amounts['refunded'], currency)}"
+    for label, value in _refund_fields(amounts):
+        text += f" | {label}: {value}"
     return text
 
 
