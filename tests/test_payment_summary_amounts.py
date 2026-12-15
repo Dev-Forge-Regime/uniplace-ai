@@ -144,8 +144,14 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                 patch.object(payment_summary_doc, "upload_generated_file", side_effect=upload),
                 patch.object(payment_summary_doc, "publish_action_event", return_value={"status": "sent"}),
             ):
-                for refund, expected in (({}, None), ({"refunded": None}, "-"), ({"refunded": "0"}, "0원"),
-                                         ({"refunded": "5000"}, "5,000원")):
+                for refund, expected, net in (
+                    ({}, None, None),
+                    ({"refunded": None}, "-", "-"),
+                    ({"refunded": "0"}, "0원", "10,000원"),
+                    ({"refunded": "3500"}, "3,500원", "6,500원"),
+                    ({"refunded": "10000"}, "10,000원", "0원"),
+                    ({"refunded": "10001"}, "10,001원", "-"),
+                ):
                     with self.subTest(refund=refund):
                         amounts = {"currency": "KRW", "unit": "major", "requested": "12000",
                                    "captured": "10000", **refund}
@@ -158,8 +164,10 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                             self.assertIn("실결제금액: 10,000원", result["answer"])
                             if expected is None:
                                 self.assertNotIn("확정 환불액", result["answer"])
+                                self.assertNotIn("환불 후 결제금액", result["answer"])
                             else:
                                 self.assertIn(f"확정 환불액: {expected}", result["answer"])
+                                self.assertIn(f"환불 후 결제금액: {net}", result["answer"])
                             draft = json.loads(Path(result["metadata"]["draft_path"]).read_text(encoding="utf-8"))
                             self.assertEqual(draft["payload"]["payment_amounts"], amounts)
                         metadata = document.json()["metadata"]
@@ -173,10 +181,26 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                             self.assertEqual(fields["실결제금액"], "10,000원")
                             if expected is None:
                                 self.assertNotIn("확정 환불액", fields)
+                                self.assertNotIn("환불 후 결제금액", fields)
                             else:
                                 self.assertEqual(fields["확정 환불액"], expected)
+                                self.assertEqual(fields["환불 후 결제금액"], net)
                         finally:
                             workbook.close()
+
+    def test_net_payment_preserves_decimal_precision_and_rejects_uncertain_amounts(self):
+        amounts = {"currency": "USD", "unit": "major", "captured": "12345678901234567890123456789.02",
+                   "refunded": "0.01"}
+        expected = "12,345,678,901,234,567,890,123,456,789.01 USD"
+        self.assertIn(f"환불 후 결제금액: {expected}", payment_summary_doc._payment_amount_text(amounts))
+        for change in (
+            {"captured": None}, {"captured": "-1"}, {"refunded": "-10"}, {"refunded": "NaN"},
+            {"captured": "Infinity"}, {"refunded": "not a number"}, {"currency": None},
+            {"unit": "minor"}, {"unit": None},
+        ):
+            with self.subTest(change=change):
+                text = payment_summary_doc._payment_amount_text({**amounts, **change})
+                self.assertIn("환불 후 결제금액: -", text)
 
     def test_billing_report_uses_seoul_month_and_keeps_charge_and_capture_totals_separate(self):
         endpoint = "/api/v1/ai/chat/admin-chatbot"
