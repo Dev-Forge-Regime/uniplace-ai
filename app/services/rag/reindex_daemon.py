@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from app.config.settings import settings
-from app.services.rag.index_pipeline import reindex_rag
+from app.services.rag.index_pipeline import reindex_rag, restore_mode_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,9 @@ def _lock_manifest(stack: ExitStack) -> None:
 
 
 def trigger_reindex(*, force: bool = False, reconcile: bool = False) -> dict:
+    # A paused worker must not create a lock or directory on a volume being restored.
+    if restore_mode_blocks(force=force, reconcile=reconcile):
+        return {"status": "skipped", "reason": "restore_mode"}
     with _lock, ExitStack() as stack:
         if os.name == "posix" and settings.milvus_uri and settings.milvus_collection:
             # The default manifest is inside the source tree. Do not recreate a missing

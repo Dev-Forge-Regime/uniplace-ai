@@ -49,6 +49,20 @@ class RagReindexScheduleTest(unittest.TestCase):
             run_scheduled_reindex(lifecycle)
         self.assertEqual(lifecycle.mock_calls, [])
 
+    def test_restore_mode_skips_scheduled_runs_without_touching_the_volume(self):
+        source = Path(self.enterContext(TemporaryDirectory()))
+        stop = Mock()
+        stop.wait.side_effect = [False, True]
+        with (
+            patch.multiple(settings, rag_source_dir=str(source), rag_manifest_path=str(source / "index.json"),
+                           milvus_uri="http://fixture.invalid", milvus_collection="test",
+                           rag_restore_mode=True, rag_auto_reindex_enabled=True),
+            patch.object(index_pipeline, "_load_source_documents") as scan,
+        ):
+            run_scheduled_reindex(stop)
+            scan.assert_not_called()
+            self.assertEqual(list(source.iterdir()), [])
+
 
 class RagReindexTest(unittest.TestCase):
     def setUp(self):
@@ -213,6 +227,37 @@ class RagReindexTest(unittest.TestCase):
         self.assertEqual(trigger_reindex(reconcile=True)["reason"], "empty_restore_source")
         self.assertEqual(self.manifest.read_bytes(), manifest)
         self.assertEqual([row["text"] for row in self.rows()], ["기존 정책"])
+
+    def test_restore_mode_protects_empty_and_partial_sources_until_explicit_reconciliation(self):
+        first, second = self.source / "a.txt", self.source / "b.txt"
+        first.write_text("기존 계약", encoding="utf-8")
+        second.write_text("기존 시설", encoding="utf-8")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        published = self.manifest.read_bytes()
+        self.embed.reset_mock()
+        first.unlink()
+        second.unlink()
+        paused = {"status": "skipped", "reason": "restore_mode"}
+        with patch.multiple(settings, rag_restore_mode=True, rag_reindex_strategy="rebuild"):
+            self.assertEqual(trigger_reindex(), paused)
+            self.assertEqual(trigger_reindex(reconcile=True)["reason"], "empty_restore_source")
+            first.write_text("복원한 계약", encoding="utf-8")
+            self.assertEqual(trigger_reindex(), paused)
+            self.assertEqual(trigger_reindex(force=True), paused)
+            self.assertEqual(index_pipeline.reindex_rag(force=True), paused)
+            self.embed.assert_not_called()
+            self.assertEqual(self.manifest.read_bytes(), published)
+            self.assertCountEqual([row["text"] for row in self.rows()], ["기존 계약", "기존 시설"])
+
+            second.write_text("복원한 시설", encoding="utf-8")
+            result = trigger_reindex(reconcile=True)
+            self.assertEqual(result["status"], "ok", result)
+            self.assertCountEqual([row["text"] for row in self.rows()], ["복원한 계약", "복원한 시설"])
+            self.assertEqual(trigger_reindex(), paused)
+
+        second.unlink()
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        self.assertEqual([row["text"] for row in self.rows()], ["복원한 계약"])
 
     def test_existing_foreign_id_blocks_incremental_writes_before_embedding(self):
         (self.source / "policy.txt").write_text("정책", encoding="utf-8")

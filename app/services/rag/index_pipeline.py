@@ -58,6 +58,7 @@ def get_rag_status() -> dict[str, Any]:
     return {
         "source_dir": str(Path(settings.rag_source_dir).resolve()),
         "manifest_path": str(Path(settings.rag_manifest_path).resolve()),
+        "restore_mode": settings.rag_restore_mode,
         "milvus_collection": settings.milvus_collection,
         "milvus_configured": bool(settings.milvus_uri and settings.milvus_collection),
         "milvus_collection_exists": milvus_collection_exists,
@@ -66,7 +67,13 @@ def get_rag_status() -> dict[str, Any]:
     }
 
 
+def restore_mode_blocks(*, force: bool, reconcile: bool) -> bool:
+    return settings.rag_restore_mode and (force or not reconcile)
+
+
 def reindex_rag(*, force: bool = False, reconcile: bool = False) -> dict[str, Any]:
+    if restore_mode_blocks(force=force, reconcile=reconcile):
+        return {"status": "skipped", "reason": "restore_mode"}
     source_dir = Path(settings.rag_source_dir)
     if not source_dir.is_dir():
         return {"status": "skipped", "reason": "source_dir_missing", "documents": 0}
