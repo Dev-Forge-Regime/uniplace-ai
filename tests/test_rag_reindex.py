@@ -2,6 +2,7 @@ import json
 import os
 import unittest
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
@@ -164,6 +165,69 @@ class RagReindexTest(unittest.TestCase):
         self.assertEqual(index_pipeline.reindex_rag()["indexed"], 0)
         self.embed.assert_not_called()
         self.assertEqual(self.rows(), [])
+
+    def test_reconcile_restored_sources_with_an_out_of_step_collection_of_the_same_size(self):
+        (self.source / "keep.txt").write_text("공통 규정", encoding="utf-8")
+        (self.source / "change.txt").write_text("백업 당시 규정", encoding="utf-8")
+        (self.source / "retained.txt").write_text("복원할 규정", encoding="utf-8")
+        first = trigger_reindex()
+        self.assertEqual(first["status"], "ok", first)
+        snapshot = copytree(self.source, self.source.with_name("snapshot"))
+        (self.source / "change.txt").write_text("백업 이후 개정", encoding="utf-8")
+        (self.source / "retained.txt").rename(self.source / "added.txt")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        self.client.upsert(collection_name=self.collection, data=[
+            {"id": 23, "vector": [1., 0., 0.], "text": "다른 서비스의 자료"},
+        ])
+
+        # Restore sources and their matching manifest while Milvus still has the later rows.
+        with patch.multiple(settings, rag_source_dir=str(snapshot),
+                            rag_manifest_path=str(snapshot / self.manifest.name), rag_reindex_strategy="rebuild"):
+            self.assertEqual(trigger_reindex()["reason"], "no_changes")
+            original = {row["id"]: row["text"] for row in self.rows()}
+            self.assertIn("백업 이후 개정", original.values())
+            self.embed.return_value = []
+            self.assertEqual(trigger_reindex(reconcile=True)["reason"], "embedding_failed")
+            self.assertEqual({row["id"]: row["text"] for row in self.rows()}, original)
+
+            self.embed.reset_mock()
+            self.embed.return_value = [1., 0., 0.]
+            restored = trigger_reindex(reconcile=True)
+            self.assertEqual(restored["status"], "ok", restored)
+            self.assertEqual(restored["fingerprint"], first["fingerprint"])
+            self.assertEqual((restored["reused"], restored["upserted"], restored["removed"]), (1, 2, 1))
+            self.assertEqual(self.embed.call_count, 2)
+            self.assertCountEqual([row["text"] for row in self.rows()],
+                                  ["공통 규정", "백업 당시 규정", "복원할 규정", "다른 서비스의 자료"])
+            self.embed.reset_mock()
+            verified = trigger_reindex(reconcile=True)
+            self.assertEqual((verified["reused"], verified["upserted"], verified["removed"]), (3, 0, 0))
+            self.embed.assert_not_called()
+
+    def test_reconcile_does_not_clear_an_index_when_the_restored_volume_is_empty(self):
+        policy = self.source / "guide.txt"
+        policy.write_text("기존 정책", encoding="utf-8")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        manifest = self.manifest.read_bytes()
+        policy.unlink()
+        self.assertEqual(trigger_reindex(reconcile=True)["reason"], "empty_restore_source")
+        self.assertEqual(self.manifest.read_bytes(), manifest)
+        self.assertEqual([row["text"] for row in self.rows()], ["기존 정책"])
+
+    def test_existing_foreign_id_blocks_incremental_writes_before_embedding(self):
+        (self.source / "policy.txt").write_text("정책", encoding="utf-8")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        key = self.rows()[0]["id"]
+        self.client.upsert(collection_name=self.collection, data=[
+            {"id": key, "vector": [1., 0., 0.], "text": "외부 자료", "index_owner": "other"},
+        ])
+        (self.source / "extra.txt").write_text("추가 정책", encoding="utf-8")
+        self.embed.reset_mock()
+        for reconcile in (True, False):
+            result = trigger_reindex(reconcile=reconcile)
+            self.assertEqual(result["reason"], "policy_id_conflict", result)
+            self.assertEqual([row["text"] for row in self.rows()], ["외부 자료"])
+        self.embed.assert_not_called()
 
     def test_model_change_and_force_reembed_unchanged_source(self):
         (self.source / "계약.txt").write_text("계약 이용 안내", encoding="utf-8")
