@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     rag_source_dir: str = str(BASE_DIR / "rag_docs")
     rag_manifest_path: str = str(BASE_DIR / "rag_docs" / ".manifest.json")
     rag_chunk_size: int = 500
+    rag_restore_mode: bool = False
 
     # ── 주변 부동산 매물 조회 (가격 추천 AI) ──────────────────────
     # data.go.kr에서 '오피스텔 전월세 실거래 자료' 신청 후 발급 (무료)

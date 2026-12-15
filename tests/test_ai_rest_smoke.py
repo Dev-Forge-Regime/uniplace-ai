@@ -454,6 +454,31 @@ if loaded:
             clock.now.side_effect = midnight.astimezone
             self.assertEqual(self.client.get(path, headers=headers).json(), {"alert": None})
 
+    def test_policy_restore_pauses_startup_and_requires_an_explicit_admin_reconcile(self) -> None:
+        from app.main import _run_startup_warmup_tasks
+
+        headers = {"X-AI-Admin-Key": "fixture-restore-key"}
+        paused = {"status": "skipped", "reason": "restore_mode"}
+        with (
+            patch.multiple(settings, rag_restore_mode=True, rag_auto_reindex_enabled=False, milvus_uri="",
+                           ai_admin_api_key=headers["X-AI-Admin-Key"]),
+            patch("app.main.alias_refresh"),
+            patch("app.main.start_refresh_daemon"),
+            patch("app.services.rag.reindex_daemon.reindex_rag", return_value={"status": "ok"}) as run,
+        ):
+            _run_startup_warmup_tasks(Event())
+            status = self.client.get("/api/v1/ai/admin/rag/status", headers=headers)
+            self.assertIs(status.json()["restore_mode"], True)
+            for path in ("/api/v1/ai/admin/rag/reindex-if-changed", "/api/v1/ai/rag/reindex"):
+                self.assertEqual(self.client.post(path, headers=headers).json(), paused)
+                self.assertEqual(self.client.post(path + "?force=true", headers=headers).json(), paused)
+                self.assertEqual(self.client.post(path + "?reconcile=true").status_code, 401)
+                run.assert_not_called()
+                response = self.client.post(path + "?reconcile=true", headers=headers)
+                self.assertEqual(response.json(), {"status": "ok"})
+                run.assert_called_once_with(force=False, reconcile=True)
+                run.reset_mock()
+
     def test_rag_admin_endpoints(self) -> None:
         endpoints = [
             ("GET", "/api/v1/ai/admin/rag/status"),
