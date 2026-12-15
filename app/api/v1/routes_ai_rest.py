@@ -518,9 +518,12 @@ def admin_rag_status(x_ai_admin_key: Optional[str] = Header(default=None)) -> di
 def admin_rag_reindex_if_changed(
     x_ai_admin_key: Optional[str] = Header(default=None),
     force: bool = False,
+    reconcile: bool = False,
 ) -> dict:
     _require_rag_admin_key(x_ai_admin_key)
-    return trigger_reindex(force=force)
+    if force and reconcile:
+        raise HTTPException(422, "Choose either force or reconcile")
+    return trigger_reindex(force=force, reconcile=reconcile)
 
 # ── operations ────────────────────────────────────────────────────────────────
 @router.post("/operations/roomservice-stock-monitoring", response_model=AiResponse, responses=ERROR_RESPONSES)

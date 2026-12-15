@@ -29,7 +29,7 @@ def _lock_manifest(stack: ExitStack) -> None:
     fcntl.flock(fd, fcntl.LOCK_EX)
 
 
-def trigger_reindex(*, force: bool = False) -> dict:
+def trigger_reindex(*, force: bool = False, reconcile: bool = False) -> dict:
     with _lock, ExitStack() as stack:
         if os.name == "posix" and settings.milvus_uri and settings.milvus_collection:
             # The default manifest is inside the source tree. Do not recreate a missing
@@ -42,7 +42,7 @@ def trigger_reindex(*, force: bool = False) -> dict:
                 logger.warning("RAG index lock unavailable type=%s", type(exc).__name__)
                 return {"status": "error", "reason": "reindex_lock_unavailable"}
         # Scan sources and compare the latest published fingerprint only after entry.
-        return reindex_rag(force=force)
+        return reindex_rag(force=force, reconcile=reconcile)
 
 
 def run_scheduled_reindex(stop: threading.Event) -> None:

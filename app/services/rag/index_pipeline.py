@@ -28,6 +28,10 @@ class _EmbeddingFailed(Exception):
     pass
 
 
+class _ForeignRowConflict(Exception):
+    pass
+
+
 def _milvus_client():
     from pymilvus import MilvusClient
 
@@ -62,7 +66,7 @@ def get_rag_status() -> dict[str, Any]:
     }
 
 
-def reindex_rag(*, force: bool = False) -> dict[str, Any]:
+def reindex_rag(*, force: bool = False, reconcile: bool = False) -> dict[str, Any]:
     source_dir = Path(settings.rag_source_dir)
     if not source_dir.is_dir():
         return {"status": "skipped", "reason": "source_dir_missing", "documents": 0}
@@ -80,14 +84,20 @@ def reindex_rag(*, force: bool = False) -> dict[str, Any]:
     }
     if not settings.milvus_uri or not settings.milvus_collection:
         return {**result, "status": "skipped", "reason": "milvus_not_configured"}
+    if reconcile and not docs:
+        # An empty mount during recovery must not retire every indexed policy.
+        return {**result, "status": "error", "reason": "empty_restore_source", "indexed": 0}
 
-    if _matches_index(_load_manifest(), result["fingerprint"], force=force):
+    # A restored collection can exist under the same name but predate the manifest.
+    if not reconcile and _matches_index(_load_manifest(), result["fingerprint"], force=force):
         return {**result, "status": "skipped", "reason": "no_changes"}
 
     try:
-        _sync_collection(docs, model, result, force=force)
+        _sync_collection(docs, model, result, force=force, reconcile=reconcile)
     except _EmbeddingFailed:
         return {**result, "status": "error", "reason": "embedding_failed", "indexed": 0}
+    except _ForeignRowConflict:
+        return {**result, "status": "error", "reason": "policy_id_conflict", "indexed": 0}
     except Exception as exc:
         logger.warning("RAG reindex failed: %s", exc.__class__.__name__)
         result.update({"status": "error", "reason": exc.__class__.__name__, "indexed": 0})
@@ -114,12 +124,12 @@ def _matches_index(previous: dict[str, Any], fingerprint: str, *, force: bool) -
 
 
 def _sync_collection(
-    docs: list[dict[str, Any]], model: tuple[str, ...], result: dict[str, Any], *, force: bool,
+    docs: list[dict[str, Any]], model: tuple[str, ...], result: dict[str, Any], *, force: bool, reconcile: bool,
 ) -> None:
     collection = settings.milvus_collection
     with closing(_milvus_client()) as client:
         exists = client.has_collection(collection_name=collection)
-        rebuild = exists and bool(docs) and settings.rag_reindex_strategy.strip().lower() == "rebuild"
+        rebuild = exists and bool(docs) and not reconcile and settings.rag_reindex_strategy.strip().lower() == "rebuild"
         fingerprints = {doc["id"]: _fingerprint([model, doc]) for doc in docs}
         stale_ids, unchanged_ids = [], set()
         if exists and not rebuild:
@@ -151,6 +161,8 @@ def _sync_collection(
             client.upsert(collection_name=collection, data=records[start:start + _BATCH_SIZE])
         for start in range(0, len(stale_ids), _BATCH_SIZE):
             client.delete(collection_name=collection, ids=stale_ids[start:start + _BATCH_SIZE])
+        if reconcile:
+            result.update(reused=len(unchanged_ids), upserted=len(records), removed=len(stale_ids))
 
 
 def _compare_rows(
@@ -168,6 +180,8 @@ def _compare_rows(
             for row in rows:
                 row_id = row["id"]
                 if not _owned_by_index(row):
+                    if row_id in fingerprints:
+                        raise _ForeignRowConflict
                     continue
                 if row_id not in fingerprints:
                     stale.append(row_id)

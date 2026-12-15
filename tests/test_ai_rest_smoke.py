@@ -268,10 +268,10 @@ if loaded:
             with TestClient(app) as client:
                 self.assertEqual(client.get("/health").status_code, 200)
                 self.assertTrue(scheduled.wait(3))
-                reindex.assert_called_once_with(force=False)
+                reindex.assert_called_once_with(force=False, reconcile=False)
             workers[0].join(timeout=3)
             self.assertFalse(workers[0].is_alive())
-            reindex.assert_called_once_with(force=False)
+            reindex.assert_called_once_with(force=False, reconcile=False)
 
     def test_payment_drafts_keep_the_original_expiration_when_settings_change(self) -> None:
         initial = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -460,6 +460,8 @@ if loaded:
             ("GET", "/api/v1/ai/rag/status"),
             ("POST", "/api/v1/ai/admin/rag/reindex-if-changed?force=true"),
             ("POST", "/api/v1/ai/rag/reindex?force=true"),
+            ("POST", "/api/v1/ai/admin/rag/reindex-if-changed?reconcile=true"),
+            ("POST", "/api/v1/ai/rag/reindex?reconcile=true"),
         ]
         key = "synthetic-rag-admin-key"
         with (
@@ -483,9 +485,14 @@ if loaded:
                 self.assertEqual(response.status_code, 200, response.text)
                 expected = {"status": "ok"} if method == "POST" else {"milvus_collection": "fixture"}
                 self.assertEqual(response.json(), expected)
+                if method == "POST":
+                    reindex.assert_called_with(force="force=true" in path, reconcile="reconcile=true" in path)
             self.assertEqual(status.call_count, 2)
-            self.assertEqual(reindex.call_count, 2)
-            reindex.assert_called_with(force=True)
+            self.assertEqual(reindex.call_count, 4)
+            conflict = self.client.post("/api/v1/ai/admin/rag/reindex-if-changed?force=true&reconcile=true",
+                                        headers={"X-AI-Admin-Key": key})
+            self.assertEqual(conflict.status_code, 422)
+            self.assertEqual(reindex.call_count, 4)
 
     def _request(self, method: str, path: str, payload: dict) -> object:
         if method == "post":

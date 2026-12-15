@@ -356,6 +356,27 @@ and embedding model settings match. Removing a source can therefore update Milvu
 provider outage. A model change or `force=true` re-embeds the remaining chunks. Use the `rebuild`
 strategy to replace the collection when changing the embedding dimension.
 
+#### Restoring a policy index
+
+Restore the complete policy tree (including audience directories) before starting the workers.
+Check the file inventory against the backup. A missing policy in a partial restore looks like a
+retired policy. Keep search traffic paused during recovery. A normal `no_changes` result only
+checks the manifest fingerprint and collection existence. Two snapshots can have the same
+number of rows and different content.
+
+With the configured admin header, call
+`POST /api/v1/ai/admin/rag/reindex-if-changed?reconcile=true` or its `/api/v1/ai/rag/reindex`
+alias. This checks row IDs and stored chunk fingerprints even when the manifest matches.
+It uses incremental writes even under the `rebuild` strategy. The collection must have a
+compatible vector dimension. Combining `force=true` and `reconcile=true` returns HTTP 422.
+
+Check for `status=ok` and the expected chunk count. Repeat the same call with unchanged
+files and settings. Expect `reused=documents`, `upserted=0` and `removed=0`. Verify search
+and source access for each audience before resuming traffic. Retry with `reconcile=true`
+after resolving errors. An empty restore returns `empty_restore_source` without deleting
+rows. An ID already held by another owner blocks incremental writes with `policy_id_conflict`.
+Resolve ownership or select a dedicated collection before retrying.
+
 Run `python -m unittest discover -s tests -p 'test_rag_reindex.py'` for reindex regression coverage.
 On Linux, run `python -m unittest discover -s tests -p 'test_shared_rag_reindex.py'` for
 multi-process publication and recovery.
