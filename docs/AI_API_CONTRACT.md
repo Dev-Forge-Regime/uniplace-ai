@@ -145,8 +145,9 @@ Spring supplies an exact decimal string when the total is known, including `"0"`
 an unsupported unit or a refund above the captured amount leaves this value unknown (`-`).
 When older senders omit `refunded`, both refund labels are omitted. The status and document drafts
 preserve the supplied amounts. `captured` remains the original captured amount.
-For a month-only export, Spring uses the same history window as the payment screen. It matches the
-payment date, or the creation date before payment. An empty month returns `PAYMENT_404`.
+For a month-only request to the existing single-payment summary, Spring selects the latest matching
+payment in the same history window as the payment screen. It matches the payment date, or the
+creation date before payment. An empty month returns `PAYMENT_404`.
 The room price fields and payment `totalPrice` / `capturedPrice` remain available to legacy consumers.
 FastAPI also accepts the legacy `totalPrice` slot for summary generation and leaves the captured amount unknown.
 
@@ -192,6 +193,62 @@ Run the smoke suite in both modes from the AI repository to verify the generated
 ```bash
 LEGACY_EXECUTE_ENABLED=true python -m unittest discover -s tests -p 'test_ai_rest_smoke.py'
 LEGACY_EXECUTE_ENABLED=false python -m unittest discover -s tests -p 'test_ai_rest_smoke.py'
+```
+
+### Monthly payment statements
+
+Spring sends the signed-in account's complete monthly snapshot to
+`POST /api/v1/ai/payments/monthly-statements`. This internal endpoint requires
+`X-Internal-Token` and the authenticated account's UTF-8 ID encoded as Base64url in
+`X-Document-Owner`. The decoded ID must match `userId`. The operation is available only
+at this dedicated endpoint in both routing modes.
+
+```json
+{
+  "intent": "PAYMENT_MONTHLY_STATEMENT",
+  "userId": "tenant",
+  "userSegment": null,
+  "prompt": null,
+  "slots": {
+    "month": "2026-12",
+    "targetType": null,
+    "payments": [{
+      "paymentId": 940001,
+      "targetType": "order",
+      "paymentSt": "paid",
+      "paidAt": "2026-12-01T00:00:00",
+      "createdAt": null,
+      "paymentAmounts": {
+        "currency": "KRW", "unit": "major", "requested": "10000", "captured": "10000", "refunded": "3500"
+      },
+      "netPaid": "6500"
+    }],
+    "totals": [{
+      "currency": "KRW", "captured": "10000", "refunded": "3500", "netPaid": "6500", "unresolvedCount": 0
+    }]
+  }
+}
+```
+
+FastAPI checks 1 to 2,000 distinct payment IDs against the selected Seoul calendar month and
+optional `targetType` filter (`order` or `monthly_charge`). The date is `paidAt` when present,
+otherwise `createdAt`. Refunds affect the original payment month. FastAPI checks Spring's exact
+decimal values and one total per currency. If a captured amount or confirmed refund is unknown,
+negative, or the refund exceeds the capture, the row's `netPaid` is null. Each such row increases
+`unresolvedCount` and makes that currency's `refunded` and `netPaid` totals null. The workbook
+shows unknown values as `-` and zero as a number.
+
+The `월별 요약` and `거래 내역` worksheets are generated directly from the snapshot. FastAPI
+uploads the workbook as an `AI_DOCUMENT` owned by the verified account and removes the temporary
+file. This flow skips model calls, local drafts and action events. A successful response has
+`Cache-Control: no-store` and `metadata` such as
+`{"month":"2026-12","payment_count":1,"download_url":"/api/files/123/download"}`.
+An invalid token returns HTTP 401, a malformed owner header returns 400 and an owner mismatch
+returns 403. An inconsistent snapshot returns 422 before file generation. An unavailable
+document service or failed upload returns 503 without a link.
+
+```bash
+python -m unittest discover -s tests -p 'test_monthly_payment_statement.py'
 ```
 
 ### Retrying purchase order forms
