@@ -39,6 +39,7 @@ from app.services.rag.policy_search import (
     answer_policy_tool, empty_policy_message, policy_metadata, policy_tool_context,
     policy_tool_query, retrieve_policy,
 )
+from app.services.orchestrator.billing_queries import overdue_rent, unpaid_charges
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
     build_system_prompt_section,
@@ -602,59 +603,6 @@ _STATS_SQL = {
            GROUP BY b.building_id, b.building_nm
            ORDER BY occupancy_rate DESC""",
 
-    # ── 미납 현황 (monthly_charge: charge_st='unpaid') ─────────────────
-    # all: 전체 미납자 목록 (user_nm 포함, 사람별 합산)
-    ("unpaid_charges", "all"):
-        """SELECT u.user_nm, c.user_id, b.building_nm, r.room_no,
-                  COUNT(mc.charge_id) AS unpaid_count,
-                  IFNULL(SUM(mc.price), 0) AS total_unpaid
-           FROM monthly_charge mc
-           JOIN contract c ON mc.contract_id = c.contract_id
-           JOIN rooms r ON c.room_id = r.room_id
-           JOIN building b ON r.building_id = b.building_id
-           JOIN users u ON c.user_id = u.user_id
-           WHERE mc.charge_st IN ('unpaid', 'overdue')
-             AND mc.billing_dt IS NOT NULL AND mc.billing_dt != ''
-             AND mc.billing_dt <= DATE_FORMAT(NOW(), '%Y-%m')
-           GROUP BY c.user_id, u.user_nm, b.building_nm, r.room_no
-           ORDER BY total_unpaid DESC
-           LIMIT 50""",
-    # today/month: 이번달 기준 미납자 목록
-    ("unpaid_charges", "today"):
-        """SELECT u.user_nm, c.user_id, b.building_nm, r.room_no,
-                  mc.billing_dt, mc.charge_type, mc.price
-           FROM monthly_charge mc
-           JOIN contract c ON mc.contract_id = c.contract_id
-           JOIN rooms r ON c.room_id = r.room_id
-           JOIN building b ON r.building_id = b.building_id
-           JOIN users u ON c.user_id = u.user_id
-           WHERE mc.charge_st = 'unpaid'
-             AND mc.billing_dt = DATE_FORMAT(NOW(), '%Y-%m')
-           ORDER BY mc.price DESC
-           LIMIT 50""",
-    ("unpaid_charges", "week"):
-        """SELECT u.user_nm, c.user_id, b.building_nm, r.room_no,
-                  mc.billing_dt, mc.charge_type, mc.price
-           FROM monthly_charge mc
-           JOIN contract c ON mc.contract_id = c.contract_id
-           JOIN rooms r ON c.room_id = r.room_id
-           JOIN building b ON r.building_id = b.building_id
-           JOIN users u ON c.user_id = u.user_id
-           WHERE mc.charge_st = 'unpaid'
-           ORDER BY mc.billing_dt ASC
-           LIMIT 50""",
-    ("unpaid_charges", "month"):
-        """SELECT u.user_nm, c.user_id, b.building_nm, r.room_no,
-                  mc.billing_dt, mc.charge_type, mc.price
-           FROM monthly_charge mc
-           JOIN contract c ON mc.contract_id = c.contract_id
-           JOIN rooms r ON c.room_id = r.room_id
-           JOIN building b ON r.building_id = b.building_id
-           JOIN users u ON c.user_id = u.user_id
-           WHERE mc.charge_st = 'unpaid'
-             AND mc.billing_dt = DATE_FORMAT(NOW(), '%Y-%m')
-           ORDER BY mc.price DESC
-           LIMIT 50""",
 }
 
 for _m in ["reservations", "contracts", "complaints", "payments"]:
@@ -671,12 +619,11 @@ def _handle_admin_stats(args: dict, admin_user_id: str, tool_call_id: str) -> di
     period    = args.get("period", "all")
     building_id = args.get("building_id")
 
-    # ★ unpaid_charges: 기간 미지정 또는 today/week → all로 강제 (전체 미납 목록)
-    # month는 이번달 미납자 조회이므로 유지
-    if metric == "unpaid_charges" and period in ("today", "week"):
-        period = "all"
-
-    base_sql = _STATS_SQL.get((metric, period), f"SELECT COUNT(*) AS count FROM {metric}")
+    if metric == "unpaid_charges":
+        period = "month" if period == "month" else "all"
+        base_sql = unpaid_charges(datetime.now(ZoneInfo("Asia/Seoul")).date(), month_only=period == "month")
+    else:
+        base_sql = _STATS_SQL.get((metric, period), f"SELECT COUNT(*) AS count FROM {metric}")
 
     if building_id:
         # building_id가 숫자가 아닌 경우 (LLM이 건물명을 전달한 경우) → building_nm LIKE 조건으로 변환
@@ -963,30 +910,8 @@ ORDER BY c.contract_end DESC
 LIMIT 30
 """.strip()
 
-    # 1-c) 연체(미납) 증가: 이번 달 미납 계약 목록
-    sql_overdue = """
-SELECT
-    c.contract_id, c.contract_st, c.contract_start AS created_at,
-    c.payment_day,
-    u.user_nm, u.user_id,
-    b.building_nm, r.room_no,
-    DATEDIFF(CURDATE(), DATE_FORMAT(CURDATE(), CONCAT('%Y-%m-', LPAD(c.payment_day,2,'0')))) AS days_overdue,
-    mc.price, mc.charge_st
-FROM contract c
-JOIN rooms r    ON c.room_id = r.room_id
-JOIN building b ON r.building_id = b.building_id
-JOIN users u    ON c.user_id = u.user_id
-LEFT JOIN monthly_charge mc
-    ON mc.contract_id = c.contract_id
-    AND mc.billing_dt = DATE_FORMAT(NOW(), '%Y-%m')
-    AND mc.charge_st = 'unpaid'
-WHERE c.contract_st = 'active'
-  AND c.payment_day IS NOT NULL
-  AND DAY(CURDATE()) > c.payment_day
-  AND (mc.charge_st = 'unpaid' OR mc.charge_st IS NULL)
-ORDER BY days_overdue DESC
-LIMIT 30
-""".strip()
+    # 1-c) 이번 달에 납부일이 지난 월세 청구
+    sql_overdue = overdue_rent(datetime.now(ZoneInfo("Asia/Seoul")).date())
 
     # 1-d) 장기 미처리 신청 (3일 이상 대기)
     sql_pending_long = """
@@ -1030,7 +955,11 @@ LIMIT 20
     new_contracts  = _q(sql_new_surge,       "신규 계약 신청 조회 (최근 7일)")
     prev_week_raw  = _q(sql_prev_week_count,  "이전 주 계약 건수 조회")
     terminated     = _q(sql_terminated,       "최근 해지 계약 조회")
-    overdue        = _q(sql_overdue,          "이번달 미납/연체 계약 조회")
+    rent_result = execute_tool("query_database_admin", {"sql": sql_overdue, "description": "이번달 연체 월세 조회"}, admin_id)
+    if not rent_result.get("success") or not isinstance(rent_result.get("data"), list):
+        return AiResponse(answer="월세 연체 내역을 조회하지 못해 계약 이상 분석을 마치지 못했습니다. 잠시 후 다시 시도해 주세요.",
+                          confidence=0.0)
+    overdue = rent_result["data"]
     pending_long   = _q(sql_pending_long,     "장기 미처리 신청 조회")
     expire_soon    = _q(sql_expire_soon,      "만료 임박 계약 조회")
 
@@ -1133,7 +1062,7 @@ LIMIT 20
             lines.append(
                 f"| {row.get('building_nm','-')} | {row.get('room_no','-')}호 "
                 f"| {row.get('user_nm','-')} "
-                f"| 매월 {row.get('payment_day','-')}일 | {days}일 |"
+                f"| {row.get('due_date','-')} | {days}일 |"
             )
         if len(overdue) > 10:
             lines.append(f"  … 외 {len(overdue)-10}건")
@@ -2173,8 +2102,7 @@ def _format_admin_stats_answer(args: dict, stats_data: dict) -> str | None:
     LLM 재호출 없이 직접 포맷.
 
     SQL 컬럼 매핑:
-      all  쿼리: user_nm, building_nm, room_no, unpaid_months, total_unpaid
-      month/today/week 쿼리: user_nm, building_nm, room_no, billing_dt, charge_type, price
+      미납 현황은 기간과 무관하게 입주자와 방별로 합산한다.
     """
     metric  = args.get("metric", "")
     period  = args.get("period", "all")
@@ -2189,11 +2117,12 @@ def _format_admin_stats_answer(args: dict, stats_data: dict) -> str | None:
 
     # ── 미납 현황 ─────────────────────────────────────────────────────────────
     if metric == "unpaid_charges":
+        period_label = "이번 달" if period == "month" else "전체"
         if not rows:
-            return f"✅ {period_label} 미납자가 없습니다. 모든 납부가 정상 처리됐습니다."
+            return f"{period_label} 내역에서 납부일이 도래한 미납 청구를 찾지 못했습니다."
 
         def _amount(r):
-            """all→total_unpaid(합산) / month·today·week→price(건별)"""
+            """이전 건별 응답도 처리한다."""
             for k in ("total_unpaid", "price", "amount", "charge_amount"):
                 v = r.get(k)
                 if v is not None:
@@ -2209,7 +2138,9 @@ def _format_admin_stats_answer(args: dict, stats_data: dict) -> str | None:
             return 1
 
         total_amount = sum(_amount(r) for r in rows)
-        lines = [f"⚠️ **{period_label} 미납 현황** — 총 {len(rows)}명 / 합계 {total_amount:,}원\n"]
+        people = len({row.get("user_id") or index for index, row in enumerate(rows)})
+        scope = "상위 50건 기준 " if len(rows) == 50 else ""
+        lines = [f"⚠️ **{period_label} 미납 현황** — {scope}{people}명 / 합계 {total_amount:,}원\n"]
         lines.append("| 이름 | 건물 | 호수 | 미납개월 | 미납금액 |")
         lines.append("|---|---|---|---|---|")
         for r in rows:
