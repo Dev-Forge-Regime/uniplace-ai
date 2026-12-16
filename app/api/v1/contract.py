@@ -93,7 +93,7 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "PAYMENT_STATUS_SUMMARY": {
         "endpoint": "/api/v1/ai/payments/status-summaries",
         "required": [],
-        "optional": ["userId", "paymentId", "billingMonth", "paymentSt", "chargeStatus", "dueDate",
+        "optional": ["userId", "paymentId", "billingMonth", "paymentSt", "chargeStatus", "dueDate", "chargeSchedule",
                      "paidAt", "totalPrice", "paymentAmounts", "paymentSource", "slots.*"],
     },
     "PAYMENT_ORDER_SUGGESTION": {

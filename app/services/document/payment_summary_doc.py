@@ -329,35 +329,77 @@ def _payment_amount_text(amounts: dict) -> str:
     return text
 
 
+def _deadline_text(due: date | None, paid: bool, today: date) -> str:
+    if due is None:
+        return "N/A"
+    if paid:
+        return "납부 완료"
+    days = (due - today).days
+    if days < 0:
+        return f"연체 {-days}일"
+    return "오늘 마감" if days == 0 else f"D-{days}"
+
+
+def _rent_schedule(value: object, today: date) -> list[dict]:
+    # Never turn an incomplete batch into a statement about just the first month.
+    if not isinstance(value, list) or not 1 <= len(value) <= 50:
+        return []
+    rows = []
+    for item in value:
+        if not isinstance(item, dict):
+            return []
+        month = item.get("billingMonth", item.get("billing_month"))
+        deadline = item.get("dueDate", item.get("due_date"))
+        status = str(item.get("chargeStatus", item.get("charge_status"))).upper()
+        due = _to_date(deadline)
+        if (status not in {"PAID", "UNPAID", "OVERDUE"} or due is None
+                or deadline != due.isoformat() or month != deadline[:7]):
+            return []
+        due_text = _deadline_text(due, status == "PAID", today)
+        if status == "OVERDUE" and due >= today:
+            due_text = "연체"
+        rows.append({
+            "billing_month": month, "charge_status": status, "due_date": deadline,
+            "due_text": due_text,
+        })
+    return sorted(rows, key=lambda row: row["due_date"])
+
+
 def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:
     billing_month = str(req.get_slot("billing_month") or req.get_slot("month") or "N/A")
-    payment_st    = str(req.get_slot("payment_st") or "UNKNOWN").upper()
+    payment_st = str(req.get_slot("payment_st") or "UNKNOWN").upper()
     charge_status = str(req.get_slot("charge_status") or "UNKNOWN").upper()
-    due_date_raw  = req.get_slot("due_date")
-    due_date = _to_date(due_date_raw)
-    due_text = "N/A"
-    if due_date is not None:
-        days_left = (due_date - datetime.now(_SEOUL).date()).days
-        if payment_st == "PAID" or charge_status == "PAID":
-            due_text = "납부 완료"
-        else:
-            due_text = (f"연체 {-days_left}일" if days_left < 0
-                        else "오늘 마감" if days_left == 0 else f"D-{days_left}")
+    today = datetime.now(_SEOUL).date()
+    schedule = _rent_schedule(req.get_slot("charge_schedule"), today)
+    if schedule:
+        states = {row["charge_status"] for row in schedule}
+        charge_status = schedule[0]["charge_status"] if len(states) == 1 else "UNKNOWN"
+        due_text = schedule[0]["due_text"] if len(schedule) == 1 else "N/A"
+    else:
+        due_text = _deadline_text(_to_date(req.get_slot("due_date")),
+                                  payment_st == "PAID" or charge_status == "PAID", today)
 
     paid_at = req.get_slot("paid_at")
     amounts = _payment_amounts(req, _to_int(req.get_slot("total_price")))
     parts = [f"결제 현황 요약: 조회월={billing_month}, 결제상태={payment_st}."]
-    if charge_status != "UNKNOWN":
+    if not schedule and charge_status != "UNKNOWN":
         parts.append(f"연결 청구 상태: {charge_status}")
     paid_at_text = _format_paid_at(paid_at)
     if paid_at_text != "-":
         parts.append(f"결제일: {paid_at_text}")
-    if due_date is not None:
+    if schedule:
+        for row in schedule:
+            status = row["due_text"]
+            if row["charge_status"] == "UNPAID":
+                status = f"미납 ({status})"
+            parts.append(f'{row["billing_month"]} 월세 · 납부 기한 {row["due_date"]} · {status}')
+    elif due_text != "N/A":
         parts.append(f"납부 마감: {due_text}")
     parts.append(_payment_amount_text(amounts))
     return "\n".join(parts), {
         "billing_month": billing_month, "payment_status": payment_st, "charge_status": charge_status,
         "payment_id": req.get_slot("payment_id"), "paid_at": paid_at, "due_text": due_text,
+        **({"charge_schedule": schedule} if schedule else {}),
         "payment_amounts": amounts, "payment_source": req.get_slot("payment_source"),
     }
 

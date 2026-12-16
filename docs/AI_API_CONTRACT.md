@@ -182,11 +182,15 @@ payment date, or the creation date before payment, using the same calendar month
 the payment history screen. An unknown payment or a month with no matching record returns
 `PAYMENT_404`.
 
-Spring supplies the payment state and exact amounts. For a monthly-charge payment it also checks
-the ownership of the linked contract before supplying the charge state. The summary distinguishes
-the payment date and a separately supplied deadline. `metadata.payment_status_summary` and the
-JSON draft contain the selected record's amounts. The existing status event keeps its original
-fields.
+Spring supplies the payment state and exact amounts. For rent, it checks every linked contract
+against the signed-in account before sending the optional `chargeSchedule`. Each entry contains
+the charge's `billingMonth`, current `chargeStatus` and `dueDate` in the Seoul calendar. The
+top-level `billingMonth` still selects the transaction month. A single charge can also supply
+the legacy `dueDate`. Different charge states in a batch yield `UNKNOWN` for the aggregate state.
+
+`metadata.payment_status_summary.charge_schedule` and the JSON draft list the individual months
+in deadline order. If any entry is invalid the summary omits the entire schedule. Payloads without
+a schedule keep the existing status and deadline fields. The status event excludes the schedule.
 
 Run the smoke suite in both modes from the AI repository to verify the generated files:
 
