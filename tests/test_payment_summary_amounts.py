@@ -342,3 +342,46 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
             legacy = self.client.post(endpoint, json={"slots": {"total_price": 0}}).json()
             self.assertIn("요청 금액: 0원 | 실결제금액: -", legacy["answer"])
             self.assertIsNone(legacy["metadata"]["payment_status_summary"]["payment_amounts"]["captured"])
+
+    def test_rent_summary_separates_transaction_month_and_current_charge_dates(self):
+        class SeoulBoundary(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2040, 2, 28, 15, tzinfo=timezone.utc).astimezone(tz)
+
+        schedule = [
+            {"billingMonth": "2040-03", "chargeStatus": "unpaid", "dueDate": "2040-03-01"},
+            {"billingMonth": "2040-01", "chargeStatus": "paid", "dueDate": "2040-01-31", "private": "excluded"},
+            {"billingMonth": "2040-02", "chargeStatus": "unpaid", "dueDate": "2040-02-29"},
+        ]
+        with (
+            patch.object(payment_summary_doc, "datetime", SeoulBoundary),
+            patch.object(payment_summary_doc, "write_document_draft", return_value="draft.json") as draft,
+            patch.object(payment_summary_doc, "publish_action_event", return_value="published") as event,
+        ):
+            response = self.client.post("/api/v1/ai/payments/status-summaries", json={
+                "userId": "tenant", "billingMonth": "2039-12", "paymentSt": "cancelled", "chargeStatus": "paid",
+                "dueDate": "1999-01-01", "chargeSchedule": schedule, "totalPrice": 0,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            answer = response.json()["answer"]
+            self.assertIn("조회월=2039-12", answer)
+            self.assertIn("2040-01 월세 · 납부 기한 2040-01-31 · 납부 완료", answer)
+            self.assertIn("2040-02-29 · 미납 (오늘 마감)", answer)
+            self.assertIn("2040-03-01 · 미납 (D-1)", answer)
+            self.assertNotIn("연체", answer)
+            summary = response.json()["metadata"]["payment_status_summary"]
+            self.assertEqual(summary["charge_status"], "UNKNOWN")
+            self.assertEqual(summary["due_text"], "N/A")
+            self.assertEqual([row["billing_month"] for row in summary["charge_schedule"]],
+                             ["2040-01", "2040-02", "2040-03"])
+            self.assertNotIn("excluded", str(summary))
+            self.assertEqual(draft.call_args.kwargs["payload"], summary)
+            self.assertNotIn("charge_schedule", event.call_args.args[1]["summary"])
+
+    def test_a_malformed_batch_does_not_display_a_partial_schedule(self):
+        valid = {"billingMonth": "2040-02", "chargeStatus": "paid", "dueDate": "2040-02-29"}
+        for broken in [None, {**valid, "dueDate": "2040-02-30"}, {**valid, "billingMonth": "2040-01"},
+                       {**valid, "chargeStatus": "bad"}, {**valid, "dueDate": "2040-02-29 trailing"}]:
+            with self.subTest(broken=broken):
+                self.assertEqual(payment_summary_doc._rent_schedule([valid, broken], datetime.now().date()), [])
