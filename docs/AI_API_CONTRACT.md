@@ -664,7 +664,7 @@ decided in one place, `AiDataContract` in `uni-place-backend/.../domain/ai/appli
 
 | Tool | Reads |
 |---|---|
-| `query_database` (signed out) | Open tables as stored; `building`, `room_reservation`, `space_reservations`, `board`, `reply`, the like tables and `orders` without personal columns. Personal tables (`users`, `contract`, `complain`, `payment`, `monthly_charge`, `qna`) answer `AUTH_REQUIRED`. |
+| `query_database` (signed out) | Open tables and projections of `building`, `room_reservation`, `space_reservations`, `board`, `reply` and the like tables without personal columns. Personal tables (`users`, `contract`, `complain`, `payment`, `monthly_charge`, `qna`, `orders`, `order_items`) answer `AUTH_REQUIRED`. |
 | `query_my_data` (signed in) | The same, plus the personal tables restricted to the signed-in user's rows. The restriction is applied to each table the SQL reads, so conditions in the SQL cannot widen it. |
 | `query_database_admin` (administrators) | Administrative data excluding credentials, biometrics, login tokens, internal booking request receipts, password hashes, and resident registration numbers. |
 
@@ -672,7 +672,7 @@ For an account's personal chat lookup, Spring sends `X-Internal-Token` and the s
 account ID as Base64url-encoded UTF-8 in `X-AI-Actor` after checking the active account.
 Both legacy and modern chat verify the service token and match the actor to the account in
 the request before enabling personal tools. FastAPI forwards that verified actor on
-`query_my_data`, and Spring checks the actor and current account status again before reading.
+`query_my_data` and `recommend_room_service`. Spring checks the actor and current account status again before reading.
 General chat dispatches only the tools listed in its user-facing schema. The dedicated
 administrator chatbot uses its existing administrator authorization. Structured `/my/*`
 and `/payments/status-summaries` format data supplied in their request. Spring retrieves
@@ -695,6 +695,25 @@ parameters and read through the same public view (`AiPublicReads`):
 | `popular_community_posts` | `days` (≤ 90), `limit` (≤ 10) | RAG popular posts |
 | `list_rooms_for_embedding` | none | `python -m app.ai.room_embed` (needs `SPRING_BASE_URL` and `AI_INTERNAL_TOKEN`) |
 | `list_low_stock_alerts` | none | Daily stock alerts for up to 50 rows. Returns building name, product name and stock below five. |
+
+## Room service recommendations
+
+An explicit room service recommendation request uses one internal call to
+`POST /api/v1/ai/tools/execute` with `tool="recommend_room_service"`, empty `args` and
+the verified `userId`. Both `X-Internal-Token` and `X-AI-Actor` are required. Neither
+chat model can invoke this tool. Spring omits checkout keys and fingerprints from
+all SQL views, including the administrator view.
+
+Spring returns at most ten rows with `building_id`, `building_nm`, `prod_id`, `prod_nm`,
+`prod_price` in whole won and `my_quantity`. The quantity counts the buyer's paid units
+in that building after confirmed item refunds. Spring ranks by that quantity, then by
+product and building ID. A building qualifies on both boundary dates of a current
+lease in Seoul. Only in-stock items on sale within the payment range qualify.
+Checkout verifies the price and stock again.
+
+Deploy the Spring tool before enabling this FastAPI release. An older Spring service
+or an invalid response produces a retry message. An empty list produces an availability
+message. Neither case triggers a generated SQL query or a model call.
 
 ## Daily stock alerts
 

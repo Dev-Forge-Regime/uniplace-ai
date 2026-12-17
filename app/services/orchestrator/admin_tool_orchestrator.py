@@ -1582,6 +1582,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
     messages.append({"role": "user", "content": prompt})
 
     tool_definitions = _get_tool_definitions()
+    allowed_tools = {definition["function"]["name"] for definition in tool_definitions}
 
     # ── Step 1: Tool 선택 ────────────────────────────────────────────────────
     resp1, used_model = _call_with_fallback(endpoint, provider, primary_model, {
@@ -1660,6 +1661,9 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
         # 이번 라운드에서 실행할 tool_calls
         for tc in tool_calls:
             tool_name = tc.function.name
+            if tool_name not in allowed_tools:
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": "사용할 수 없는 도구입니다."})
+                continue
             all_tool_names.append(tool_name)
             try:
                 args = json.loads(tc.function.arguments or "{}")
