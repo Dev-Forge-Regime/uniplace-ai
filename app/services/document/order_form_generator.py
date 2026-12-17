@@ -143,16 +143,20 @@ def _charge_labels(row: dict, today: date) -> tuple[str, str, str]:
     state = str(row.get("charge_st", "")).lower()
     label = _CHARGE_TYPES.get(kind, row.get("charge_type", ""))
     status = _CHARGE_STATES.get(state, row.get("charge_st", ""))
+    if kind != "rent":
+        return label, status, ""
     price = row.get("price")
-    # The report tool returns whole won as either numbers or decimal strings.
-    no_payment_due = (
-        kind == "rent" and state in {"unpaid", "overdue"} and row.get("payment_id") is None
-        and not isinstance(price, bool) and price in (0, "0")
-    )
-    if no_payment_due:
-        status = "결제 불필요"
+    # Spring sends whole won as a number or a string. A payment reference
+    # alone cannot prove that the provider captured the payment.
+    zero = not isinstance(price, bool) and price in (0, "0")
+    linked = row.get("payment_id") is not None
+    if state in {"unpaid", "overdue"}:
+        if linked:
+            status = "결제 확인 필요"
+        elif zero:
+            status = "결제 불필요"
     value = row.get("due_date")
-    if kind != "rent" or not isinstance(value, str):
+    if not isinstance(value, str):
         return label, status, ""
     try:
         due = date.fromisoformat(value)
@@ -160,7 +164,7 @@ def _charge_labels(row: dict, today: date) -> tuple[str, str, str]:
         return label, status, ""
     if value != due.isoformat() or row.get("billing_dt", value[:7]) != value[:7]:
         return label, status, ""
-    if not no_payment_due and state == "unpaid" and due > today:
+    if state == "unpaid" and not linked and not zero and due > today:
         status = "⏳ 납부 예정"
     return label, status, f"납부 기한 {value}"
 
