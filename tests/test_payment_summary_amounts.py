@@ -282,6 +282,13 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
             upcoming, {**upcoming, "charge_st": "overdue"}, {**upcoming, "charge_st": "paid"},
             {**upcoming, "charge_type": "manage_fee", "price": "0"},
             {**rent, "due_date": None, "price": None}, rent,
+            {**rent, "price": "0"}, {**rent, "price": 0, "charge_st": "overdue"},
+            {**upcoming, "price": 0, "payment_id": None},
+            {**upcoming, "price": "0", "charge_st": "overdue"},
+            {**upcoming, "price": 0, "payment_id": 10},
+            {**upcoming, "price": 0, "payment_id": 11, "charge_st": "overdue"},
+            {**upcoming, "price": 0, "charge_st": "paid"},
+            {key: value for key, value in upcoming.items() if key != "price"},
         ]
         note = "납부 기한 2027-01-01"
         cases = [
@@ -302,6 +309,14 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                     ("관리비", 0, "❌ 미납", None),
                     ("월세", None, "❌ 미납", None),
                     ("월세", 100, "❌ 미납", None),
+                    ("월세", 0, "결제 불필요", None),
+                    ("월세", 0, "결제 불필요", None),
+                    ("월세", 0, "결제 불필요", note),
+                    ("월세", 0, "결제 불필요", note),
+                    ("월세", 0, expected_status, note),
+                    ("월세", 0, "⚠ 연체", note),
+                    ("월세", 0, "✅ 납부", note),
+                    ("월세", None, expected_status, note),
                 ]
                 self.assertEqual([r[5:7] + r[8:] for r in summary[3:-2]], expected)
                 self.assertEqual([r[4:] for r in monthly[2:-1]], expected)
@@ -324,6 +339,16 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                     report = order_form_generator.generate_billing_report("fixture-admin", "2027-01")
                     self.assertEqual(report["mc_total"], 400)
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_only_explicit_zero_rent_can_skip_payment(self):
+        today = datetime(2040, 2, 1).date()
+        rent = {"billing_dt": "2040-02", "charge_type": "rent", "charge_st": "unpaid"}
+        for price in (False, None, "unknown", "", 0.5):
+            with self.subTest(price=price):
+                self.assertEqual(order_form_generator._charge_labels({**rent, "price": price}, today),
+                                 ("월세", "❌ 미납", ""))
+        with self.assertRaises(ValueError):
+            order_form_generator._report_amount({**rent, "price": "unknown"}, "price")
 
     def test_report_ignores_malformed_or_mismatched_rent_deadlines(self):
         today = datetime(2040, 2, 1).date()

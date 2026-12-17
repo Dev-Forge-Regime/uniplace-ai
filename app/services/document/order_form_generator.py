@@ -143,6 +143,14 @@ def _charge_labels(row: dict, today: date) -> tuple[str, str, str]:
     state = str(row.get("charge_st", "")).lower()
     label = _CHARGE_TYPES.get(kind, row.get("charge_type", ""))
     status = _CHARGE_STATES.get(state, row.get("charge_st", ""))
+    price = row.get("price")
+    # The report tool returns whole won as either numbers or decimal strings.
+    no_payment_due = (
+        kind == "rent" and state in {"unpaid", "overdue"} and row.get("payment_id") is None
+        and not isinstance(price, bool) and price in (0, "0")
+    )
+    if no_payment_due:
+        status = "결제 불필요"
     value = row.get("due_date")
     if kind != "rent" or not isinstance(value, str):
         return label, status, ""
@@ -152,7 +160,7 @@ def _charge_labels(row: dict, today: date) -> tuple[str, str, str]:
         return label, status, ""
     if value != due.isoformat() or row.get("billing_dt", value[:7]) != value[:7]:
         return label, status, ""
-    if state == "unpaid" and due > today:
+    if not no_payment_due and state == "unpaid" and due > today:
         status = "⏳ 납부 예정"
     return label, status, f"납부 기한 {value}"
 
