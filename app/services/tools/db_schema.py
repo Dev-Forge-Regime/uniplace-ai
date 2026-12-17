@@ -41,7 +41,7 @@ DB_SCHEMA = """
 ▶ company_info: company_info_id(PK) company_nm company_ceo company_tel company_email company_addr
 ▶ product_building_stock: stock_id(PK) prod_id(FK→product) building_id(FK→building) stock updated_at
   (prod_nm은 product 테이블 JOIN 필요: JOIN product p ON pbs.prod_id=p.prod_id)
-  (prod_stock=0이면 품절. query_database로 조회 가능)
+  (건물별 판매 가능 여부는 stock > 0, product.prod_st='on_sale'과 상품 가격으로 확인)
 
 == 로그인 필요 테이블 (query_my_data + WHERE user_id=\'{{user_id}}\' 필수) ==
 ▶ contract: contract_id(PK) user_id room_id(FK) contract_start contract_end deposit rent_price manage_fee payment_day contract_st(requested/approved/active/ended/cancelled)
@@ -52,7 +52,8 @@ DB_SCHEMA = """
   상품명 조회 시 JOIN service_goods sg ON p.service_goods_id=sg.service_goods_id
 ▶ service_goods: service_goods_id(PK) service_goods_cd service_goods_nm is_active display_order
 ▶ qna: qna_id(PK) user_id qna_title qna_ctnt qna_st created_at (1:1 문의, 로그인 필요)
-▶ orders: order_id(PK) user_id order_st total_price order_created_at (로그인 없이 조회하면 order_id·order_st·order_created_at만 있음)
+▶ orders: order_id(PK) user_id order_st total_price payment_id order_created_at (본인 주문만 조회 가능)
+▶ order_items: order_item_id(PK) order_id(FK) prod_id building_id order_quantity order_price (본인 주문 상품만 조회 가능. orders와 order_id로 연결)
 ▶ monthly_charge: charge_id(PK) contract_id(FK) charge_type billing_dt price charge_st (로그인 필요, 본인 계약분만)
 
 [빌딩명] 한글→영문 변환 필수 (DB는 영문 저장)
