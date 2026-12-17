@@ -289,6 +289,11 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
             {**upcoming, "price": 0, "payment_id": 11, "charge_st": "overdue"},
             {**upcoming, "price": 0, "charge_st": "paid"},
             {key: value for key, value in upcoming.items() if key != "price"},
+            {**upcoming, "charge_type": " ReNt  "},
+            {**upcoming, "charge_type": "  MONTHLY_rent "},
+            {**upcoming, "charge_type": " CHarGe "},
+            {**rent, "charge_type": "monthly_rent", "price": "0"},
+            {**upcoming, "charge_type": "charge", "price": 0, "payment_id": 12},
         ]
         note = "납부 기한 2027-01-01"
         cases = [
@@ -317,11 +322,16 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                     ("월세", 0, "결제 확인 필요", note),
                     ("월세", 0, "✅ 납부", note),
                     ("월세", None, expected_status, note),
+                    ("월세", 100, expected_status, note),
+                    ("월세", 100, expected_status, note),
+                    ("월세", 100, expected_status, note),
+                    ("월세", 0, "결제 불필요", None),
+                    ("월세", 0, "결제 확인 필요", note),
                 ]
                 self.assertEqual([r[5:7] + r[8:] for r in summary[3:-2]], expected)
                 self.assertEqual([r[4:] for r in monthly[2:-1]], expected)
-                self.assertEqual(summary[-1][6:8], (400, 0))
-                self.assertEqual(monthly[-1][5], 400)
+                self.assertEqual(summary[-1][6:8], (700, 0))
+                self.assertEqual(monthly[-1][5], 700)
             return {"file_id": 34, "file_name": "billing.xlsx", "download_url": "/download", "view_url": "/view"}
 
         with (
@@ -337,7 +347,7 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                 with self.subTest(instant=instant):
                     clock.now.side_effect = lambda tz: instant.astimezone(tz)
                     report = order_form_generator.generate_billing_report("fixture-admin", "2027-01")
-                    self.assertEqual(report["mc_total"], 400)
+                    self.assertEqual(report["mc_total"], 700)
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_open_rent_linked_to_a_payment_requires_review_even_without_a_deadline(self):

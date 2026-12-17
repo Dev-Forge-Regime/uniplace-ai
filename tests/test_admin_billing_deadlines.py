@@ -80,6 +80,31 @@ class AdminBillingDeadlinesTest(unittest.TestCase):
         self.db.execute("UPDATE contract SET contract_end='2040-02-28' WHERE contract_id=1")
         self.assertEqual(amounts(date(2040, 2, 29), True), [(202, 1, 29600)])
 
+    def test_legacy_rent_types_observe_due_dates_and_mixed_duplicates(self):
+        today = date(2040, 2, 28)
+        for kind in (" ReNt ", "  MONTHLY_rent ", " CHaRGe  "):
+            with self.subTest(kind=kind):
+                # The 31st is still in the future for 101, while 202 is overdue.
+                self.db.execute(
+                    "UPDATE monthly_charge SET charge_type=? WHERE contract_id IN (1,2,6) AND charge_type <> 'manage_fee'",
+                    (kind,),
+                )
+                rows = self.rows(unpaid_charges(today, month_only=True))
+                self.assertEqual([(r["room_no"], r["total_unpaid"]) for r in rows], [(202, 29600)])
+                self.assertEqual([r["contract_id"] for r in self.rows(overdue_rent(today))], [2])
+
+        # Both directions must exclude the open row even when its duplicate was paid.
+        self.db.executescript("""
+            INSERT INTO monthly_charge(contract_id, billing_dt, price, charge_st, charge_type) VALUES
+              (2,'2040-02',29000,'paid','rent'), (3,'2040-02',1200,'unpaid',' monthly_Rent '),
+              (4,'2040-02',900,'unpaid','rent'), (4,'2040-02',900,'paid',' CHARGE ');
+        """)
+        for monthly in (True, False):
+            rows = self.rows(unpaid_charges(today, month_only=monthly))
+            self.assertEqual([(r["room_no"], r["total_unpaid"]) for r in rows],
+                             [(202, 600)] if monthly else [(101, 11000), (202, 600)])
+        self.assertEqual(self.rows(overdue_rent(today)), [])
+
     def test_monthly_filter_uses_seoul_date_and_limits_the_requested_building(self):
         def execute(tool_name, tool_args, user_id):
             self.assertEqual((tool_name, user_id), ("query_database_admin", "admin"))
