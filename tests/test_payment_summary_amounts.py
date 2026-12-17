@@ -313,8 +313,8 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                     ("월세", 0, "결제 불필요", None),
                     ("월세", 0, "결제 불필요", note),
                     ("월세", 0, "결제 불필요", note),
-                    ("월세", 0, expected_status, note),
-                    ("월세", 0, "⚠ 연체", note),
+                    ("월세", 0, "결제 확인 필요", note),
+                    ("월세", 0, "결제 확인 필요", note),
                     ("월세", 0, "✅ 납부", note),
                     ("월세", None, expected_status, note),
                 ]
@@ -339,6 +339,15 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                     report = order_form_generator.generate_billing_report("fixture-admin", "2027-01")
                     self.assertEqual(report["mc_total"], 400)
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_open_rent_linked_to_a_payment_requires_review_even_without_a_deadline(self):
+        today = datetime(2040, 2, 1).date()
+        rent = {"charge_type": "rent", "price": "71000", "payment_id": 42}
+        for state in ("unpaid", "overdue"):
+            self.assertEqual(order_form_generator._charge_labels({**rent, "charge_st": state}, today),
+                             ("월세", "결제 확인 필요", ""))
+        self.assertEqual(order_form_generator._charge_labels({**rent, "charge_st": "paid"}, today),
+                         ("월세", "✅ 납부", ""))
 
     def test_only_explicit_zero_rent_can_skip_payment(self):
         today = datetime(2040, 2, 1).date()
