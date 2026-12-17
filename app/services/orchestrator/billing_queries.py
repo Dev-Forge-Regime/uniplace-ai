@@ -17,13 +17,16 @@ WHERE mc.charge_st IN ('unpaid', 'overdue') AND mc.payment_id IS NULL AND mc.pri
   AND c.contract_st IN ('approved', 'active', 'ended')
 """
 
+# Older invoices kept the supplied type, including aliases and surrounding spaces.
+_RENT_TYPES = "('rent', 'monthly_rent', 'charge')"
+
 # Keep ambiguous historical duplicates out of collection reports, as the notice job does.
-_RENT = f"""mc.charge_type = 'rent' AND c.rent_type = 'monthly_rent'
+_RENT = f"""LOWER(TRIM(mc.charge_type)) IN {_RENT_TYPES} AND c.rent_type = 'monthly_rent'
   AND c.payment_day BETWEEN 1 AND 31
   AND {_DUE} BETWEEN c.contract_start AND c.contract_end
   AND NOT EXISTS (
       SELECT 1 FROM monthly_charge other
-      WHERE other.contract_id = mc.contract_id AND other.charge_type = 'rent'
+      WHERE other.contract_id = mc.contract_id AND LOWER(TRIM(other.charge_type)) IN {_RENT_TYPES}
         AND other.billing_dt = mc.billing_dt AND other.charge_id <> mc.charge_id
   )"""
 
@@ -36,7 +39,7 @@ def unpaid_charges(today: date, *, month_only: bool) -> str:
 {_OPEN_CHARGES}
   AND mc.billing_dt REGEXP '^[1-9][0-9]{{3}}-(0[1-9]|1[0-2])$'
   AND mc.billing_dt {period} '{today:%Y-%m}'
-  AND (mc.charge_type <> 'rent' OR ({_RENT} AND {_DUE} <= '{today.isoformat()}'))
+  AND (LOWER(TRIM(mc.charge_type)) NOT IN {_RENT_TYPES} OR ({_RENT} AND {_DUE} <= '{today.isoformat()}'))
 GROUP BY c.user_id, u.user_nm, b.building_nm, r.room_no, r.room_id
 ORDER BY total_unpaid DESC, r.room_id, c.user_id
 LIMIT 50"""

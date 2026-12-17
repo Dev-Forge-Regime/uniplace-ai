@@ -140,6 +140,8 @@ def generate_billing_report(
 
 def _charge_labels(row: dict, today: date) -> tuple[str, str, str]:
     kind = str(row.get("charge_type", "")).lower()
+    if kind.strip() in {"rent", "monthly_rent", "charge"}:
+        kind = "rent"
     state = str(row.get("charge_st", "")).lower()
     label = _CHARGE_TYPES.get(kind, row.get("charge_type", ""))
     status = _CHARGE_STATES.get(state, row.get("charge_st", ""))
