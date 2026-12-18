@@ -125,7 +125,7 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "REVIEW_INFO": {
         "endpoint": "/api/v1/ai/reviews/info",
         "required": [],
-        "optional": ["items", "sortBy", "slots.*"],
+        "optional": ["items", "sortBy", "sortOrder", "slots.*"],
     },
     "TOUR_INFO": {
         "endpoint": "/api/v1/ai/tours/info",
