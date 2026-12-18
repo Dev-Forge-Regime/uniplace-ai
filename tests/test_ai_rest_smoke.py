@@ -379,6 +379,48 @@ if loaded:
         self.assertIn("라운지", result["answer"])
         self.assertEqual(result["metadata"]["count"], 2)
 
+    def test_reviews_use_only_public_fields_and_keep_the_order_from_spring(self) -> None:
+        with patch("app.services.orchestrator.intent_router.generate_answer", side_effect=AssertionError):
+            response = self.client.post("/api/v1/ai/reviews/info", json={
+                "sortBy": "like_count", "sortOrder": "asc",
+                "items": [
+                    {"buildingNm": "한빛관", "roomNo": 305, "rating": "4", "reviewTitle": "조용함",
+                     "readCount": 3, "likeCount": 0, "realUserId": "hidden-author"},
+                    {"building_nm": "별관", "room_no": 207, "rating": 5, "title": "햇빛",
+                     "like_count": 12, "user_id": "private-reader"},
+                ],
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["metadata"]["count"], 2)
+        answer = result["answer"]
+        self.assertIn("좋아요 낮은 순", answer)
+        self.assertIn("한빛관 305호", answer)
+        self.assertIn("별관 207호", answer)
+        self.assertIn("조회수: 3 | 좋아요: 0", answer)
+        self.assertIn("좋아요: 12", answer)
+        self.assertLess(answer.index("조용함"), answer.index("햇빛"))
+        self.assertNotIn("hidden-author", response.text)
+        self.assertNotIn("private-reader", response.text)
+
+    def test_reviews_bound_the_output_and_handle_partial_legacy_rows(self) -> None:
+        path = "/api/v1/ai/reviews/info"
+        for missing in (None, [], {}, "bad", [None, 7, {"user_id": "hidden-author"}]):
+            response = self.client.post(path, json={"slots": {"items": missing}})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["metadata"]["count"], 0)
+        row = {"title": "제목만 있는 후기", "rating": "bad", "building_nm": None, "room_no": None,
+               "like_count": None, "read_count": {"user_id": "hidden-author"}}
+        response = self.client.post(path, json={"slots": {"items": [row] * 25, "sort_by": ["hidden-author"]}})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["metadata"]["count"], 20)
+        self.assertIn("제목만 있는 후기", response.text)
+        self.assertNotIn("None", response.text)
+        self.assertNotIn("hidden-author", response.text)
+        for rating in (-1, 0, 6, 500):
+            result = self.client.post(path, json={"items": [{"title": "후기", "rating": rating}]}).json()
+            self.assertNotIn("★", result["answer"])
+
     def test_healthy_roomservice_stock_has_no_order_draft(self) -> None:
         response = self.client.post("/api/v1/ai/operations/roomservice-stock-monitoring", json={
             "userId": "u1", "slots": {"items": [{"prod_nm": "Detergent", "prod_stock": 12}]},
