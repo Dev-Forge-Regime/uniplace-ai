@@ -33,24 +33,7 @@ class IntentRouter:
 
         # ── 리뷰 정보 ────────────────────────────────────────────────
         if intent == "REVIEW_INFO":
-            items = req.get_slot("items") or []
-            if items:
-                sort_by = req.get_slot("sort_by") or "created_at"
-                sort_label = {"rating": "별점", "read_count": "조회수",
-                              "like_count": "좋아요", "created_at": "최신"}.get(sort_by, sort_by)
-                docs = [f"[{sort_label}순 정렬 결과 총 {len(items)}건]"]
-                for r in items:
-                    stars = "★" * int(r.get("rating") or 0) + "☆" * (5 - int(r.get("rating") or 0))
-                    docs.append(
-                        f"{r.get('building_nm','?')} {r.get('room_no','?')}호 | "
-                        f"별점: {r.get('rating','?')}/5점 {stars} | "
-                        f"제목: {r.get('title','')} | "
-                        f"조회수: {r.get('read_count',0)} | 좋아요: {r.get('like_count',0)}"
-                    )
-                answer = _lookup_answer(req, docs, structured)
-            else:
-                answer = "리뷰 데이터를 찾을 수 없습니다."
-            return AiResponse(answer=answer, confidence=0.85, metadata={"count": len(items)})
+            return _review_answer(req, items)
 
         # ── 방 가용성 검색 ────────────────────────────────────────────
         if intent == "ROOM_AVAILABILITY_SEARCH":
@@ -294,6 +277,58 @@ class IntentRouter:
 
 
 # ── 한국어 변환 헬퍼 ──────────────────────────────────────────────────────────
+
+def _review_number(value: object) -> int | None:
+    if type(value) is int:
+        return value if 0 <= value <= 2**63 - 1 else None
+    if isinstance(value, str) and len(value) <= 18 and value.isascii() and value.isdigit():
+        return int(value)
+    return None
+
+
+def _review_answer(req: AiRequest, items: object) -> AiResponse:
+    # Spring already applied the filters, ordering and limit. Only render public scalar fields.
+    rows = []
+    for item in items[:20] if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        building = item.get("building_nm") or item.get("buildingNm")
+        room = _review_number(item.get("room_no", item.get("roomNo")))
+        title = item.get("title") or item.get("review_title") or item.get("reviewTitle")
+        title = " ".join(title.split())[:100] if isinstance(title, str) else ""
+        rating = _review_number(item.get("rating"))
+        if rating not in range(1, 6):
+            rating = None
+        if not title and rating is None:
+            continue
+        parts = []
+        location = " ".join(building.split())[:100] if isinstance(building, str) else ""
+        if room is not None:
+            location = f"{location} {room}호".strip()
+        if location:
+            parts.append(location)
+        if rating:
+            parts.append(f"별점: {rating}/5점 " + "★" * rating + "☆" * (5 - rating))
+        if title:
+            parts.append(f"제목: {title}")
+        for field, alias, label in (("read_count", "readCount", "조회수"), ("like_count", "likeCount", "좋아요")):
+            value = _review_number(item.get(field, item.get(alias)))
+            if value is not None:
+                parts.append(f"{label}: {value}")
+        rows.append(" | ".join(parts))
+
+    if not rows:
+        return AiResponse(answer="리뷰 데이터를 찾을 수 없습니다.", confidence=0.85, metadata={"count": 0})
+    sort = req.get_slot("sort_by")
+    ascending = str(req.get_slot("sort_order")).lower() == "asc"
+    labels = {"rating": "별점", "read_count": "조회수", "like_count": "좋아요"}
+    if isinstance(sort, str) and sort in labels:
+        label = labels[sort] + (" 낮은 순" if ascending else " 높은 순")
+    else:
+        label = "오래된 순" if ascending else "최신순"
+    answer = "\n".join([f"[{label} 리뷰 {len(rows)}건]", *rows])
+    return AiResponse(answer=answer, confidence=0.85, metadata={"count": len(rows)})
+
 
 def _lookup_answer(req: AiRequest, docs: list[str], structured: bool) -> str:
     return "\n".join(docs) if structured else generate_answer(req, docs)
