@@ -75,9 +75,8 @@ _SYSTEM_PROMPT = f"""당신은 UNI PLACE 주거 플랫폼의 AI intent 분류 �
     "contract_st": "in_progress", // 계약 상태 필터 (in_progress / completed / terminated)
 
     // ── MY_COMPLAIN / COMPLAIN_PRIORITY_CLASSIFY 조건 ──
-    // sort_by 가능값: "created_at"(최신), "importance"(중요도)
+    // MY_COMPLAIN은 created_at 기준으로 정렬한다.
     "comp_st": "received",        // 민원 상태 (received / in_progress / resolved)
-    "importance": "high",         // 중요도 (high / medium / low)
     "comp_keyword": "소음",       // 민원 제목/내용 검색어
 
     // ── MY_RESERVATION / COMMON_SPACE_RECOMMEND 조건 ──
