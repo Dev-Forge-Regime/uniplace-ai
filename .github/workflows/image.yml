@@ -1,11 +1,9 @@
 name: Image
 
-# Builds the AI service and pushes it to Amazon ECR as uniplace-ai:<commit> and uniplace-ai:main. The cluster runs
-# uniplace-ai:latest, which IBM-1st-Project's dev pipeline still pushes; this workflow moves latest only when run by hand
-# with "promote to latest", once the UniPlace backend in that deployment matches this service.
+# Pushes and PRs run the checks. Publishing a verified image requires a manual run.
 on:
   push:
-    branches: [ main ]
+    branches: [ main, dev ]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -68,8 +66,8 @@ jobs:
 
   image:
     name: Build and push the AI image
-    needs: smoke
-    if: github.event_name != 'pull_request'
+    needs: [smoke, search]
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -103,7 +101,8 @@ jobs:
         id: tags
         run: |
           image="${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/uniplace-ai"
-          tags="$image:${{ github.sha }}"$'\n'"$image:main"
+          tags="$image:$GITHUB_SHA"
+          if [ "$GITHUB_REF" = refs/heads/main ]; then tags="$tags"$'\n'"$image:main"; fi
           if [ "${{ inputs.promote_latest }}" = true ]; then tags="$tags"$'\n'"$image:latest"; fi
           { echo "list<<EOF"; echo "$tags"; echo "EOF"; } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
