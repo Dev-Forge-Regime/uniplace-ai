@@ -771,3 +771,12 @@ The endpoint rejects bodies larger than 4096 bytes with 413. Unknown fields, mix
 identifiers, and values outside the nonnegative signed 64-bit integer range return 422.
 Formatting is deterministic and requires no database or external model. Deploy this endpoint
 before enabling summaries in Spring. Spring rechecks access after the call.
+
+## Contract risk history
+
+Spring supplies the signed-in user's recent contracts. A finite `patternScore` of zero
+is valid. Missing, null, boolean and non-finite scores use the default of 0.35.
+History timestamps without an offset use Asia/Seoul. Values with an offset or a
+trailing Z represent instants and are converted to Seoul time. Date-only records
+from the admin overview use local midnight. The one-hour and 24-hour windows
+include their endpoints and exclude future timestamps.
