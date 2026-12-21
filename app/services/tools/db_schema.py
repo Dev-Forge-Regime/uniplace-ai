@@ -46,7 +46,7 @@ DB_SCHEMA = """
 == 로그인 필요 테이블 (query_my_data + WHERE user_id=\'{{user_id}}\' 필수) ==
 ▶ contract: contract_id(PK) user_id room_id(FK) contract_start contract_end deposit rent_price manage_fee payment_day contract_st(requested/approved/active/ended/cancelled)
 ▶ space_reservations: reservation_id(PK) user_id building_id(FK) space_id(FK) sr_start_at sr_end_at sr_no_people sr_st(requested/confirmed/cancelled)
-▶ complain: comp_id(PK) user_id comp_title comp_ctnt comp_st(pending/received/in_progress/resolved/closed) importance(high/medium/low) ai_reason reply_ck created_at
+▶ complain: comp_id(PK) user_id comp_title comp_ctnt comp_st(received/in_progress/resolved) reply_ck reply_ctnt created_at updated_at
 ▶ payment: payment_id(PK) user_id service_goods_id(FK) total_price captured_price payment_st(ready/paid/cancelled/pending/disputed) provider paid_at
   ⚠️ created_at 컬럼 없음. 정렬은 paid_at 사용. query_my_data 필수.
   상품명 조회 시 JOIN service_goods sg ON p.service_goods_id=sg.service_goods_id

@@ -155,6 +155,6 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "MY_COMPLAIN": {
         "endpoint": "/api/v1/ai/my/complain",
         "required": [],
-        "optional": ["userId", "items", "authRequired", "sortBy", "slots.*"],
+        "optional": ["userId", "items", "authRequired", "sortBy", "sortOrder", "slots.*"],
     },
 }
