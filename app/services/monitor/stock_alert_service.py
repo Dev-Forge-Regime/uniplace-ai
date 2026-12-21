@@ -2,7 +2,7 @@
 """
 재고 부족 알림 서비스.
 - 한국시간 오전 9시 이후 조회하고 실패하면 재시도
-- 해당 날짜의 첫 성공 결과를 메모리에 보관하고 챗봇을 열 때 반환
+- 해당 날짜의 첫 성공 결과를 메모리 또는 지정한 공유 저장소에 보관
 """
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from datetime import datetime, date
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from app.config.settings import settings
+from app.services.monitor.stock_alert_state import StockAlertState
 from app.services.tools.tool_executor import execute_tool
 
 logger = logging.getLogger(__name__)
@@ -21,16 +23,17 @@ _LOW_STOCK_THRESHOLD = 5
 _CHECK_HOUR = 9
 _SEOUL = ZoneInfo("Asia/Seoul")
 
-_lock = threading.Lock()
+_writer = threading.Lock()
 _last_alert: Optional[dict] = None   # {"date": date, "rows": [...], "message": str}
 _started = False
 
+
 def _query_low_stock() -> list[dict] | None:
     result = execute_tool("list_low_stock_alerts", {})
-    if not result.get("success"):
+    if result.get("success") is not True or not isinstance(result.get("data"), list):
         logger.warning("[StockAlert] Stock lookup failed")
         return None
-    return result.get("data") or []
+    return result["data"]
 
 
 def _format_message(rows: list[dict], checked_on: date) -> str:
@@ -53,33 +56,56 @@ def _format_message(rows: list[dict], checked_on: date) -> str:
     return "\n".join(lines)
 
 
+def _today() -> date | None:
+    now = datetime.now(_SEOUL)
+    return now.date() if now.hour >= _CHECK_HOUR else None
+
+
+def _current(store: StockAlertState | None, day: date) -> dict | None:
+    if store is not None:
+        return store.read(day)
+    alert = _last_alert
+    return alert if alert is not None and alert["date"] == day else None
+
+
 def run_check_now() -> dict | None:
-    """즉시 재고 체크 실행 후 결과 반환."""
+    """Keep the first successful lookup, including a day with no shortages."""
     global _last_alert
-    checked_on = datetime.now(_SEOUL).date()
-    rows = _query_low_stock()
-    if rows is None:
+    if _today() is None:
         return None
-    alert = {"date": checked_on, "rows": rows, "message": _format_message(rows, checked_on)}
-    with _lock:
-        _last_alert = alert
-    logger.info("[StockAlert] 체크 완료: %d개 부족", len(rows))
-    return alert
+    store = StockAlertState() if settings.stock_alert_state_dir else None
+    with store.writer() if store is not None else _writer:
+        # Another worker may have published while this one waited for the lock.
+        day = _today()
+        if day is None:
+            return None
+        current = _current(store, day)
+        if current is not None:
+            return current
+        rows = _query_low_stock()
+        if rows is None or _today() != day:
+            return None
+        message = _format_message(rows, day)
+        alert = {"date": day, "message": message}
+        if store is not None:
+            store.publish(day, message)
+        else:
+            alert["rows"] = rows
+            _last_alert = alert
+        logger.info("[StockAlert] 체크 완료: %d개 부족", len(rows))
+        return alert
 
 
 def get_pending_alert(admin_id: str) -> Optional[str]:
     """오늘의 알림을 반환한다. 읽음 상태는 브라우저에서 관리한다."""
-    with _lock:
-        alert = _last_alert
-
-    if not alert or not alert.get("message"):
+    day = _today()
+    if day is None:
         return None
-
-    # 오늘 날짜 알림인지 확인
-    if alert.get("date") != datetime.now(_SEOUL).date():
+    store = StockAlertState() if settings.stock_alert_state_dir else None
+    alert = _current(store, day)
+    if not alert or _today() != day:
         return None
-
-    return alert["message"]
+    return alert["message"] or None
 
 
 # ── 백그라운드 데몬 ──────────────────────────────────────────────────────────
@@ -92,8 +118,9 @@ def _loop() -> None:
         today = now.date()
         if now.hour >= _CHECK_HOUR and last_checked != today:
             try:
-                if run_check_now() is not None:
-                    last_checked = today
+                result = run_check_now()
+                if result is not None:
+                    last_checked = result["date"]
             except Exception as exc:
                 logger.warning("[StockAlert] Stock check failed type=%s", type(exc).__name__)
         time.sleep(60 * 10)   # 10분마다 조건 확인

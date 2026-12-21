@@ -140,10 +140,14 @@ are null. Spring reads the signed-in account's payment and sends `payment_amount
 `payment_source` to FastAPI. The summary answer and generated workbook use those values.
 For individual payments, `paymentAmounts.refunded` is the optional total confirmed refund in the same currency.
 Spring supplies an exact decimal string when the total is known, including `"0"`. An explicit null displays as
-`확정 환불액: -`. When older senders omit the field, the summary and workbook omit the refund label. The status
-and document drafts preserve the supplied amounts. `captured` remains the original captured amount.
-For a month-only export, Spring uses the same history window as the payment screen. It matches the
-payment date, or the creation date before payment. An empty month returns `PAYMENT_404`.
+`확정 환불액: -`. The status answer, document answer and workbook also show `환불 후 결제금액` as
+`captured` minus `refunded` in major units. A full refund leaves zero. A missing or invalid amount,
+an unsupported unit or a refund above the captured amount leaves this value unknown (`-`).
+When older senders omit `refunded`, both refund labels are omitted. The status and document drafts
+preserve the supplied amounts. `captured` remains the original captured amount.
+For a month-only request to the existing single-payment summary, Spring selects the latest matching
+payment in the same history window as the payment screen. It matches the payment date, or the
+creation date before payment. An empty month returns `PAYMENT_404`.
 The room price fields and payment `totalPrice` / `capturedPrice` remain available to legacy consumers.
 FastAPI also accepts the legacy `totalPrice` slot for summary generation and leaves the captured amount unknown.
 
@@ -178,17 +182,77 @@ payment date, or the creation date before payment, using the same calendar month
 the payment history screen. An unknown payment or a month with no matching record returns
 `PAYMENT_404`.
 
-Spring supplies the payment state and exact amounts. For a monthly-charge payment it also checks
-the ownership of the linked contract before supplying the charge state. The summary distinguishes
-the payment date and a separately supplied deadline. `metadata.payment_status_summary` and the
-JSON draft contain the selected record's amounts. The existing status event keeps its original
-fields.
+Spring supplies the payment state and exact amounts. For rent, it checks every linked contract
+against the signed-in account before sending the optional `chargeSchedule`. Each entry contains
+the charge's `billingMonth`, current `chargeStatus` and `dueDate` in the Seoul calendar. The
+top-level `billingMonth` still selects the transaction month. A single charge can also supply
+the legacy `dueDate`. Different charge states in a batch yield `UNKNOWN` for the aggregate state.
+
+`metadata.payment_status_summary.charge_schedule` and the JSON draft list the individual months
+in deadline order. If any entry is invalid the summary omits the entire schedule. Payloads without
+a schedule keep the existing status and deadline fields. The status event excludes the schedule.
 
 Run the smoke suite in both modes from the AI repository to verify the generated files:
 
 ```bash
 LEGACY_EXECUTE_ENABLED=true python -m unittest discover -s tests -p 'test_ai_rest_smoke.py'
 LEGACY_EXECUTE_ENABLED=false python -m unittest discover -s tests -p 'test_ai_rest_smoke.py'
+```
+
+### Monthly payment statements
+
+Spring sends the signed-in account's complete monthly snapshot to
+`POST /api/v1/ai/payments/monthly-statements`. This internal endpoint requires
+`X-Internal-Token` and the authenticated account's UTF-8 ID encoded as Base64url in
+`X-Document-Owner`. The decoded ID must match `userId`. The operation is available only
+at this dedicated endpoint in both routing modes.
+
+```json
+{
+  "intent": "PAYMENT_MONTHLY_STATEMENT",
+  "userId": "tenant",
+  "userSegment": null,
+  "prompt": null,
+  "slots": {
+    "month": "2026-12",
+    "targetType": null,
+    "payments": [{
+      "paymentId": 940001,
+      "targetType": "order",
+      "paymentSt": "paid",
+      "paidAt": "2026-12-01T00:00:00",
+      "createdAt": null,
+      "paymentAmounts": {
+        "currency": "KRW", "unit": "major", "requested": "10000", "captured": "10000", "refunded": "3500"
+      },
+      "netPaid": "6500"
+    }],
+    "totals": [{
+      "currency": "KRW", "captured": "10000", "refunded": "3500", "netPaid": "6500", "unresolvedCount": 0
+    }]
+  }
+}
+```
+
+FastAPI checks 1 to 2,000 distinct payment IDs against the selected Seoul calendar month and
+optional `targetType` filter (`order` or `monthly_charge`). The date is `paidAt` when present,
+otherwise `createdAt`. Refunds affect the original payment month. FastAPI checks Spring's exact
+decimal values and one total per currency. If a captured amount or confirmed refund is unknown,
+negative, or the refund exceeds the capture, the row's `netPaid` is null. Each such row increases
+`unresolvedCount` and makes that currency's `refunded` and `netPaid` totals null. The workbook
+shows unknown values as `-` and zero as a number.
+
+The `월별 요약` and `거래 내역` worksheets are generated directly from the snapshot. FastAPI
+uploads the workbook as an `AI_DOCUMENT` owned by the verified account and removes the temporary
+file. This flow skips model calls, local drafts and action events. A successful response has
+`Cache-Control: no-store` and `metadata` such as
+`{"month":"2026-12","payment_count":1,"download_url":"/api/files/123/download"}`.
+An invalid token returns HTTP 401, a malformed owner header returns 400 and an owner mismatch
+returns 403. An inconsistent snapshot returns 422 before file generation. An unavailable
+document service or failed upload returns 503 without a link.
+
+```bash
+python -m unittest discover -s tests -p 'test_monthly_payment_statement.py'
 ```
 
 ### Retrying purchase order forms
@@ -252,6 +316,39 @@ The Kubernetes deployment mounts an order-form volume at `PAYMENT_ORDER_OUTPUT_D
 process can read the same files. When migrating from container-local storage, copy the workbooks together
 with their `.requests` receipts and `.expirations` markers to keep the original links and retention deadlines.
 
+### Purchase order notifications
+
+Deploy Spring with the V27 notification receipt table and configure `SPRING_BASE_URL` and the shared
+`AI_INTERNAL_TOKEN` before setting `PAYMENT_ORDER_NOTIFICATION_VIA_SPRING=true`. The default is
+`false`. With the option enabled, newly completed requests with a `requestId` use the generating
+administrator's in-app inbox. Each completed request retains its delivery method across restarts and
+configuration changes. Older webhook receipts and orders without a request ID keep their original behavior.
+
+The workbook can be `ready` in all three states below. Read `metadata.event_status` independently.
+
+| Status | Retryable | Meaning |
+| --- | --- | --- |
+| `pending` | true | The workbook and receipt are saved. Delivery has yet to start. |
+| `unconfirmed` | true | The attempt was recorded. The notice may already be in the inbox. |
+| `sent` | false | Spring confirmed a committed in-app notice for the same action ID. |
+
+To retry, the generating administrator calls
+`POST /api/ai/payment/order-form/requests/{requestId}/notification/retry` without a body. Spring checks
+the current role and forwards the same owner and token headers as the status lookup to
+`POST /api/v1/ai/payments/order-forms/requests/{requestId}/notification/retry`. The response has the
+same shape as the status lookup. A concurrent attempt returns the current state. A status lookup,
+file download or order replay never sends another notice. Only show a retry action for an explicit
+`retryable: true`. An older webhook's `unconfirmed` state carries no safe retry guarantee.
+
+FastAPI sends `actionId`, `requestId` and `ownerId` with `X-Internal-Token` to Spring's
+`POST /api/v1/ai/order-notifications`. Every attempt reuses the same action ID. Only HTTP 200 with
+`status` equal to `accepted` and a matching `actionId` confirms delivery. Spring commits the receipt
+and the notice together. A retry after a lost response returns the original acknowledgement even
+if the administrator has since deleted the notice.
+
+Run `python -m unittest discover -s tests -p 'test_order_form_retries.py'` to check concurrent delivery,
+missing acknowledgements, storage failures, and prior webhook receipts.
+
 ### Document downloads
 
 Payment summaries keep the `/api/files/{id}/download` URL and use the authenticated owner recorded
@@ -300,6 +397,20 @@ process, startup, scheduled indexing, and manual requests share the same reindex
 After startup indexing, the scheduler waits for `RAG_REINDEX_INTERVAL_SECONDS` before its first
 scheduled run when `RAG_AUTO_REINDEX_ENABLED` is enabled. Shutdown interrupts that wait.
 
+For multiple Linux workers indexing the same Milvus collection, mount the same policy files
+and the same writable **directory** containing `RAG_MANIFEST_PATH` on each worker. Use the
+same model and indexing settings. The directory must support cross-worker `flock` and
+atomic file replacement. The service locks a persistent sibling named
+`<RAG_MANIFEST_PATH>.lock` before scanning. A waiting worker reads the newly published
+manifest and skips an unchanged index. An explicit `force=true` still runs in turn.
+Process exit releases the lock. The next run retries unfinished work. Keep the lock
+file in place during operation. Separate local filesystems cannot coordinate workers.
+
+If locking fails, the job reports `status=error` and `reason=reindex_lock_unavailable`.
+Restore the shared directory and permissions before retrying. Search and source retrieval
+do not wait for the writer. Without a configured Milvus collection, file search requires
+no lock file. Non-POSIX runtimes retain process-local locking.
+
 Incremental indexing synchronizes Milvus with the policy corpus in `RAG_SOURCE_DIR`. Each chunk has a
 stable ID based on its relative file path and position. A successful reindex replaces amended chunks
 and removes retired chunks, including rows written by the earlier positional-ID indexer. An empty
@@ -309,7 +420,42 @@ and embedding model settings match. Removing a source can therefore update Milvu
 provider outage. A model change or `force=true` re-embeds the remaining chunks. Use the `rebuild`
 strategy to replace the collection when changing the embedding dimension.
 
+#### Restoring a policy index
+
+Pause search traffic and stop all writers to the collection before restoring files. Set
+`RAG_RESTORE_MODE=true` on **every** worker that will start during recovery. This setting
+defaults to `false`. Disabling `RAG_AUTO_REINDEX_ENABLED` alone still allows the startup
+scan. In restore mode, startup, scheduled, ordinary and `force=true` jobs skip indexing
+before creating any lock files. Manual attempts return HTTP 200 with `status=skipped`
+and `reason=restore_mode`. Verify `restore_mode=true` on each worker via the authenticated
+status endpoint. The mode does not change search permissions or disable reads.
+
+Restore the complete policy tree, including audience directories. Check the file inventory
+against the backup **before** requesting reconciliation. A missing policy in a partial
+restore looks like a retired policy. A normal `no_changes` result only
+checks the manifest fingerprint and collection existence. Two snapshots can have the same
+number of rows and different content.
+
+With the configured admin header, call
+`POST /api/v1/ai/admin/rag/reindex-if-changed?reconcile=true` or its `/api/v1/ai/rag/reindex`
+alias. This checks row IDs and stored chunk fingerprints even when the manifest matches.
+It uses incremental writes even under the `rebuild` strategy. The collection must have a
+compatible vector dimension. Combining `force=true` and `reconcile=true` returns HTTP 422.
+
+Check for `status=ok` and the expected chunk count. Repeat the same call with unchanged
+files and settings. Expect `reused=documents`, `upserted=0` and `removed=0`. Verify search
+and source access for each audience before resuming traffic. Retry with `reconcile=true`
+after resolving errors. An empty restore returns `empty_restore_source` without deleting
+rows. An ID already held by another owner blocks incremental writes with `policy_id_conflict`.
+Resolve ownership or select a dedicated collection before retrying.
+
+Reconciliation leaves restore mode enabled. After verifying the result, restart all workers
+with `RAG_RESTORE_MODE=false` and confirm the setting on each worker. Normal indexing
+again treats an empty source directory as an intentional removal of all policy rows.
+
 Run `python -m unittest discover -s tests -p 'test_rag_reindex.py'` for reindex regression coverage.
+On Linux, run `python -m unittest discover -s tests -p 'test_shared_rag_reindex.py'` for
+multi-process publication and recovery.
 To run the same cases and verify search results against Milvus, set
 `UNIPLACE_RAG_TEST_MILVUS_URI` to an isolated Milvus instance. The suite uses temporary collections
 and deterministic fixture embeddings.
@@ -423,6 +569,12 @@ returns 413, and empty input or invalid synthesis parameters return 422. Each wo
 runs one recognition and one synthesis at a time. A busy engine returns 503 with
 `Retry-After: 1`. Temporary audio files are cleaned up when processing succeeds or fails.
 
+With `VOICE_ENABLED=false` or a missing engine package, the corresponding audio route returns
+503 before parsing the form or uploaded file. Unavailable model weights and dictionary loading
+failures also return 503. These responses have `Cache-Control: no-store` and omit `Retry-After`.
+The text routes, including `/api/v1/ai/chat/voice-assistant` for already transcribed text,
+remain available. The [search profile](../README.md#choose-a-runtime) omits both audio engines.
+
 ### Facility inspection comparison
 
 `POST /api/v1/ai/inspections/image-compare` accepts `after_image_b64`, `space_type`, and
@@ -448,6 +600,9 @@ Errors contain `detail.code` and `detail.message`.
 `BEFORE` errors identify a problem with the previous photo after the current photo has been
 validated. A busy worker, missing key, provider failure, invalid model response, or deadline returns 503.
 Each worker handles up to two inspection comparisons at a time.
+If the caller disconnects, the server skips analysis that has yet to start or cancels the active
+model request. A local image comparison already running in a worker thread retains its slot until
+the comparison finishes. The server then releases the slot without starting the model.
 Run `python -m unittest discover -s tests -p 'test_inspection_images.py'` to exercise these outcomes
 with synthetic photos and provider responses.
 
@@ -509,7 +664,7 @@ decided in one place, `AiDataContract` in `uni-place-backend/.../domain/ai/appli
 
 | Tool | Reads |
 |---|---|
-| `query_database` (signed out) | Open tables as stored; `building`, `room_reservation`, `space_reservations`, `board`, `reply`, the like tables and `orders` without personal columns. Personal tables (`users`, `contract`, `complain`, `payment`, `monthly_charge`, `qna`) answer `AUTH_REQUIRED`. |
+| `query_database` (signed out) | Open tables and projections of `building`, `room_reservation`, `space_reservations`, `board`, `reply` and the like tables without personal columns. Personal tables (`users`, `contract`, `complain`, `payment`, `monthly_charge`, `qna`, `orders`, `order_items`) answer `AUTH_REQUIRED`. |
 | `query_my_data` (signed in) | The same, plus the personal tables restricted to the signed-in user's rows. The restriction is applied to each table the SQL reads, so conditions in the SQL cannot widen it. |
 | `query_database_admin` (administrators) | Administrative data excluding credentials, biometrics, login tokens, internal booking request receipts, password hashes, and resident registration numbers. |
 
@@ -517,7 +672,7 @@ For an account's personal chat lookup, Spring sends `X-Internal-Token` and the s
 account ID as Base64url-encoded UTF-8 in `X-AI-Actor` after checking the active account.
 Both legacy and modern chat verify the service token and match the actor to the account in
 the request before enabling personal tools. FastAPI forwards that verified actor on
-`query_my_data`, and Spring checks the actor and current account status again before reading.
+`query_my_data` and `recommend_room_service`. Spring checks the actor and current account status again before reading.
 General chat dispatches only the tools listed in its user-facing schema. The dedicated
 administrator chatbot uses its existing administrator authorization. Structured `/my/*`
 and `/payments/status-summaries` format data supplied in their request. Spring retrieves
@@ -541,8 +696,87 @@ parameters and read through the same public view (`AiPublicReads`):
 | `list_rooms_for_embedding` | none | `python -m app.ai.room_embed` (needs `SPRING_BASE_URL` and `AI_INTERNAL_TOKEN`) |
 | `list_low_stock_alerts` | none | Daily stock alerts for up to 50 rows. Returns building name, product name and stock below five. |
 
-The daily stock check runs after 09:00 in Asia/Seoul. It retries failed reads and saves the first
-successful result for the day. Spring serves `GET /ai/admin/stock-alerts` to administrators with
-`data.alert` set to the message or `null`. Spring supplies `X-Internal-Token` to the FastAPI endpoint.
-Deploy the Spring change first when updating the services separately. The chat shows the message
-once per administrator and Seoul calendar date in the browser.
+## Room service recommendations
+
+An explicit room service recommendation request uses one internal call to
+`POST /api/v1/ai/tools/execute` with `tool="recommend_room_service"`, empty `args` and
+the verified `userId`. Both `X-Internal-Token` and `X-AI-Actor` are required. Neither
+chat model can invoke this tool. Spring omits checkout keys and fingerprints from
+all SQL views, including the administrator view.
+
+Spring returns at most ten rows with `building_id`, `building_nm`, `prod_id`, `prod_nm`,
+`prod_price` in whole won and `my_quantity`. The quantity counts the buyer's paid units
+in that building after confirmed item refunds. Spring ranks by that quantity, then by
+product and building ID. A building qualifies on both boundary dates of a current
+lease in Seoul. Only in-stock items on sale within the payment range qualify.
+Checkout verifies the price and stock again.
+
+Deploy the Spring tool before enabling this FastAPI release. An older Spring service
+or an invalid response produces a retry message. An empty list produces an availability
+message. Neither case triggers a generated SQL query or a model call.
+
+## Daily stock alerts
+
+Spring checks administrator access for `GET /ai/admin/stock-alerts` and supplies
+`X-Internal-Token` to `GET /api/v1/ai/admin/stock-alerts`. FastAPI reads the current
+result without querying stock and returns `{"alert": "<message>"}` or `{"alert": null}`.
+The optional `adminId` parameter does not grant access. Missing or invalid credentials
+return 401. An unconfigured token or an unreadable daily result returns 503. All these
+responses set `Cache-Control: no-store`. Spring exposes the message as `data.alert`.
+Deploy the Spring change first when updating the services separately.
+
+The daemon checks every ten minutes starting at 09:00 Asia/Seoul. It retries failures
+and saves the first successful result, including an empty list. The API returns `null`
+before publication, for an empty list and from Seoul midnight until the next result.
+The browser tracks which administrator has seen the message for that Seoul calendar day.
+
+Leave `STOCK_ALERT_STATE_DIR` unset for in-memory state per process. For multiple Linux
+workers or persistence across restarts, configure all workers together.
+
+1. Provision the same persistent directory on every worker, owned by the service UID
+   with mode `0700`. Set `STOCK_ALERT_STATE_DIR` to its absolute path. Keep it private
+   and separate from uploads, documents, order forms, RAG files and any static paths.
+   The service does not create the directory. Ensure the directory exists only on the
+   mounted volume so a lost mount cannot leave a usable local directory.
+2. Use a filesystem supporting cross-worker `flock`, atomic same-directory replacement,
+   immediate visibility and file and directory `fsync`. Keep clocks synchronized.
+   Workers serialize the Spring lookup with `stock-alert.lock`. They replace
+   `stock-alert.json` with the Seoul date and formatted message, using an empty string
+   for a successful empty list. Readers see a complete snapshot without waiting on
+   the lookup. An interruption before publication can lead to another lookup.
+3. Keep both files in place. On storage errors, restore the mount or permissions.
+   For a corrupt or lost snapshot, stop writers, restore the last valid state from
+   backup and restart the workers. A live worker never switches to memory on error.
+   Loss of both files is indistinguishable from a new installation and can cause
+   another lookup. The next successful day replaces the previous snapshot.
+
+Run `python -m unittest discover -s tests -p 'test_daily_stock_alerts.py'` on Linux
+to check two simultaneous workers and a restart with synthetic stock.
+
+## Building status summaries
+
+Spring calls `POST /api/v1/ai/buildings/status-summary` with `X-Internal-Token` after checking
+access to one building and one scope. Spring computes the counts. The only request fields
+are `scope` and `counts`. For example, `{"scope":"CONTRACT_READ","counts":{"requested":1,"active":2}}`
+returns `{"answer":"계약 총 3건입니다. 신청 1건, 진행 중 2건입니다."}` with `Cache-Control: no-store`.
+An empty map or all-zero counts produce an explicit empty result.
+
+| Scope | Accepted status keys |
+|---|---|
+| `CONTRACT_READ` | `requested`, `approved`, `active`, `ended`, `cancelled` |
+| `INSPECTION_READ` | `issue_detected`, `analysis_failed`, `analysis_pending`, `analysis_running`, `analysis_cancelled`, `no_change`, `completed` |
+
+Missing or invalid credentials return 401. An unconfigured `AI_INTERNAL_TOKEN` returns 503.
+The endpoint rejects bodies larger than 4096 bytes with 413. Unknown fields, mixed scopes,
+identifiers, and values outside the nonnegative signed 64-bit integer range return 422.
+Formatting is deterministic and requires no database or external model. Deploy this endpoint
+before enabling summaries in Spring. Spring rechecks access after the call.
+
+## Contract risk history
+
+Spring supplies the signed-in user's recent contracts. A finite `patternScore` of zero
+is valid. Missing, null, boolean and non-finite scores use the default of 0.35.
+History timestamps without an offset use Asia/Seoul. Values with an offset or a
+trailing Z represent instants and are converted to Seoul time. Date-only records
+from the admin overview use local midnight. The one-hour and 24-hour windows
+include their endpoints and exclude future timestamps.

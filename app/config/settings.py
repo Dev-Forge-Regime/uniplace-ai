@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     rag_source_dir: str = str(BASE_DIR / "rag_docs")
     rag_manifest_path: str = str(BASE_DIR / "rag_docs" / ".manifest.json")
     rag_chunk_size: int = 500
+    rag_restore_mode: bool = False
 
     # ── 주변 부동산 매물 조회 (가격 추천 AI) ──────────────────────
     # data.go.kr에서 '오피스텔 전월세 실거래 자료' 신청 후 발급 (무료)
@@ -113,6 +114,7 @@ class Settings(BaseSettings):
     ai_document_retention_days: PositiveInt = 30
 
     # ── 음성 ──────────────────────────────────────────────────────
+    voice_enabled: bool = True
     voice_input_dir: str = str(BASE_DIR / "voice_input")
     voice_output_dir: str = str(BASE_DIR / "voice_output")
     voice_max_upload_bytes: PositiveInt = 50 * 1024 * 1024
@@ -124,9 +126,11 @@ class Settings(BaseSettings):
     # ── 액션 웹훅 ─────────────────────────────────────────────────
     action_webhook_url: str = ""
     action_webhook_timeout_seconds: int = 5
+    payment_order_notification_via_spring: bool = False
 
     # ── 관리자 API ────────────────────────────────────────────────
     ai_admin_api_key: str = ""
+    stock_alert_state_dir: str = ""
 
     # ── 기타 ──────────────────────────────────────────────────────
     legacy_execute_enabled: bool = True

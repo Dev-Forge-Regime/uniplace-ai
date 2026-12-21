@@ -1,6 +1,8 @@
 import hashlib
 import json
 import logging
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -40,13 +42,26 @@ class PolicyLookup:
         )
 
 
+def is_source_file(path: Path) -> bool:
+    """Exclude the live manifest and its aliases from both indexing and retrieval."""
+    candidate = path.lstat()
+    if not stat.S_ISREG(candidate.st_mode):
+        return False
+    try:
+        manifest = os.stat(settings.rag_manifest_path)
+    except FileNotFoundError:
+        # The initial source scan runs before the first manifest is written.
+        return True
+    return not os.path.samestat(candidate, manifest)
+
+
 def read_policy_file(relative: Path, root: Path) -> PolicyLookup:
     path = root / relative
     suffix = path.suffix.lower()
     if relative.is_absolute() or suffix not in POLICY_SOURCE_SUFFIXES or not can_read_policy_file(path, root):
         return PolicyLookup([])
     try:
-        if not path.is_file() or path.resolve() == Path(settings.rag_manifest_path).resolve():
+        if not is_source_file(path):
             return PolicyLookup([])
         raw = path.read_bytes()
         content = raw.decode("utf-8")

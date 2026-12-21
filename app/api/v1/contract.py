@@ -93,7 +93,7 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "PAYMENT_STATUS_SUMMARY": {
         "endpoint": "/api/v1/ai/payments/status-summaries",
         "required": [],
-        "optional": ["userId", "paymentId", "billingMonth", "paymentSt", "chargeStatus", "dueDate",
+        "optional": ["userId", "paymentId", "billingMonth", "paymentSt", "chargeStatus", "dueDate", "chargeSchedule",
                      "paidAt", "totalPrice", "paymentAmounts", "paymentSource", "slots.*"],
     },
     "PAYMENT_ORDER_SUGGESTION": {
@@ -125,7 +125,7 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "REVIEW_INFO": {
         "endpoint": "/api/v1/ai/reviews/info",
         "required": [],
-        "optional": ["items", "sortBy", "slots.*"],
+        "optional": ["items", "sortBy", "sortOrder", "slots.*"],
     },
     "TOUR_INFO": {
         "endpoint": "/api/v1/ai/tours/info",
@@ -155,6 +155,6 @@ INTENT_CONTRACT: dict[str, dict[str, object]] = {
     "MY_COMPLAIN": {
         "endpoint": "/api/v1/ai/my/complain",
         "required": [],
-        "optional": ["userId", "items", "authRequired", "sortBy", "slots.*"],
+        "optional": ["userId", "items", "authRequired", "sortBy", "sortOrder", "slots.*"],
     },
 }

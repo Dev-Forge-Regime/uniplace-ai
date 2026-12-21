@@ -150,7 +150,7 @@ TOOL_DEFINITIONS = [
 TOOL_MAP = {t["name"]: t for t in TOOL_DEFINITIONS}
 _INTERNAL_TOOL_NAMES = {
     "query_database_admin", "list_rooms_for_embedding", "list_low_stock_alerts", "read_billing_report",
-    "admin_stats", "nearby_property_search", "web_search",
+    "admin_stats", "nearby_property_search", "web_search", "recommend_room_service",
 }
 
 
@@ -158,4 +158,4 @@ def tool_log_name(name: str) -> str:
     return name if name in TOOL_MAP or name in _INTERNAL_TOOL_NAMES else "unknown"
 
 # 로그인이 필요한 tool
-AUTH_REQUIRED_TOOLS = {"query_my_data"}
+AUTH_REQUIRED_TOOLS = {"query_my_data", "recommend_room_service"}

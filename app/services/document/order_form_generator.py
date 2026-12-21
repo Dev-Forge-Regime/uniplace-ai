@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -62,6 +62,8 @@ _CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
 _LEFT   = Alignment(horizontal="left",   vertical="center")
 _RIGHT  = Alignment(horizontal="right",  vertical="center")
 _UNKNOWN_BUILDING = "건물 미확인"
+_CHARGE_TYPES = {"rent": "월세", "manage_fee": "관리비", "deposit": "보증금"}
+_CHARGE_STATES = {"paid": "✅ 납부", "unpaid": "❌ 미납", "overdue": "⚠ 연체", "pending": "⏳ 대기"}
 
 
 def generate_billing_report(
@@ -75,7 +77,8 @@ def generate_billing_report(
     building_nm  : 특정 빌딩명 (None → 전체)
     반환: {file_name, download_url, summary 통계}
     """
-    month = target_month or datetime.now(_SEOUL).strftime("%Y-%m")
+    today = datetime.now(_SEOUL).date()
+    month = target_month or today.strftime("%Y-%m")
     result = execute_tool("read_billing_report", {"month": month, "buildingName": building_nm}, admin_id)
     if result.get("error") == "BILLING_REPORT_TOO_LARGE":
         raise BillingReportTooLarge()
@@ -94,8 +97,8 @@ def generate_billing_report(
 
     wb = Workbook()
     wb.remove(wb.active)
-    _sheet_summary(wb, mc_rows, pay_rows, month)
-    _sheet_monthly_charge(wb, mc_rows, month)
+    _sheet_summary(wb, mc_rows, pay_rows, month, today)
+    _sheet_monthly_charge(wb, mc_rows, month, today)
     _sheet_payment(wb, pay_rows, month)
 
     save_path = out / fname
@@ -135,14 +138,44 @@ def generate_billing_report(
 
 # ── 시트 작성 ────────────────────────────────────────────────────────────────
 
-def _sheet_summary(wb: Workbook, mc_rows: list, pay_rows: list, month: str) -> None:
+def _charge_labels(row: dict, today: date) -> tuple[str, str, str]:
+    kind = str(row.get("charge_type", "")).lower()
+    if kind.strip() in {"rent", "monthly_rent", "charge"}:
+        kind = "rent"
+    state = str(row.get("charge_st", "")).lower()
+    label = _CHARGE_TYPES.get(kind, row.get("charge_type", ""))
+    status = _CHARGE_STATES.get(state, row.get("charge_st", ""))
+    if kind != "rent":
+        return label, status, ""
+    price = row.get("price")
+    # Spring sends whole won as a number or a string. A payment reference
+    # alone cannot prove that the provider captured the payment.
+    zero = not isinstance(price, bool) and price in (0, "0")
+    linked = row.get("payment_id") is not None
+    if state in {"unpaid", "overdue"}:
+        if linked:
+            status = "결제 확인 필요"
+        elif zero:
+            status = "결제 불필요"
+    value = row.get("due_date")
+    if not isinstance(value, str):
+        return label, status, ""
+    try:
+        due = date.fromisoformat(value)
+    except ValueError:
+        return label, status, ""
+    if value != due.isoformat() or row.get("billing_dt", value[:7]) != value[:7]:
+        return label, status, ""
+    if state == "unpaid" and not linked and not zero and due > today:
+        status = "⏳ 납부 예정"
+    return label, status, f"납부 기한 {value}"
+
+
+def _sheet_summary(wb: Workbook, mc_rows: list, pay_rows: list, month: str, today: date) -> None:
     """빌딩별 × 건별 전체 상세 내역 시트 (첫 번째)."""
     ws = wb.create_sheet("전체 상세 내역", 0)
     _title(ws, f"빌딩별 청구·결제 상세 내역  ({month})", 10)
     _hdr_row(ws, ["건물명", "호수", "입주자", "일자", "구분", "유형/상품", "청구 금액(원)", "기타 실결제(원)", "납부상태", "비고"])
-
-    ct_map = {"rent": "월세", "manage_fee": "관리비", "deposit": "보증금"}
-    cs_map = {"paid": "✅ 납부", "unpaid": "❌ 미납", "pending": "⏳ 대기"}
 
     charges_by_building = _by_building(mc_rows)
     payments_by_building = _by_building(pay_rows)
@@ -163,17 +196,18 @@ def _sheet_summary(wb: Workbook, mc_rows: list, pay_rows: list, month: str) -> N
         ws.row_dimensions[r].height = 18
 
         for row in mc_b:
+            kind, status, note = _charge_labels(row, today)
             _data_row(ws, [
                 bld,
                 row.get("room_no", ""),
                 row.get("user_nm", ""),
                 row.get("billing_dt", ""),
                 "월세·관리비",
-                ct_map.get(row.get("charge_type", ""), row.get("charge_type", "")),
+                kind,
                 _report_amount(row, "price"),
                 None,
-                cs_map.get(row.get("charge_st", ""), row.get("charge_st", "")),
-                "",
+                status,
+                note,
             ], 10)
 
         for row in pay_b:
@@ -197,29 +231,28 @@ def _sheet_summary(wb: Workbook, mc_rows: list, pay_rows: list, month: str) -> N
     # 총합계
     _total_row(ws, [None, None, None, None, "총 합계", None,
                     _sum_amounts(mc_rows, "price"), _sum_amounts(pay_rows, "captured_price")], 10)
-    _col_widths(ws, [16, 8, 12, 12, 12, 18, 18, 18, 12, 12])
+    _col_widths(ws, [16, 8, 12, 12, 12, 18, 18, 18, 16, 24])
     ws.freeze_panes = "A3"
 
 
-def _sheet_monthly_charge(wb: Workbook, rows: list, month: str) -> None:
+def _sheet_monthly_charge(wb: Workbook, rows: list, month: str, today: date) -> None:
     ws = wb.create_sheet("월세·관리비 청구")
     _title(ws, f"월세·관리비 청구 내역  ({month})", 8)
     _hdr_row(ws, ["건물명", "호수", "입주자", "청구월", "청구유형", "금액", "납부상태", "비고"])
 
-    ct_map = {"rent": "월세", "manage_fee": "관리비", "deposit": "보증금"}
-    cs_map = {"paid": "✅ 납부", "unpaid": "❌ 미납", "pending": "⏳ 대기"}
     for r in rows:
+        kind, status, note = _charge_labels(r, today)
         _data_row(ws, [
             r.get("building_nm", ""), r.get("room_no", ""), r.get("user_nm", ""),
             r.get("billing_dt", ""),
-            ct_map.get(r.get("charge_type", ""), r.get("charge_type", "")),
+            kind,
             _report_amount(r, "price"),
-            cs_map.get(r.get("charge_st", ""), r.get("charge_st", "")),
-            "",
+            status,
+            note,
         ], 8)
 
     _total_row(ws, ["", "합  계", "", "", "", _sum_amounts(rows, "price"), "", ""], 8)
-    _col_widths(ws, [16, 8, 12, 12, 12, 14, 12, 10])
+    _col_widths(ws, [16, 8, 12, 12, 12, 14, 16, 24])
 
 
 def _sheet_payment(wb: Workbook, rows: list, month: str) -> None:
@@ -309,7 +342,6 @@ def _col_widths(ws, widths: list) -> None:
 
 
 def _billing_file_name(month: str, building_nm: str | None, user_id: str) -> str:
-    ts    = datetime.now().strftime("%Y%m%dT%H%M%SZ")
     m_tag = month.replace("-", "")
     b_tag = _safe("".join(c if c.isalnum() else "_" for c in (building_nm or "all")))
     u_tag = _safe(user_id or "admin")

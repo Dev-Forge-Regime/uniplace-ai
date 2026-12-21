@@ -268,10 +268,10 @@ if loaded:
             with TestClient(app) as client:
                 self.assertEqual(client.get("/health").status_code, 200)
                 self.assertTrue(scheduled.wait(3))
-                reindex.assert_called_once_with(force=False)
+                reindex.assert_called_once_with(force=False, reconcile=False)
             workers[0].join(timeout=3)
             self.assertFalse(workers[0].is_alive())
-            reindex.assert_called_once_with(force=False)
+            reindex.assert_called_once_with(force=False, reconcile=False)
 
     def test_payment_drafts_keep_the_original_expiration_when_settings_change(self) -> None:
         initial = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -379,6 +379,48 @@ if loaded:
         self.assertIn("라운지", result["answer"])
         self.assertEqual(result["metadata"]["count"], 2)
 
+    def test_reviews_use_only_public_fields_and_keep_the_order_from_spring(self) -> None:
+        with patch("app.services.orchestrator.intent_router.generate_answer", side_effect=AssertionError):
+            response = self.client.post("/api/v1/ai/reviews/info", json={
+                "sortBy": "like_count", "sortOrder": "asc",
+                "items": [
+                    {"buildingNm": "한빛관", "roomNo": 305, "rating": "4", "reviewTitle": "조용함",
+                     "readCount": 3, "likeCount": 0, "realUserId": "hidden-author"},
+                    {"building_nm": "별관", "room_no": 207, "rating": 5, "title": "햇빛",
+                     "like_count": 12, "user_id": "private-reader"},
+                ],
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["metadata"]["count"], 2)
+        answer = result["answer"]
+        self.assertIn("좋아요 낮은 순", answer)
+        self.assertIn("한빛관 305호", answer)
+        self.assertIn("별관 207호", answer)
+        self.assertIn("조회수: 3 | 좋아요: 0", answer)
+        self.assertIn("좋아요: 12", answer)
+        self.assertLess(answer.index("조용함"), answer.index("햇빛"))
+        self.assertNotIn("hidden-author", response.text)
+        self.assertNotIn("private-reader", response.text)
+
+    def test_reviews_bound_the_output_and_handle_partial_legacy_rows(self) -> None:
+        path = "/api/v1/ai/reviews/info"
+        for missing in (None, [], {}, "bad", [None, 7, {"user_id": "hidden-author"}]):
+            response = self.client.post(path, json={"slots": {"items": missing}})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["metadata"]["count"], 0)
+        row = {"title": "제목만 있는 후기", "rating": "bad", "building_nm": None, "room_no": None,
+               "like_count": None, "read_count": {"user_id": "hidden-author"}}
+        response = self.client.post(path, json={"slots": {"items": [row] * 25, "sort_by": ["hidden-author"]}})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["metadata"]["count"], 20)
+        self.assertIn("제목만 있는 후기", response.text)
+        self.assertNotIn("None", response.text)
+        self.assertNotIn("hidden-author", response.text)
+        for rating in (-1, 0, 6, 500):
+            result = self.client.post(path, json={"items": [{"title": "후기", "rating": rating}]}).json()
+            self.assertNotIn("★", result["answer"])
+
     def test_healthy_roomservice_stock_has_no_order_draft(self) -> None:
         response = self.client.post("/api/v1/ai/operations/roomservice-stock-monitoring", json={
             "userId": "u1", "slots": {"items": [{"prod_nm": "Detergent", "prod_stock": 12}]},
@@ -431,6 +473,7 @@ if loaded:
         headers = {"X-Internal-Token": "synthetic-alert-token"}
         with (
             patch.object(settings, "ai_internal_token", headers["X-Internal-Token"]),
+            patch.object(settings, "stock_alert_state_dir", ""),
             patch.object(stock, "_last_alert", None),
             patch.object(stock, "datetime") as clock,
             patch.object(stock, "execute_tool", side_effect=[{"success": False}, {"success": True, "data": rows}]) as tool,
@@ -453,12 +496,39 @@ if loaded:
             clock.now.side_effect = midnight.astimezone
             self.assertEqual(self.client.get(path, headers=headers).json(), {"alert": None})
 
+    def test_policy_restore_pauses_startup_and_requires_an_explicit_admin_reconcile(self) -> None:
+        from app.main import _run_startup_warmup_tasks
+
+        headers = {"X-AI-Admin-Key": "fixture-restore-key"}
+        paused = {"status": "skipped", "reason": "restore_mode"}
+        with (
+            patch.multiple(settings, rag_restore_mode=True, rag_auto_reindex_enabled=False, milvus_uri="",
+                           ai_admin_api_key=headers["X-AI-Admin-Key"]),
+            patch("app.main.alias_refresh"),
+            patch("app.main.start_refresh_daemon"),
+            patch("app.services.rag.reindex_daemon.reindex_rag", return_value={"status": "ok"}) as run,
+        ):
+            _run_startup_warmup_tasks(Event())
+            status = self.client.get("/api/v1/ai/admin/rag/status", headers=headers)
+            self.assertIs(status.json()["restore_mode"], True)
+            for path in ("/api/v1/ai/admin/rag/reindex-if-changed", "/api/v1/ai/rag/reindex"):
+                self.assertEqual(self.client.post(path, headers=headers).json(), paused)
+                self.assertEqual(self.client.post(path + "?force=true", headers=headers).json(), paused)
+                self.assertEqual(self.client.post(path + "?reconcile=true").status_code, 401)
+                run.assert_not_called()
+                response = self.client.post(path + "?reconcile=true", headers=headers)
+                self.assertEqual(response.json(), {"status": "ok"})
+                run.assert_called_once_with(force=False, reconcile=True)
+                run.reset_mock()
+
     def test_rag_admin_endpoints(self) -> None:
         endpoints = [
             ("GET", "/api/v1/ai/admin/rag/status"),
             ("GET", "/api/v1/ai/rag/status"),
             ("POST", "/api/v1/ai/admin/rag/reindex-if-changed?force=true"),
             ("POST", "/api/v1/ai/rag/reindex?force=true"),
+            ("POST", "/api/v1/ai/admin/rag/reindex-if-changed?reconcile=true"),
+            ("POST", "/api/v1/ai/rag/reindex?reconcile=true"),
         ]
         key = "synthetic-rag-admin-key"
         with (
@@ -482,9 +552,14 @@ if loaded:
                 self.assertEqual(response.status_code, 200, response.text)
                 expected = {"status": "ok"} if method == "POST" else {"milvus_collection": "fixture"}
                 self.assertEqual(response.json(), expected)
+                if method == "POST":
+                    reindex.assert_called_with(force="force=true" in path, reconcile="reconcile=true" in path)
             self.assertEqual(status.call_count, 2)
-            self.assertEqual(reindex.call_count, 2)
-            reindex.assert_called_with(force=True)
+            self.assertEqual(reindex.call_count, 4)
+            conflict = self.client.post("/api/v1/ai/admin/rag/reindex-if-changed?force=true&reconcile=true",
+                                        headers={"X-AI-Admin-Key": key})
+            self.assertEqual(conflict.status_code, 422)
+            self.assertEqual(reindex.call_count, 4)
 
     def _request(self, method: str, path: str, payload: dict) -> object:
         if method == "post":

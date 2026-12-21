@@ -2,6 +2,7 @@ import json
 import os
 import unittest
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
@@ -9,10 +10,25 @@ from uuid import uuid4
 from app.config.settings import settings
 from app.integrations import milvus_client
 from app.services.rag import index_pipeline
-from app.services.rag.reindex_daemon import run_scheduled_reindex
+from app.services.rag.reindex_daemon import run_scheduled_reindex, trigger_reindex
 
 
 class RagReindexScheduleTest(unittest.TestCase):
+    def test_missing_source_is_not_created_for_its_lock(self):
+        source = Path(self.enterContext(TemporaryDirectory())) / "offline"
+        with patch.multiple(settings, rag_source_dir=str(source), rag_manifest_path=str(source / "index.json"),
+                            milvus_uri="http://fixture.invalid", milvus_collection="test"):
+            self.assertEqual(trigger_reindex()["reason"], "source_dir_missing")
+            self.assertFalse(source.exists())
+
+    def test_file_only_search_requires_no_writable_index_directory(self):
+        source = Path(self.enterContext(TemporaryDirectory()))
+        (source / "notice.txt").write_text("운영 안내", encoding="utf-8")
+        with patch.multiple(settings, rag_source_dir=str(source), rag_manifest_path=str(source / "index.json"),
+                            milvus_uri=""):
+            self.assertEqual(trigger_reindex()["reason"], "milvus_not_configured")
+            self.assertEqual(list(source.iterdir()), [source / "notice.txt"])
+
     def test_scheduler_waits_before_the_first_run_and_stops_on_shutdown(self):
         lifecycle = Mock()
         lifecycle.wait.side_effect = [False, True]
@@ -32,6 +48,20 @@ class RagReindexScheduleTest(unittest.TestCase):
         ):
             run_scheduled_reindex(lifecycle)
         self.assertEqual(lifecycle.mock_calls, [])
+
+    def test_restore_mode_skips_scheduled_runs_without_touching_the_volume(self):
+        source = Path(self.enterContext(TemporaryDirectory()))
+        stop = Mock()
+        stop.wait.side_effect = [False, True]
+        with (
+            patch.multiple(settings, rag_source_dir=str(source), rag_manifest_path=str(source / "index.json"),
+                           milvus_uri="http://fixture.invalid", milvus_collection="test",
+                           rag_restore_mode=True, rag_auto_reindex_enabled=True),
+            patch.object(index_pipeline, "_load_source_documents") as scan,
+        ):
+            run_scheduled_reindex(stop)
+            scan.assert_not_called()
+            self.assertEqual(list(source.iterdir()), [])
 
 
 class RagReindexTest(unittest.TestCase):
@@ -68,6 +98,26 @@ class RagReindexTest(unittest.TestCase):
             collection_name=self.collection, filter="", output_fields=["id", "text", "version", "source"],
             limit=40, consistency_level="Strong",
         )
+
+    @unittest.skipUnless(os.name == "posix", "Shared index locking requires POSIX")
+    def test_unusable_lock_preserves_the_previous_index_until_recovery(self):
+        policy = self.source / "guide.txt"
+        policy.write_text("기존 계약 안내", encoding="utf-8")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        previous = self.manifest.read_bytes()
+        old_rows = self.rows()
+        lock = Path(f"{self.manifest}.lock")
+        self.assertTrue(lock.is_file())
+        lock.unlink()
+        lock.symlink_to(policy)
+        policy.write_text("개정된 계약 안내", encoding="utf-8")
+        self.assertEqual(trigger_reindex(force=True), {"status": "error", "reason": "reindex_lock_unavailable"})
+        self.assertEqual(self.manifest.read_bytes(), previous)
+        self.assertEqual(self.rows(), old_rows)
+        self.assertEqual(self.embed.call_count, 1)
+        lock.unlink()
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        self.assertEqual([row["text"] for row in self.rows()], ["개정된 계약 안내"])
 
     def test_replaces_legacy_rows_and_prunes_revised_and_retired_chunks(self):
         self.client.create_collection(
@@ -129,6 +179,100 @@ class RagReindexTest(unittest.TestCase):
         self.assertEqual(index_pipeline.reindex_rag()["indexed"], 0)
         self.embed.assert_not_called()
         self.assertEqual(self.rows(), [])
+
+    def test_reconcile_restored_sources_with_an_out_of_step_collection_of_the_same_size(self):
+        (self.source / "keep.txt").write_text("공통 규정", encoding="utf-8")
+        (self.source / "change.txt").write_text("백업 당시 규정", encoding="utf-8")
+        (self.source / "retained.txt").write_text("복원할 규정", encoding="utf-8")
+        first = trigger_reindex()
+        self.assertEqual(first["status"], "ok", first)
+        snapshot = copytree(self.source, self.source.with_name("snapshot"))
+        (self.source / "change.txt").write_text("백업 이후 개정", encoding="utf-8")
+        (self.source / "retained.txt").rename(self.source / "added.txt")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        self.client.upsert(collection_name=self.collection, data=[
+            {"id": 23, "vector": [1., 0., 0.], "text": "다른 서비스의 자료"},
+        ])
+
+        # Restore sources and their matching manifest while Milvus still has the later rows.
+        with patch.multiple(settings, rag_source_dir=str(snapshot),
+                            rag_manifest_path=str(snapshot / self.manifest.name), rag_reindex_strategy="rebuild"):
+            self.assertEqual(trigger_reindex()["reason"], "no_changes")
+            original = {row["id"]: row["text"] for row in self.rows()}
+            self.assertIn("백업 이후 개정", original.values())
+            self.embed.return_value = []
+            self.assertEqual(trigger_reindex(reconcile=True)["reason"], "embedding_failed")
+            self.assertEqual({row["id"]: row["text"] for row in self.rows()}, original)
+
+            self.embed.reset_mock()
+            self.embed.return_value = [1., 0., 0.]
+            restored = trigger_reindex(reconcile=True)
+            self.assertEqual(restored["status"], "ok", restored)
+            self.assertEqual(restored["fingerprint"], first["fingerprint"])
+            self.assertEqual((restored["reused"], restored["upserted"], restored["removed"]), (1, 2, 1))
+            self.assertEqual(self.embed.call_count, 2)
+            self.assertCountEqual([row["text"] for row in self.rows()],
+                                  ["공통 규정", "백업 당시 규정", "복원할 규정", "다른 서비스의 자료"])
+            self.embed.reset_mock()
+            verified = trigger_reindex(reconcile=True)
+            self.assertEqual((verified["reused"], verified["upserted"], verified["removed"]), (3, 0, 0))
+            self.embed.assert_not_called()
+
+    def test_reconcile_does_not_clear_an_index_when_the_restored_volume_is_empty(self):
+        policy = self.source / "guide.txt"
+        policy.write_text("기존 정책", encoding="utf-8")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        manifest = self.manifest.read_bytes()
+        policy.unlink()
+        self.assertEqual(trigger_reindex(reconcile=True)["reason"], "empty_restore_source")
+        self.assertEqual(self.manifest.read_bytes(), manifest)
+        self.assertEqual([row["text"] for row in self.rows()], ["기존 정책"])
+
+    def test_restore_mode_protects_empty_and_partial_sources_until_explicit_reconciliation(self):
+        first, second = self.source / "a.txt", self.source / "b.txt"
+        first.write_text("기존 계약", encoding="utf-8")
+        second.write_text("기존 시설", encoding="utf-8")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        published = self.manifest.read_bytes()
+        self.embed.reset_mock()
+        first.unlink()
+        second.unlink()
+        paused = {"status": "skipped", "reason": "restore_mode"}
+        with patch.multiple(settings, rag_restore_mode=True, rag_reindex_strategy="rebuild"):
+            self.assertEqual(trigger_reindex(), paused)
+            self.assertEqual(trigger_reindex(reconcile=True)["reason"], "empty_restore_source")
+            first.write_text("복원한 계약", encoding="utf-8")
+            self.assertEqual(trigger_reindex(), paused)
+            self.assertEqual(trigger_reindex(force=True), paused)
+            self.assertEqual(index_pipeline.reindex_rag(force=True), paused)
+            self.embed.assert_not_called()
+            self.assertEqual(self.manifest.read_bytes(), published)
+            self.assertCountEqual([row["text"] for row in self.rows()], ["기존 계약", "기존 시설"])
+
+            second.write_text("복원한 시설", encoding="utf-8")
+            result = trigger_reindex(reconcile=True)
+            self.assertEqual(result["status"], "ok", result)
+            self.assertCountEqual([row["text"] for row in self.rows()], ["복원한 계약", "복원한 시설"])
+            self.assertEqual(trigger_reindex(), paused)
+
+        second.unlink()
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        self.assertEqual([row["text"] for row in self.rows()], ["복원한 계약"])
+
+    def test_existing_foreign_id_blocks_incremental_writes_before_embedding(self):
+        (self.source / "policy.txt").write_text("정책", encoding="utf-8")
+        self.assertEqual(trigger_reindex()["status"], "ok")
+        key = self.rows()[0]["id"]
+        self.client.upsert(collection_name=self.collection, data=[
+            {"id": key, "vector": [1., 0., 0.], "text": "외부 자료", "index_owner": "other"},
+        ])
+        (self.source / "extra.txt").write_text("추가 정책", encoding="utf-8")
+        self.embed.reset_mock()
+        for reconcile in (True, False):
+            result = trigger_reindex(reconcile=reconcile)
+            self.assertEqual(result["reason"], "policy_id_conflict", result)
+            self.assertEqual([row["text"] for row in self.rows()], ["외부 자료"])
+        self.embed.assert_not_called()
 
     def test_model_change_and_force_reembed_unchanged_source(self):
         (self.source / "계약.txt").write_text("계약 이용 안내", encoding="utf-8")

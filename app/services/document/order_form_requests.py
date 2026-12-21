@@ -14,6 +14,7 @@ import fcntl
 from app.config.settings import resolve_runtime_path, settings
 from app.schemas.ai_request import AiRequest
 from app.services.actions.event_sink import publish_action_event
+from app.services.actions.order_form_delivery import send_order_form_notification
 from app.services.document.order_form_generator import (
     OrderFormRequestInvalid,
     create_order_form_from_suggestion,
@@ -85,10 +86,23 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
             raise
         if not metadata.get("file_name"):
             return answer, metadata
-        metadata.update({"request_id": request_id, "event_status": {"status": "unconfirmed"}})
+        confirmable_delivery = settings.payment_order_notification_via_spring
+        initial_event = {"status": "pending", "retryable": True} if confirmable_delivery else {"status": "unconfirmed"}
+        metadata.update({"request_id": request_id, "event_status": initial_event})
         receipt.update({"answer": answer, "metadata": metadata})
-        # The completed receipt reserves event delivery for this caller and makes the file available.
+        if confirmable_delivery:
+            receipt["notification_delivery"] = "spring"
+        # Publish only after the workbook and completed receipt can be recovered.
         _save_receipt(paths.receipt, receipt)
+
+    if confirmable_delivery:
+        try:
+            status = retry_order_form_notification(req.user_id, request_id)
+        except OSError:
+            # The workbook is committed even if the notification lock is unavailable.
+            logger.warning("Could not start the order notification attempt")
+            return answer, metadata
+        return answer, status.get("metadata", metadata)
 
     # The webhook may be slow. Retries can return the committed receipt while it is in flight.
     event_status = publish_action_event(
@@ -101,6 +115,52 @@ def generate_order_form(req: AiRequest) -> tuple[str, dict]:
         logger.warning("Could not save the order form event status")
         return answer, metadata
     return answer, updated_metadata
+
+
+def retry_order_form_notification(owner: str, request_id: str) -> dict:
+    paths = _paths_for(owner, request_id)
+    status = get_order_form_status(owner, request_id)
+    if not _can_retry_notification(status):
+        return status
+
+    lock_path = paths.lock.with_suffix(".notification.lock")
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return get_order_form_status(owner, request_id)
+
+        status = get_order_form_status(owner, request_id)
+        if not _can_retry_notification(status):
+            return status
+        receipt = _read_receipt(paths.receipt)
+        if receipt is None or receipt.get("notification_delivery") != "spring":
+            return status
+        metadata = status["metadata"]
+        unconfirmed = {**metadata, "event_status": {"status": "unconfirmed", "retryable": True}}
+        try:
+            if unconfirmed != metadata:
+                _save_receipt(paths.receipt, {**receipt, "metadata": unconfirmed})
+        except OSError:
+            logger.warning("Could not record the order notification attempt")
+            return status
+
+        if not send_order_form_notification(paths.action_id, request_id, owner):
+            return {**status, "metadata": unconfirmed}
+        sent = {**metadata, "event_status": {"status": "sent", "retryable": False}}
+        try:
+            _save_receipt(paths.receipt, {**receipt, "metadata": sent})
+        except OSError:
+            logger.warning("Could not save the order notification receipt")
+            return {**status, "metadata": unconfirmed}
+        return {**status, "metadata": sent}
+
+
+def _can_retry_notification(status: dict) -> bool:
+    if status.get("status") != "ready":
+        return False
+    event = status["metadata"].get("event_status")
+    return isinstance(event, dict) and event.get("retryable") is True and event.get("status") in ("pending", "unconfirmed")
 
 
 def _validate_approval(req: AiRequest) -> None:
