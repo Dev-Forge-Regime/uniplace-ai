@@ -36,6 +36,9 @@ from app.services.rag.policy_search import (
     answer_policy_tool, empty_policy_message, policy_answer, policy_metadata, policy_tool_context,
     policy_tool_query, retrieve_policy,
 )
+from app.services.orchestrator.room_service_recommendations import (
+    is_roomservice_recommend as _is_roomservice_recommend, recommendation_response,
+)
 from app.services.orchestrator.alias_registry import (
     get_space_keywords,
     get_spaces,
@@ -477,12 +480,12 @@ __BUTTONS__[{{"label":"1:1 문의로 퇴실 신청","url":"/support/qna/write","
   룸서비스 주문은 아래 버튼에서 직접 하실 수 있어요. 앱에서 원하시는 상품을 선택해 주세요! 🛒
   __BUTTONS__[{{"label":"룸서비스 주문하기","url":"/me?tab=roomservice","icon":"🛒"}}]
 - "구매가능 품목/룸서비스 상품/건물 상품" → query_database:
-  SELECT b.building_nm, p.prod_nm, pbs.stock FROM product_building_stock pbs JOIN building b ON pbs.building_id=b.building_id JOIN product p ON pbs.prod_id=p.prod_id WHERE b.delete_yn='N' ORDER BY b.building_nm, p.prod_nm LIMIT 50
-  건물명이 언급된 경우 WHERE b.building_nm LIKE '%건물명%' 추가
-  → 결과를 건물별로 묶어서 출력. 재고 0이면 "⚠️품절" 표시.
+  SELECT b.building_nm, p.prod_nm, p.prod_price, pbs.stock FROM product_building_stock pbs JOIN building b ON pbs.building_id=b.building_id JOIN product p ON pbs.prod_id=p.prod_id WHERE b.delete_yn='N' AND p.prod_st='on_sale' AND pbs.stock>0 AND p.prod_price BETWEEN 1 AND 2147483647 ORDER BY b.building_nm, p.prod_nm LIMIT 50
+  건물명이 언급된 경우 AND b.building_nm LIKE '%건물명%' 추가
+  → 결과를 건물별로 묶어서 출력. 실제 주문은 해당 건물의 현재 계약이 있어야 가능.
 - "특정 상품 재고/[상품명] 재고 몇개/[상품명] 남았어" → 반드시 query_database 실행:
   SQL(변경금지 골격):
-  SELECT b.building_nm, p.prod_nm, pbs.stock
+  SELECT b.building_nm, p.prod_nm, p.prod_st, pbs.stock
   FROM product_building_stock pbs
   JOIN building b ON pbs.building_id=b.building_id
   JOIN product p ON pbs.prod_id=p.prod_id
@@ -491,7 +494,7 @@ __BUTTONS__[{{"label":"1:1 문의로 퇴실 신청","url":"/support/qna/write","
   ★ 상품명 LIKE 키워드는 하단 [동적 데이터 목록]의 룸서비스 상품 목록 참고.
     한글↔영문 OR 확장은 백엔드가 자동 처리. LLM은 한글명으로 LIKE 작성하면 됨.
   ★ 결과 0건 → "해당 상품의 재고 정보가 없습니다." (임의 재고 생성 절대 금지)
-  ★ stock=0 → "⚠️ 품절" 표시
+  ★ stock<=0 또는 prod_st='sold_out' → "⚠️ 품절" 표시
   출력 형식: "[건물명] — [상품명] [stock]개" (건물별로 묶어서)
 - "내 결제내역/구매내역/결제 조회" → query_my_data 반드시 호출:
   SQL(변경금지): SELECT p.payment_id, sg.service_goods_nm, p.total_price, p.payment_st, p.paid_at FROM payment p JOIN service_goods sg ON p.service_goods_id=sg.service_goods_id WHERE p.user_id='{{user_id}}' ORDER BY p.paid_at DESC LIMIT 10
@@ -500,11 +503,7 @@ __BUTTONS__[{{"label":"1:1 문의로 퇴실 신청","url":"/support/qna/write","
     __BUTTONS__[{{"label":"룸서비스 바로가기","url":"/me?tab=roomservice","icon":"🛒"}}]
   ★ 결과 1건 이상 → 목록 안내 후 반드시:
     __BUTTONS__[{{"label":"결제 내역 보기","url":"/me?tab=roomservice","icon":"💳"}}]
-- "룸서비스 추천/살거 추천/물품 추천" → query_my_data 1회만 실행:
-    SQL(변경금지): SELECT p.prod_nm, SUM(oi.order_quantity) as cnt FROM order_items oi JOIN product p ON oi.prod_id=p.prod_id JOIN orders o ON oi.order_id=o.order_id WHERE o.user_id='{{user_id}}' AND o.order_st='paid' GROUP BY p.prod_id, p.prod_nm ORDER BY cnt DESC LIMIT 10
-  ★ 결과 있음 → 품목명(prod_nm)과 구매 횟수(cnt) 목록을 출력 후:
-    __BUTTONS__[{{"label":"룸서비스 바로가기","url":"/me?tab=roomservice","icon":"🛒"}}]
-  ★ 결과 0건 → tool 결과만 반환하고 답변 생성 금지. 시스템이 자동 처리함.
+- 룸서비스 추천을 위해 구매 이력이나 전체 판매량을 SQL로 조회하지 마세요.
 
 [페이지]
 방목록:/rooms 방상세:/rooms/{{roomId}} 건물목록:/buildings 건물상세:/buildings/{{buildingId}}
@@ -949,104 +948,6 @@ def _force_space_query(user_id: str, prompt: str) -> "AiResponse":
     )
 
 
-def _force_popular_goods_query(user_id: str) -> "AiResponse":
-    """
-    룸서비스 추천: Python이 직접 실행.
-    Step1 - 내 구매 이력(집계)
-    Step2 - admin SQL로 전체 인기 품목 (user_id 조건 없이)
-    """
-
-    # Step1: 내 구매 이력 집계
-    my_result = execute_tool("query_my_data", {
-        "sql": f"SELECT p.prod_nm, SUM(oi.order_quantity) as cnt FROM order_items oi JOIN product p ON oi.prod_id=p.prod_id JOIN orders o ON oi.order_id=o.order_id WHERE o.user_id='{user_id}' AND o.order_st='paid' GROUP BY p.prod_id, p.prod_nm ORDER BY cnt DESC LIMIT 10",
-        "description": "내 구매 이력 집계"
-    }, user_id)
-    my_data = (my_result or {}).get("data") or []
-
-    # Step2: 전체 인기 품목 (query_database — user_id 조건 없이 전체 집계)
-    # userId를 넘겨서 로그인된 사용자 요청임을 보장 (외부 비로그인 호출 차단)
-    pop_result = execute_tool("query_database", {
-        "sql": "SELECT p.prod_nm, SUM(oi.order_quantity) as total_qty FROM order_items oi JOIN product p ON oi.prod_id=p.prod_id JOIN orders o ON oi.order_id=o.order_id WHERE o.order_st='paid' GROUP BY p.prod_id, p.prod_nm ORDER BY total_qty DESC LIMIT 10",
-        "description": "전체 인기 룸서비스 품목 집계"
-    }, user_id)
-    pop_data = (pop_result or {}).get("data") or []
-
-    logger.info("[_force_popular_goods_query] my_data=%d popular=%d", len(my_data), len(pop_data))
-
-    if not my_data and not pop_data:
-        return AiResponse(
-            answer="아직 판매 데이터가 없습니다. 품목 목록은 아래에서 확인하세요.",
-            confidence=0.95,
-            metadata={"action_buttons": [{"label": "🛒 룸서비스 바로가기", "url": "/me?tab=roomservice", "icon": "🛒"}]},
-        )
-
-    lines = []
-
-    # 내 구매 이력이 있으면 먼저 표시
-    if my_data:
-        lines.append("**🛒 내 구매 이력 기반 추천**")
-        for item in my_data[:5]:
-            nm = item.get("prod_nm", "") or item.get("service_goods_nm", "")
-            cnt = item.get("cnt", "") or item.get("total_qty", "")
-            if nm:
-                lines.append(f"- {nm} (내가 {cnt}회 구매)")
-
-    # 전체 인기 품목은 항상 표시 (내 이력과 중복 제거)
-    if pop_data:
-        my_names = {(item.get("prod_nm", "") or item.get("service_goods_nm", "")).strip() for item in my_data}
-        pop_filtered = [
-            item for item in pop_data
-            if (item.get("prod_nm", "") or item.get("service_goods_nm", "")).strip() not in my_names
-        ]
-        if pop_filtered:
-            lines.append("\n**🔥 전체 인기 품목**")
-            for item in pop_filtered[:5]:
-                nm = item.get("prod_nm", "") or item.get("service_goods_nm", "")
-                tc = item.get("total_qty", "") or item.get("total_cnt", "")
-                if nm:
-                    lines.append(f"- {nm} (전체 {tc}건 판매)")
-        elif not my_data:
-            # 중복 제거 후 아무것도 없으면 원본 그대로 표시
-            lines.append("**🔥 전체 인기 품목**")
-            for item in pop_data[:5]:
-                nm = item.get("prod_nm", "") or item.get("service_goods_nm", "")
-                tc = item.get("total_qty", "") or item.get("total_cnt", "")
-                if nm:
-                    lines.append(f"- {nm} (전체 {tc}건 판매)")
-
-    if not lines:
-        lines.append("현재 추천 데이터가 없습니다. 아래에서 전체 품목을 확인해 보세요.")
-
-    answer = "\n".join(lines)
-    return AiResponse(
-        answer=answer,
-        confidence=0.95,
-        metadata={"action_buttons": [{"label": "🛒 룸서비스 바로가기", "url": "/me?tab=roomservice", "icon": "🛒"}]},
-    )
-
-import re as _re_rs
-
-def _is_roomservice_recommend(prompt: str) -> bool:
-    """
-    룸서비스 추천 의도 감지 — 띄어쓰기 유무와 관계없이 매칭.
-    예: "룸서비스 품목추천해줘", "품목추천", "살거추천", "물품추천", "뭐살까"
-    """
-    p = prompt.replace(" ", "")  # 공백 제거 후 비교
-    patterns = [
-        "룸서비스추천", "룸서비스품목추천", "룸서비스살거추천",
-        "살거추천", "물품추천", "품목추천",
-        "룸서비스살", "뭐살까", "뭐살지", "뭐가좋", "뭐좋",
-        # 추가: "룸서비스 물품 추천", "뭐 사면 좋을까" 등 변형
-        "룸서비스물품", "룸서비스뭐살", "어떤걸살", "어떤거살",
-        "사면좋을", "살만한", "살게뭐", "추천품목", "추천물품",
-    ]
-    if any(kw in p for kw in patterns):
-        return True
-    # "물품"+"추천" / "품목"+"추천" 이 둘 다 있으면 중간에 다른 단어가 끼어도 매칭
-    _two_word = [("물품", "추천"), ("품목", "추천"), ("살거", "추천"), ("룸서비스", "추천")]
-    return any(a in p and b in p for a, b in _two_word)
-
-
 def _is_community_list_query(prompt: str) -> bool:
     keywords = ["게시글", "글 보여", "목록", "리스트", "찾아줘", "검색"]
     return any(k in prompt for k in keywords)
@@ -1197,6 +1098,11 @@ def _is_roomservice_order(prompt: str) -> bool:
 
 
 def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -> AiResponse:
+    if _is_roomservice_recommend(prompt):
+        if not user_id or user_id.casefold() == "guest" or user_id.casefold().startswith("guest_"):
+            return recommendation_response({"error": "AUTH_REQUIRED"})
+        return recommendation_response(execute_tool("recommend_room_service", {}, user_id))
+
     # ── 룸서비스 주문 명령 선제 감지 (LLM 호출 전) ────────────────────────────
     # 입주민 계정 여부와 관계없이 "주문 명령"으로 판단되면 바로 페이지 이동 버튼 제공.
     # AI가 "준비해 드리겠습니다" 같은 오해 응답을 생성하는 것을 방지.
@@ -1478,12 +1384,6 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
 
     # LLM이 tool 없이 직접 답변 (finish_reason="stop")
     if choice.finish_reason == "stop":
-        # 투어/사전방문 관련 키워드가 있으면 룸서비스 추천으로 처리하지 않음
-        _tour_guard_keywords = ["투어", "사전방문", "방문 예약", "견학", "방 보러", "방 투어", "만료 전 방", "계약만료 전", "재계약", "갱신할 방", "이사할 방", "계약 끝나"]
-        _is_tour_context = any(kw in prompt for kw in _tour_guard_keywords)
-        if user_id and _is_roomservice_recommend(prompt) and not _is_tour_context:
-            logger.warning("[ToolOrchestrator] stop + 룸서비스 추천 → _force_popular_goods_query")
-            return _force_popular_goods_query(user_id)
         _space_keywords = get_space_keywords()
         if user_id and any(kw in prompt for kw in _space_keywords):
             logger.warning("[ToolOrchestrator] stop + 공용공간 키워드 → _force_space_query")
@@ -1525,12 +1425,6 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
                 choice.finish_reason, len(tool_calls))
 
     if not tool_calls:
-        # 투어/사전방문 관련 키워드가 있으면 룸서비스 추천으로 처리하지 않음
-        _tour_guard_keywords = ["투어", "사전방문", "방문 예약", "견학", "방 보러", "방 투어", "만료 전 방", "계약만료 전", "재계약", "갱신할 방", "이사할 방", "계약 끝나"]
-        _is_tour_context = any(kw in prompt for kw in _tour_guard_keywords)
-        if user_id and _is_roomservice_recommend(prompt) and not _is_tour_context:
-            logger.warning("[ToolOrchestrator] tool_calls 없음 + 룸서비스 추천 → _force_popular_goods_query")
-            return _force_popular_goods_query(user_id)
         _space_keywords = get_space_keywords()
         if user_id and any(kw in prompt for kw in _space_keywords):
             logger.warning("[ToolOrchestrator] tool_calls 비어있음 + 공용공간 키워드 → 강제 DB 조회")
@@ -1621,13 +1515,6 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         else:
             logger.info("[ToolOrchestrator] Step2 OK tool=%s rows=%d",
                         logged_tool, len(result.get("data") or []))
-            if tool_name == "query_my_data":
-                # 룸서비스 추천 요청 → 이력 있든 없든 Python이 직접 처리 (LLM 요약 방지)
-                _rs_sql = str(tool_args.get("sql", "")).lower()
-                _is_rs_sql = ("order_items" in _rs_sql or "product" in _rs_sql or "payment" in _rs_sql or "service_goods" in _rs_sql)
-                if (_is_rs_sql and _is_roomservice_recommend(prompt)):
-                    logger.info("[ToolOrchestrator] 룸서비스 추천 → _force_popular_goods_query 즉시 반환")
-                    return _force_popular_goods_query(user_id)
 
         context_docs = format_tool_result(tool_name, result)
 
@@ -1746,18 +1633,6 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
     # ── Step 3: 최종 답변 생성 (같은 모델 사용, 429 시 다시 fallback) ─────────
     logger.info("[ToolOrchestrator] Step3 context_lines=%d model=%s", len(all_context), used_model)
 
-    # 룸서비스 추천이고 인기 품목 데이터가 주입됐으면 추가 지시 메시지 삽입
-    _has_popular = any("[전체 인기 품목 데이터" in c for c in all_context)
-    if _is_roomservice_recommend(prompt) and all_context:
-        tool_result_msgs.append({
-            "role": "user",
-            "content": (
-                "위 조회 결과를 바탕으로 추천 품목을 반드시 목록(- 품목명) 형식으로 나열해주세요. "
-                "'추천해드리겠습니다' 같은 말로만 끝내지 말고 실제 품목명을 출력하세요. "
-                "답변 마지막에 __BUTTONS__[{\"label\":\"🛒 룸서비스 바로가기\",\"url\":\"/me?tab=roomservice\",\"icon\":\"🛒\"}] 를 반드시 포함하세요."
-            )
-        })
-
     final_messages = messages + [
         {
             "role":    "assistant",
@@ -1793,21 +1668,10 @@ def _run(prompt: str, history: list[dict], user_id: str | None, provider: str) -
         fallback_messages = _build_messages(prompt, history, user_id, _today_prompt)
         # tool 결과를 컨텍스트로 직접 주입해서 일반 답변 요청
         context_text = "\n".join(all_context[:10]) if all_context else "조회 결과 없음"
-        # 룸서비스 추천 여부 판단
-        _is_rs_rec = _is_roomservice_recommend(prompt)
-        _extra_inst = ""
-        if _is_rs_rec:
-            _extra_inst = (
-                "★ 위 [전체 인기 품목 데이터] 또는 구매 이력 데이터를 바탕으로 "
-                "추천 품목을 반드시 목록으로 나열하세요. "
-                "목록 없이 '추천해드리겠습니다' 같은 말로 끝내지 마세요. "
-                "답변 마지막에 반드시 __BUTTONS__[{\"label\":\"🛒 룸서비스 바로가기\",\"url\":\"/me?tab=roomservice\",\"icon\":\"🛒\"}] 를 출력하세요."
-            )
         fallback_messages[-1]["content"] = (
             f"{prompt}\n\n[참고 데이터]\n{context_text}\n\n"
             "위 데이터를 바탕으로 사용자에게 자연스러운 한국어로 답변하세요. "
             "JSON이나 코드 블록 없이 순수 텍스트로만 답변하세요. "
-            + _extra_inst
         )
         resp_fb, _ = _call_with_fallback(
             endpoint, provider, used_model3,

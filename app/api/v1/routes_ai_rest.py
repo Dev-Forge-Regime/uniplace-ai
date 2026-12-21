@@ -14,17 +14,22 @@ from pathlib import Path
 import tempfile
 from urllib.parse import quote
 
+from anyio import create_task_group
+from anyio.lowlevel import checkpoint
 from fastapi import APIRouter, Body, Depends, File, Form, UploadFile, HTTPException, Header, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from app.config.settings import resolve_runtime_path, settings
 from app.core.request_trace import time_model_call
 from app.api.v1.contract import CONTRACT_VERSION, INTENT_CONTRACT
 from app.api.v1.executor import ERROR_RESPONSES, error_response, execute_ai_request, parse_ai_request
+from app.api.v1.speech import SpeechRoute
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
+from app.services.building_status import BuildingStatusCounts
 from app.services.document.order_form_retention import OrderFormRetentionUnavailable, order_form_retention_state
 from app.services.orchestrator.admin_tool_orchestrator import run_admin_tool_orchestrator
 from app.services.orchestrator.tool_orchestrator import run_tool_orchestrator
@@ -32,6 +37,7 @@ from app.services.rag.index_pipeline import get_rag_status
 from app.services.rag.policy_access import allowed_policy_audiences
 from app.services.rag.policy_document import read_policy_file
 from app.services.rag.reindex_daemon import trigger_reindex
+from app.voice import SpeechEngineUnavailable
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
@@ -258,6 +264,35 @@ def payment_summary(
         return parsed
     return execute_ai_request(parsed, use_intent_router=True)
 
+
+@router.post("/payments/monthly-statements", response_model=AiResponse,
+             responses={**ERROR_RESPONSES, **_DOCUMENT_AUTH_RESPONSES})
+def monthly_payment_statement(
+    response: Response, payload: Dict[str, Any] = Body(...), x_internal_token: str | None = Header(default=None),
+    x_document_owner: str | None = Header(default=None),
+) -> AiResponse:
+    _require_internal_token(x_internal_token, "Internal document service is unavailable")
+    owner = _decode_document_owner(x_document_owner)
+    if payload.get("userId") != owner:
+        raise HTTPException(403, "Document owner does not match the request")
+
+    from app.services.document.monthly_payment_statement import MonthlyStatement, export_statement
+
+    try:
+        statement = MonthlyStatement.model_validate(payload.get("slots"))
+    except ValidationError:
+        raise HTTPException(422, "Invalid monthly payment statement") from None
+    try:
+        download_url = export_statement(statement, owner)
+    except Exception as exc:
+        logger.warning("Monthly payment statement export failed type=%s", type(exc).__name__)
+        raise HTTPException(503, "Monthly payment statement unavailable") from None
+    response.headers["Cache-Control"] = "no-store"
+    return AiResponse(answer="월별 결제 내역이 준비되었습니다.", metadata={
+        "month": statement.month, "payment_count": len(statement.payments), "download_url": download_url,
+    })
+
+
 @router.post("/payments/status-summaries", response_model=AiResponse, responses=ERROR_RESPONSES)
 def payment_status(payload: Dict[str, Any] = Body(...)) -> AiResponse | JSONResponse:
     return _run(payload, structured_intent="PAYMENT_STATUS_SUMMARY")
@@ -321,6 +356,28 @@ def _require_internal_token(provided: str | None, unavailable: str) -> None:
         raise HTTPException(401, "Unauthorized internal caller")
 
 
+@router.post("/buildings/status-summary", response_model=dict[str, str], responses={
+    401: {"description": "Internal authentication required"},
+    413: {"description": "Request body exceeds 4096 bytes"},
+    422: {"description": "Invalid building status counts"},
+    503: {"description": "Building summaries unavailable"},
+}, openapi_extra={"requestBody": {"required": True, "content": {
+    "application/json": {"schema": BuildingStatusCounts.model_json_schema()},
+}}})
+async def building_status_summary(request: Request, x_internal_token: str | None = Header(default=None)):
+    _require_internal_token(x_internal_token, "Building summaries unavailable")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4096:
+            raise HTTPException(413, "Building summary exceeds the allowed size")
+        body.extend(chunk)
+    try:
+        counts = BuildingStatusCounts.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(422, "Invalid building status counts") from None
+    return JSONResponse({"answer": counts.summary()}, headers={"Cache-Control": "no-store"})
+
+
 def _decode_document_owner(encoded_owner: str | None, headers: dict[str, str] | None = None) -> str:
     try:
         owner = b64decode(encoded_owner or "", altchars=b"-_", validate=True).decode("utf-8")
@@ -347,13 +404,30 @@ def payment_order_form_status(
     request_id: str, x_internal_token: str | None = Header(default=None),
     x_order_owner: str | None = Header(default=None),
 ) -> JSONResponse:
-    from app.services.document.order_form_requests import OrderFormFileUnavailable, OrderFormRequestInvalid, get_order_form_status
+    return _order_form_request_state(request_id, x_internal_token, x_order_owner, retry=False)
 
-    _require_internal_token(x_internal_token, "Internal document access is unavailable")
+
+@router.post("/payments/order-forms/requests/{request_id}/notification/retry")
+def retry_payment_order_form_notification(
+    request_id: str, x_internal_token: str | None = Header(default=None),
+    x_order_owner: str | None = Header(default=None),
+) -> JSONResponse:
+    return _order_form_request_state(request_id, x_internal_token, x_order_owner, retry=True)
+
+
+def _order_form_request_state(
+    request_id: str, internal_token: str | None, encoded_owner: str | None, *, retry: bool,
+) -> JSONResponse:
+    from app.services.document.order_form_requests import (
+        OrderFormFileUnavailable, OrderFormRequestInvalid, get_order_form_status, retry_order_form_notification,
+    )
+
+    _require_internal_token(internal_token, "Internal document access is unavailable")
     headers = {"Cache-Control": "no-store"}
-    owner = _decode_document_owner(x_order_owner, headers)
+    owner = _decode_document_owner(encoded_owner, headers)
+    state = retry_order_form_notification if retry else get_order_form_status
     try:
-        status = get_order_form_status(owner, request_id)
+        status = state(owner, request_id)
     except OrderFormRequestInvalid as exc:
         raise HTTPException(400, str(exc), headers=headers) from exc
     except (OrderFormFileUnavailable, OrderFormRetentionUnavailable, OSError):
@@ -438,20 +512,27 @@ def download_payment_order_form(
     )
 
 # ── admin stock alerts ───────────────────────────────────────────────────────
-@router.get("/admin/stock-alerts")
-def get_stock_alerts(adminId: str = "", x_internal_token: str | None = Header(default=None)) -> dict:
+@router.get("/admin/stock-alerts", responses={
+    401: {"description": "Internal authentication required"},
+    503: {"description": "Stock alerts unavailable"},
+})
+def get_stock_alerts(response: Response, adminId: str = "", x_internal_token: str | None = Header(default=None)) -> dict:
     """
     챗봇 open 시 호출 — 오늘 재고 부족 알림 반환.
     부족 상품 없으면 {"alert": null} 반환.
     """
-    _require_internal_token(x_internal_token, "Internal stock alerts are unavailable")
+    response.headers["Cache-Control"] = "no-store"
     try:
+        _require_internal_token(x_internal_token, "Internal stock alerts are unavailable")
         from app.services.monitor.stock_alert_service import get_pending_alert
         message = get_pending_alert(adminId)
         return {"alert": message}
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+        raise
     except Exception as exc:
         logger.warning("[stock-alerts] Failed type=%s", type(exc).__name__)
-        return {"alert": None}
+        raise HTTPException(503, "Internal stock alerts are unavailable", headers={"Cache-Control": "no-store"}) from None
 
 
 @router.get("/admin/rag/status")
@@ -466,9 +547,12 @@ def admin_rag_status(x_ai_admin_key: Optional[str] = Header(default=None)) -> di
 def admin_rag_reindex_if_changed(
     x_ai_admin_key: Optional[str] = Header(default=None),
     force: bool = False,
+    reconcile: bool = False,
 ) -> dict:
     _require_rag_admin_key(x_ai_admin_key)
-    return trigger_reindex(force=force)
+    if force and reconcile:
+        raise HTTPException(422, "Choose either force or reconcile")
+    return trigger_reindex(force=force, reconcile=reconcile)
 
 # ── operations ────────────────────────────────────────────────────────────────
 @router.post("/operations/roomservice-stock-monitoring", response_model=AiResponse, responses=ERROR_RESPONSES)
@@ -556,11 +640,17 @@ def _voice_model(slots: BoundedSemaphore, service: str):
         if pipeline is None:
             raise HTTPException(503, f"{service} 서비스 미준비")
         yield pipeline
+    except SpeechEngineUnavailable as exc:
+        logger.warning("Speech engine %s unavailable type=%s", service, type(exc.__cause__).__name__)
+        raise HTTPException(503, f"{service} 서비스 미준비", headers={"Cache-Control": "no-store"}) from None
     finally:
         slots.release()
 
 
-@router.post("/voice/stt")
+speech_router = APIRouter(route_class=SpeechRoute, responses={503: {"description": "Speech unavailable or busy"}})
+
+
+@speech_router.post("/voice/stt")
 def speech_to_text(
     response: Response,
     file: UploadFile = File(...),
@@ -595,7 +685,7 @@ def speech_to_text(
     response.headers["Cache-Control"] = "no-store"
     return {"text": result.text, "language": result.language}
 
-@router.post("/voice/tts")
+@speech_router.post("/voice/tts")
 def text_to_speech(
     text: str = Form(...),
     lang: Optional[str] = Form(None),
@@ -617,6 +707,9 @@ def text_to_speech(
         raise HTTPException(500, "음성 합성 중 오류가 발생했습니다.") from None
     media_types = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
     return Response(content=result.audio_bytes, media_type=media_types[output_format], headers={"Cache-Control": "no-store"})
+
+
+router.include_router(speech_router)
 
 
 # ── inspections ───────────────────────────────────────────────────────────────
@@ -692,21 +785,49 @@ def _read_inspection_photo(encoded: str, side: str, label: str):
     }}},
 )
 async def inspection_image_compare(request: Request):
-    from app.services.inspection.damage_analyzer import analyze_damage
-    from app.services.inspection.image_diff import MAX_ENCODED_IMAGE_BYTES, compare_images
+    from app.services.inspection.image_diff import MAX_ENCODED_IMAGE_BYTES
 
     limit = 2 * MAX_ENCODED_IMAGE_BYTES + 4096
     body = bytearray()
-    async for chunk in request.stream():
-        if len(chunk) > limit - len(body):
-            raise _inspection_error(413, "REQUEST_TOO_LARGE", "점검 요청이 허용 용량을 초과했습니다.")
-        body.extend(chunk)
-
     try:
-        req = await run_in_threadpool(InspectionImageRequest.model_validate_json, body)
-    except ValidationError:
-        raise _inspection_error(400, "REQUEST_INVALID", "점검 요청 형식이 올바르지 않습니다.") from None
-    del body
+        async for chunk in request.stream():
+            if len(chunk) > limit - len(body):
+                raise _inspection_error(413, "REQUEST_TOO_LARGE", "점검 요청이 허용 용량을 초과했습니다.")
+            body.extend(chunk)
+    except ClientDisconnect:
+        return Response(status_code=204)
+
+    response: Response | InspectionImageResponse = Response(status_code=204)
+    failure = None
+    async with create_task_group() as tasks:
+        async def cancel_on_disconnect():
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+            tasks.cancel_scope.cancel()
+
+        # The receive channel is now free because request.stream() consumed the full body.
+        tasks.start_soon(cancel_on_disconnect)
+        try:
+            await checkpoint()
+            req = await run_in_threadpool(InspectionImageRequest.model_validate_json, body)
+            del body
+            response = await _compare_inspection_images(req)
+        except ValidationError:
+            failure = _inspection_error(400, "REQUEST_INVALID", "점검 요청 형식이 올바르지 않습니다.")
+        except Exception as exc:
+            # Raise outside the task group so FastAPI receives the original HTTP exception.
+            failure = exc
+        finally:
+            tasks.cancel_scope.cancel()
+
+    if failure is not None:
+        raise failure
+    return response
+
+
+async def _compare_inspection_images(req: InspectionImageRequest) -> InspectionImageResponse:
+    from app.services.inspection.damage_analyzer import analyze_damage
+    from app.services.inspection.image_diff import compare_images
 
     try:
         after = await run_in_threadpool(_read_inspection_photo, req.after_image_b64, "AFTER", "현재")
@@ -728,6 +849,8 @@ async def inspection_image_compare(request: Request):
                 ai_summary="이전 점검 대비 유의미한 변화가 감지되지 않았습니다.",
             )
 
+        # Let a queued disconnect cancel the request before invoking the model.
+        await checkpoint()
         analysis = await analyze_damage(
             after_image_b64=req.after_image_b64,
             diff_image_b64=diff_result.diff_image_b64,

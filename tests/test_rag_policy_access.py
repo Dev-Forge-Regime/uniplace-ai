@@ -116,6 +116,31 @@ class PolicyAccessTest(unittest.TestCase):
         self.assertEqual(healthy["answer"], NO_POLICY_EVIDENCE)
         self.assertNotIn("policy_source_unavailable", healthy["metadata"])
 
+    def test_manifest_identity_is_checked_again_after_replacement_for_search_index_and_source(self):
+        policy = self.source / "release.json"
+        text = "임시자료검증 개정판"
+        policy.write_text(json.dumps([{"text": text}]), encoding="utf-8")
+        manifest = Path(settings.rag_manifest_path)
+        headers = self.authorized("admin")
+        reference = self.search_reply(headers, prompt="임시자료검증")["metadata"]["policy_sources"][0]
+
+        def open_source():
+            return self.client.post("/api/v1/ai/policies/source", headers=headers, json={"slots": reference})
+
+        self.assertEqual(open_source().status_code, 200)
+        for link in (manifest.hardlink_to, manifest.symlink_to):
+            with self.subTest(link=link.__name__):
+                link(policy)
+                self.assertEqual(self.search_reply(headers, prompt="임시자료검증")["metadata"]["policy_sources"], [])
+                indexed = index_pipeline._load_source_documents(self.source)
+                self.assertNotIn(text, [doc["text"] for doc in indexed])
+                self.assertEqual(open_source().status_code, 404)
+                replacement = self.source / "replacement.tmp"
+                replacement.write_text("{}", encoding="utf-8")
+                replacement.replace(manifest)
+                self.assertEqual(open_source().json()["answer"], text)
+                manifest.unlink()
+
     def test_only_inaccessible_directories_in_the_callers_audience_degrade_search(self):
         def source_walk(root, *, onerror):
             directories = ["tenant", "admin"]
@@ -167,6 +192,22 @@ class PolicyAccessTest(unittest.TestCase):
         restored = open_source(role)
         self.assertEqual(restored.status_code, 200)
         self.assertEqual(restored.json()["answer"], self.tenant)
+
+    @unittest.skipUnless(os.name == "posix", "Shared index locking requires POSIX")
+    def test_failed_index_lock_keeps_existing_source_links_scoped_to_the_reader(self):
+        headers = self.authorized("tenant")
+        reference = next(source for source in self.search_reply(headers)["metadata"]["policy_sources"]
+                         if source["path"] == "tenant/residents.txt")
+        Path(f"{settings.rag_manifest_path}.lock").mkdir()
+        with patch.multiple(settings, ai_admin_api_key="test-key", milvus_uri="http://fixture.invalid"):
+            for route in ("admin/rag/reindex-if-changed", "rag/reindex"):
+                response = self.client.post(f"/api/v1/ai/{route}", headers={"X-AI-Admin-Key": "test-key"})
+                self.assertEqual(response.json(), {"status": "error", "reason": "reindex_lock_unavailable"})
+            url = "/api/v1/ai/policies/source"
+            result = self.client.post(url, headers=headers, json={"slots": reference})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["answer"], self.tenant)
+            self.assertEqual(self.client.post(url, json={"slots": reference}).status_code, 404)
 
     def test_source_view_rechecks_role_and_requires_the_original_revision(self):
         policy = self.source / "tenant" / "entries.json"

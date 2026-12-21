@@ -6,10 +6,13 @@ kokoro-onnx 사용 — 경량, 빠른 추론, 다국어 지원
 import io
 import time
 import logging
+
 import numpy as np
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional, Literal
+
+from app.voice import SpeechEngineUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -95,11 +98,8 @@ class KokoroTTS:
             # KPipeline은 내부적으로 onnx 모델 자동 다운로드
             self._pipeline = KPipeline(lang_code="a")  # 'a' = auto/multilingual
             logger.info("Kokoro TTS model loaded ✓")
-        except ImportError:
-            raise ImportError(
-                "kokoro가 설치되지 않았습니다.\n"
-                "설치: pip install kokoro>=0.9.4 soundfile"
-            )
+        except Exception as exc:
+            raise SpeechEngineUnavailable("Kokoro") from exc
 
     def _resolve_voice(self, lang: Optional[str], voice: Optional[str]) -> str:
         """언어코드 또는 voice 이름으로 실제 voice 결정"""

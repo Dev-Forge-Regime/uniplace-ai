@@ -144,8 +144,14 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                 patch.object(payment_summary_doc, "upload_generated_file", side_effect=upload),
                 patch.object(payment_summary_doc, "publish_action_event", return_value={"status": "sent"}),
             ):
-                for refund, expected in (({}, None), ({"refunded": None}, "-"), ({"refunded": "0"}, "0원"),
-                                         ({"refunded": "5000"}, "5,000원")):
+                for refund, expected, net in (
+                    ({}, None, None),
+                    ({"refunded": None}, "-", "-"),
+                    ({"refunded": "0"}, "0원", "10,000원"),
+                    ({"refunded": "3500"}, "3,500원", "6,500원"),
+                    ({"refunded": "10000"}, "10,000원", "0원"),
+                    ({"refunded": "10001"}, "10,001원", "-"),
+                ):
                     with self.subTest(refund=refund):
                         amounts = {"currency": "KRW", "unit": "major", "requested": "12000",
                                    "captured": "10000", **refund}
@@ -158,8 +164,10 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                             self.assertIn("실결제금액: 10,000원", result["answer"])
                             if expected is None:
                                 self.assertNotIn("확정 환불액", result["answer"])
+                                self.assertNotIn("환불 후 결제금액", result["answer"])
                             else:
                                 self.assertIn(f"확정 환불액: {expected}", result["answer"])
+                                self.assertIn(f"환불 후 결제금액: {net}", result["answer"])
                             draft = json.loads(Path(result["metadata"]["draft_path"]).read_text(encoding="utf-8"))
                             self.assertEqual(draft["payload"]["payment_amounts"], amounts)
                         metadata = document.json()["metadata"]
@@ -173,10 +181,26 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
                             self.assertEqual(fields["실결제금액"], "10,000원")
                             if expected is None:
                                 self.assertNotIn("확정 환불액", fields)
+                                self.assertNotIn("환불 후 결제금액", fields)
                             else:
                                 self.assertEqual(fields["확정 환불액"], expected)
+                                self.assertEqual(fields["환불 후 결제금액"], net)
                         finally:
                             workbook.close()
+
+    def test_net_payment_preserves_decimal_precision_and_rejects_uncertain_amounts(self):
+        amounts = {"currency": "USD", "unit": "major", "captured": "12345678901234567890123456789.02",
+                   "refunded": "0.01"}
+        expected = "12,345,678,901,234,567,890,123,456,789.01 USD"
+        self.assertIn(f"환불 후 결제금액: {expected}", payment_summary_doc._payment_amount_text(amounts))
+        for change in (
+            {"captured": None}, {"captured": "-1"}, {"refunded": "-10"}, {"refunded": "NaN"},
+            {"captured": "Infinity"}, {"refunded": "not a number"}, {"currency": None},
+            {"unit": "minor"}, {"unit": None},
+        ):
+            with self.subTest(change=change):
+                text = payment_summary_doc._payment_amount_text({**amounts, **change})
+                self.assertIn("환불 후 결제금액: -", text)
 
     def test_billing_report_uses_seoul_month_and_keeps_charge_and_capture_totals_separate(self):
         endpoint = "/api/v1/ai/chat/admin-chatbot"
@@ -250,6 +274,111 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
         self.assertIn("Payment summary export failed type=OSError", logs.output[0])
         self.assertNotIn("synthetic-private-file.xlsx", logs.output[0])
 
+    def test_both_billing_sheets_use_the_same_seoul_deadline_without_changing_totals(self):
+        rent = {"building_nm": "Uniplace A", "billing_dt": "2027-01", "charge_type": "rent",
+                "charge_st": "unpaid", "price": "100"}
+        upcoming = {**rent, "due_date": "2027-01-01"}
+        charges = [
+            upcoming, {**upcoming, "charge_st": "overdue"}, {**upcoming, "charge_st": "paid"},
+            {**upcoming, "charge_type": "manage_fee", "price": "0"},
+            {**rent, "due_date": None, "price": None}, rent,
+            {**rent, "price": "0"}, {**rent, "price": 0, "charge_st": "overdue"},
+            {**upcoming, "price": 0, "payment_id": None},
+            {**upcoming, "price": "0", "charge_st": "overdue"},
+            {**upcoming, "price": 0, "payment_id": 10},
+            {**upcoming, "price": 0, "payment_id": 11, "charge_st": "overdue"},
+            {**upcoming, "price": 0, "charge_st": "paid"},
+            {key: value for key, value in upcoming.items() if key != "price"},
+            {**upcoming, "charge_type": " ReNt  "},
+            {**upcoming, "charge_type": "  MONTHLY_rent "},
+            {**upcoming, "charge_type": " CHarGe "},
+            {**rent, "charge_type": "monthly_rent", "price": "0"},
+            {**upcoming, "charge_type": "charge", "price": 0, "payment_id": 12},
+        ]
+        note = "납부 기한 2027-01-01"
+        cases = [
+            (datetime(2026, 12, 31, 14, 59, 59, tzinfo=timezone.utc), "⏳ 납부 예정"),
+            (datetime(2026, 12, 31, 15, tzinfo=timezone.utc), "❌ 미납"),
+        ]
+
+        def upload(path, **kwargs):
+            with closing(load_workbook(path, read_only=True)) as workbook:
+                summary = list(workbook["전체 상세 내역"].values)
+                monthly = list(workbook["월세·관리비 청구"].values)
+                self.assertEqual(summary[1][8:], ("납부상태", "비고"))
+                self.assertEqual(monthly[1][6:], ("납부상태", "비고"))
+                expected = [
+                    ("월세", 100, expected_status, note),
+                    ("월세", 100, "⚠ 연체", note),
+                    ("월세", 100, "✅ 납부", note),
+                    ("관리비", 0, "❌ 미납", None),
+                    ("월세", None, "❌ 미납", None),
+                    ("월세", 100, "❌ 미납", None),
+                    ("월세", 0, "결제 불필요", None),
+                    ("월세", 0, "결제 불필요", None),
+                    ("월세", 0, "결제 불필요", note),
+                    ("월세", 0, "결제 불필요", note),
+                    ("월세", 0, "결제 확인 필요", note),
+                    ("월세", 0, "결제 확인 필요", note),
+                    ("월세", 0, "✅ 납부", note),
+                    ("월세", None, expected_status, note),
+                    ("월세", 100, expected_status, note),
+                    ("월세", 100, expected_status, note),
+                    ("월세", 100, expected_status, note),
+                    ("월세", 0, "결제 불필요", None),
+                    ("월세", 0, "결제 확인 필요", note),
+                ]
+                self.assertEqual([r[5:7] + r[8:] for r in summary[3:-2]], expected)
+                self.assertEqual([r[4:] for r in monthly[2:-1]], expected)
+                self.assertEqual(summary[-1][6:8], (700, 0))
+                self.assertEqual(monthly[-1][5], 700)
+            return {"file_id": 34, "file_name": "billing.xlsx", "download_url": "/download", "view_url": "/view"}
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(order_form_generator, "datetime") as clock,
+            patch.object(order_form_generator, "resolve_runtime_path", return_value=Path(directory)),
+            patch.object(order_form_generator, "upload_generated_file", side_effect=upload),
+            patch.object(order_form_generator, "execute_tool", return_value={
+                "success": True, "meta": {"charges": charges, "payments": []},
+            }),
+        ):
+            for instant, expected_status in cases:
+                with self.subTest(instant=instant):
+                    clock.now.side_effect = lambda tz: instant.astimezone(tz)
+                    report = order_form_generator.generate_billing_report("fixture-admin", "2027-01")
+                    self.assertEqual(report["mc_total"], 700)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_open_rent_linked_to_a_payment_requires_review_even_without_a_deadline(self):
+        today = datetime(2040, 2, 1).date()
+        rent = {"charge_type": "rent", "price": "71000", "payment_id": 42}
+        for state in ("unpaid", "overdue"):
+            self.assertEqual(order_form_generator._charge_labels({**rent, "charge_st": state}, today),
+                             ("월세", "결제 확인 필요", ""))
+        self.assertEqual(order_form_generator._charge_labels({**rent, "charge_st": "paid"}, today),
+                         ("월세", "✅ 납부", ""))
+
+    def test_only_explicit_zero_rent_can_skip_payment(self):
+        today = datetime(2040, 2, 1).date()
+        rent = {"billing_dt": "2040-02", "charge_type": "rent", "charge_st": "unpaid"}
+        for price in (False, None, "unknown", "", 0.5):
+            with self.subTest(price=price):
+                self.assertEqual(order_form_generator._charge_labels({**rent, "price": price}, today),
+                                 ("월세", "❌ 미납", ""))
+        with self.assertRaises(ValueError):
+            order_form_generator._report_amount({**rent, "price": "unknown"}, "price")
+
+    def test_report_ignores_malformed_or_mismatched_rent_deadlines(self):
+        today = datetime(2040, 2, 1).date()
+        rent = {"billing_dt": "2040-02", "charge_type": "rent", "charge_st": "UNPAID"}
+        for due in ["2040-02-30", "2040-02-29 trailing", "20400229", "2040-03-01", 20400229]:
+            with self.subTest(due=due):
+                self.assertEqual(order_form_generator._charge_labels({**rent, "due_date": due}, today),
+                                 ("월세", "❌ 미납", ""))
+        self.assertEqual(order_form_generator._charge_labels({**rent, "due_date": "2040-02-29"}, today),
+                         ("월세", "⏳ 납부 예정", "납부 기한 2040-02-29"))
+
     def test_payment_summaries_stay_available_while_draft_storage_is_unavailable(self):
         payload = {"userId": "tenant", "slots": {"paymentId": 34, "totalPrice": 0, "paymentSt": "paid"}}
         with TemporaryDirectory() as directory:
@@ -318,3 +447,75 @@ class PaymentSummaryAmountsTest(unittest.TestCase):
             legacy = self.client.post(endpoint, json={"slots": {"total_price": 0}}).json()
             self.assertIn("요청 금액: 0원 | 실결제금액: -", legacy["answer"])
             self.assertIsNone(legacy["metadata"]["payment_status_summary"]["payment_amounts"]["captured"])
+
+    def test_rent_summary_separates_transaction_month_and_current_charge_dates(self):
+        class SeoulBoundary(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2040, 2, 28, 15, tzinfo=timezone.utc).astimezone(tz)
+
+        schedule = [
+            {"billingMonth": "2040-03", "chargeStatus": "unpaid", "dueDate": "2040-03-01"},
+            {"billingMonth": "2040-01", "chargeStatus": "paid", "dueDate": "2040-01-31", "private": "excluded"},
+            {"billingMonth": "2040-02", "chargeStatus": "unpaid", "dueDate": "2040-02-29"},
+        ]
+        with (
+            patch.object(payment_summary_doc, "datetime", SeoulBoundary),
+            patch.object(payment_summary_doc, "write_document_draft", return_value="draft.json") as draft,
+            patch.object(payment_summary_doc, "publish_action_event", return_value="published") as event,
+        ):
+            response = self.client.post("/api/v1/ai/payments/status-summaries", json={
+                "userId": "tenant", "billingMonth": "2039-12", "paymentSt": "cancelled", "chargeStatus": "paid",
+                "dueDate": "1999-01-01", "chargeSchedule": schedule, "totalPrice": 0,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            answer = response.json()["answer"]
+            self.assertIn("조회월=2039-12", answer)
+            self.assertIn("2040-01 월세 · 납부 기한 2040-01-31 · 납부 완료", answer)
+            self.assertIn("2040-02-29 · 미납 (오늘 마감)", answer)
+            self.assertIn("2040-03-01 · 납부 예정 (D-1)", answer)
+            self.assertNotIn("미납 (D-", answer)
+            self.assertNotIn("연체", answer)
+            summary = response.json()["metadata"]["payment_status_summary"]
+            self.assertEqual(summary["charge_status"], "UNKNOWN")
+            self.assertEqual(summary["due_text"], "N/A")
+            self.assertEqual([row["billing_month"] for row in summary["charge_schedule"]],
+                             ["2040-01", "2040-02", "2040-03"])
+            self.assertEqual(summary["charge_schedule"][-1], {
+                "billing_month": "2040-03", "charge_status": "UNPAID", "due_date": "2040-03-01", "due_text": "D-1",
+            })
+            self.assertNotIn("excluded", str(summary))
+            self.assertEqual(draft.call_args.kwargs["payload"], summary)
+            self.assertNotIn("charge_schedule", event.call_args.args[1]["summary"])
+
+    def test_unpaid_deadlines_change_at_seoul_midnight_for_single_and_scheduled_rent(self):
+        rent = {"chargeStatus": "UNPAID", "dueDate": "2027-01-01", "billingMonth": "2027-01"}
+        cases = [
+            (datetime(2026, 12, 31, 14, 59, 59, tzinfo=timezone.utc), "D-1", "납부 예정 (D-1)"),
+            (datetime(2026, 12, 31, 15, tzinfo=timezone.utc), "오늘 마감", "미납 (오늘 마감)"),
+            (datetime(2027, 1, 1, 15, tzinfo=timezone.utc), "연체 1일", "미납 (연체 1일)"),
+        ]
+        with (
+            patch.object(payment_summary_doc, "datetime", wraps=datetime) as clock,
+            patch.object(payment_summary_doc, "_record_payment_draft", return_value=(None, {})),
+        ):
+            for instant, due_text, label in cases:
+                clock.now.side_effect = lambda tz: instant.astimezone(tz)
+                for body in [rent, {"chargeSchedule": [rent]}]:
+                    with self.subTest(instant=instant, body=body):
+                        response = self.client.post("/api/v1/ai/payments/status-summaries", json=body)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        result = response.json()
+                        summary = result["metadata"]["payment_status_summary"]
+                        self.assertEqual((summary["charge_status"], summary["due_text"]), ("UNPAID", due_text))
+                        if "chargeSchedule" in body or due_text == "D-1":
+                            self.assertIn(label, result["answer"])
+                        else:
+                            self.assertIn(f"납부 마감: {due_text}", result["answer"])
+
+    def test_a_malformed_batch_does_not_display_a_partial_schedule(self):
+        valid = {"billingMonth": "2040-02", "chargeStatus": "paid", "dueDate": "2040-02-29"}
+        for broken in [None, {**valid, "dueDate": "2040-02-30"}, {**valid, "billingMonth": "2040-01"},
+                       {**valid, "chargeStatus": "bad"}, {**valid, "dueDate": "2040-02-29 trailing"}]:
+            with self.subTest(broken=broken):
+                self.assertEqual(payment_summary_doc._rent_schedule([valid, broken], datetime.now().date()), [])

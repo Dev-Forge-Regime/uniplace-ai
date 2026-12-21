@@ -122,6 +122,47 @@ class PersonalLookupIdentityTest(unittest.TestCase):
                     self.assertIn(marker, response.json()["answer"])
             run_chat.assert_not_called()
 
+    def test_complaint_summary_excludes_triage_and_only_formats_public_ticket_fields(self):
+        body = {
+            "userId": self.actor, "sortOrder": "asc",
+            "items": [
+                {"comp_id": 18, "title": "조명 수리", "created_at": "2026-12-01T11:00:00",
+                 "status": "in_progress", "reply_ck": "N", "content": "private-body",
+                 "importance": "high", "ai_reason": "private-reason"},
+                {"compId": 21, "compTitle": "창문 수리", "compSt": "resolved", "replyCk": "Y",
+                 "createdAt": "2026-12-02T12:00:00", "aiReason": "private-reason", "userId": "private-id"},
+            ],
+        }
+        with patch("app.services.orchestrator.intent_router.generate_answer", side_effect=AssertionError):
+            response = self.post("/my/complain", body)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["metadata"]["count"], 2)
+        answer = result["answer"]
+        for expected in ("오래된 순", "민원 #18", "조명 수리", "처리중", "민원 #21", "창문 수리",
+                         "해결됨", "답변 등록", "2026-12-02"):
+            self.assertIn(expected, answer)
+        self.assertLess(answer.index("#18"), answer.index("#21"))
+        for hidden in ("중요도", "높음", "private-", self.actor):
+            self.assertNotIn(hidden, response.text)
+
+    def test_complaint_summary_keeps_legacy_titles_and_ignores_bad_or_unauthorized_rows(self):
+        path = "/my/complain"
+        denied = self.post(path, {"authRequired": True, "items": [{"title": "private-ticket"}]})
+        self.assertIn("로그인", denied.json()["answer"])
+        self.assertNotIn("private-ticket", denied.text)
+        for items in ([], {}, [None, 5, {"ai_reason": "private-note"}, {"title": {"user_id": "private-id"}}]):
+            result = self.post(path, {"userId": self.actor, "slots": {"items": items}})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["metadata"]["count"], 0)
+            self.assertNotIn("private-", result.text)
+        result = self.post(path, {"userId": self.actor, "slots": {"items": [
+            {"title": "예전 접수", "status": {}, "created_at": 0, "importance": "high"},
+        ] * 25}})
+        self.assertEqual(result.json()["metadata"]["count"], 20)
+        self.assertIn("예전 접수", result.json()["answer"])
+        self.assertNotIn("None", result.text)
+
     def test_chat_dispatches_only_user_tools(self):
         def call(name):
             return SimpleNamespace(id=name, function=SimpleNamespace(name=name, arguments="{}"))

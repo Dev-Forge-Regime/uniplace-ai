@@ -1,5 +1,6 @@
 # app/services/orchestrator/intent_router.py
 import logging
+from datetime import date
 
 from app.schemas.ai_request import AiRequest
 from app.schemas.ai_response import AiResponse
@@ -33,24 +34,7 @@ class IntentRouter:
 
         # ── 리뷰 정보 ────────────────────────────────────────────────
         if intent == "REVIEW_INFO":
-            items = req.get_slot("items") or []
-            if items:
-                sort_by = req.get_slot("sort_by") or "created_at"
-                sort_label = {"rating": "별점", "read_count": "조회수",
-                              "like_count": "좋아요", "created_at": "최신"}.get(sort_by, sort_by)
-                docs = [f"[{sort_label}순 정렬 결과 총 {len(items)}건]"]
-                for r in items:
-                    stars = "★" * int(r.get("rating") or 0) + "☆" * (5 - int(r.get("rating") or 0))
-                    docs.append(
-                        f"{r.get('building_nm','?')} {r.get('room_no','?')}호 | "
-                        f"별점: {r.get('rating','?')}/5점 {stars} | "
-                        f"제목: {r.get('title','')} | "
-                        f"조회수: {r.get('read_count',0)} | 좋아요: {r.get('like_count',0)}"
-                    )
-                answer = _lookup_answer(req, docs, structured)
-            else:
-                answer = "리뷰 데이터를 찾을 수 없습니다."
-            return AiResponse(answer=answer, confidence=0.85, metadata={"count": len(items)})
+            return _review_answer(req, items)
 
         # ── 방 가용성 검색 ────────────────────────────────────────────
         if intent == "ROOM_AVAILABILITY_SEARCH":
@@ -264,25 +248,7 @@ class IntentRouter:
 
         # ── 내 민원 현황 ──────────────────────────────────────────────
         if intent == "MY_COMPLAIN":
-            if req.get_slot("auth_required"):
-                return AiResponse(answer="민원 내역을 조회하려면 로그인이 필요합니다.", confidence=1.0)
-            items = req.get_slot("items") or []
-            if not items:
-                return AiResponse(answer="접수된 민원 내역이 없습니다.", confidence=0.9)
-            sort_by = req.get_slot("sort_by")
-            sort_label = {"importance": "중요도", "created_at": "최신"}.get(sort_by, "")
-            docs = []
-            if sort_label:
-                docs.append(f"[{sort_label}순 정렬 결과 총 {len(items)}건]")
-            for i in items:
-                docs.append(
-                    f"민원 #{i.get('comp_id')}: {i.get('title','')}"
-                    f" | 상태: {_complain_st_ko(i.get('status',''))}"
-                    f" | 중요도: {_importance_ko(i.get('importance',''))}"
-                    f" | 접수일: {i.get('created_at','')[:10] if i.get('created_at') else ''}"
-                )
-            answer = _lookup_answer(req, docs, structured)
-            return AiResponse(answer=answer, confidence=0.92, metadata={"count": len(items)})
+            return _complaint_answer(req, items)
 
         # ── 커뮤니티 콘텐츠 모더레이션 ───────────────────────────────
         if intent == "COMMUNITY_CONTENT_MODERATION":
@@ -294,6 +260,97 @@ class IntentRouter:
 
 
 # ── 한국어 변환 헬퍼 ──────────────────────────────────────────────────────────
+
+def _nonnegative_integer(value: object) -> int | None:
+    if type(value) is int:
+        return value if 0 <= value <= 2**63 - 1 else None
+    if isinstance(value, str) and len(value) <= 18 and value.isascii() and value.isdigit():
+        return int(value)
+    return None
+
+
+def _complaint_answer(req: AiRequest, items: object) -> AiResponse:
+    if req.get_slot("auth_required"):
+        return AiResponse(answer="민원 내역을 조회하려면 로그인이 필요합니다.", confidence=1.0)
+    # Older Spring releases may send the complete complaint, including internal triage notes.
+    rows = []
+    for item in items[:20] if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        number = _nonnegative_integer(item.get("comp_id", item.get("compId")))
+        title = item.get("title") or item.get("comp_title") or item.get("compTitle")
+        title = " ".join(title.split())[:300] if isinstance(title, str) else ""
+        if not number and not title:
+            continue
+        label = f"민원 #{number}" if number else "민원"
+        parts = [f"{label}: {title}" if title else label]
+        status = item.get("status") or item.get("comp_st") or item.get("compSt")
+        if isinstance(status, str) and status.lower() in {"pending", "received", "in_progress", "resolved", "closed"}:
+            parts.append(f"상태: {_complain_st_ko(status)}")
+        if item.get("reply_ck", item.get("replyCk")) == "Y":
+            parts.append("답변 등록")
+        created = item.get("created_at") or item.get("createdAt")
+        if isinstance(created, str):
+            try:
+                day = date.fromisoformat(created[:10])
+            except ValueError:
+                pass
+            else:
+                parts.append(f"접수일: {day.isoformat()}")
+        rows.append(" | ".join(parts))
+    if not rows:
+        return AiResponse(answer="접수된 민원 내역이 없습니다.", confidence=0.9, metadata={"count": 0})
+    if req.get_slot("sort_by") == "created_at" or req.get_slot("sort_order"):
+        order = "오래된 순" if str(req.get_slot("sort_order")).lower() == "asc" else "최신순"
+        rows_header = [f"[{order} 민원 {len(rows)}건]"]
+    else:
+        rows_header = []
+    return AiResponse(answer="\n".join([*rows_header, *rows]), confidence=0.92, metadata={"count": len(rows)})
+
+
+def _review_answer(req: AiRequest, items: object) -> AiResponse:
+    # Spring already applied the filters, ordering and limit. Only render public scalar fields.
+    rows = []
+    for item in items[:20] if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        building = item.get("building_nm") or item.get("buildingNm")
+        room = _nonnegative_integer(item.get("room_no", item.get("roomNo")))
+        title = item.get("title") or item.get("review_title") or item.get("reviewTitle")
+        title = " ".join(title.split())[:100] if isinstance(title, str) else ""
+        rating = _nonnegative_integer(item.get("rating"))
+        if rating not in range(1, 6):
+            rating = None
+        if not title and rating is None:
+            continue
+        parts = []
+        location = " ".join(building.split())[:100] if isinstance(building, str) else ""
+        if room is not None:
+            location = f"{location} {room}호".strip()
+        if location:
+            parts.append(location)
+        if rating:
+            parts.append(f"별점: {rating}/5점 " + "★" * rating + "☆" * (5 - rating))
+        if title:
+            parts.append(f"제목: {title}")
+        for field, alias, label in (("read_count", "readCount", "조회수"), ("like_count", "likeCount", "좋아요")):
+            value = _nonnegative_integer(item.get(field, item.get(alias)))
+            if value is not None:
+                parts.append(f"{label}: {value}")
+        rows.append(" | ".join(parts))
+
+    if not rows:
+        return AiResponse(answer="리뷰 데이터를 찾을 수 없습니다.", confidence=0.85, metadata={"count": 0})
+    sort = req.get_slot("sort_by")
+    ascending = str(req.get_slot("sort_order")).lower() == "asc"
+    labels = {"rating": "별점", "read_count": "조회수", "like_count": "좋아요"}
+    if isinstance(sort, str) and sort in labels:
+        label = labels[sort] + (" 낮은 순" if ascending else " 높은 순")
+    else:
+        label = "오래된 순" if ascending else "최신순"
+    answer = "\n".join([f"[{label} 리뷰 {len(rows)}건]", *rows])
+    return AiResponse(answer=answer, confidence=0.85, metadata={"count": len(rows)})
+
 
 def _lookup_answer(req: AiRequest, docs: list[str], structured: bool) -> str:
     return "\n".join(docs) if structured else generate_answer(req, docs)
@@ -322,9 +379,6 @@ def _tour_st_ko(v: str) -> str:
 def _complain_st_ko(v: str) -> str:
     return {"pending": "접수대기", "received": "접수완료", "in_progress": "처리중",
             "resolved": "해결됨", "closed": "종료"}.get((v or "").lower(), v or "")
-
-def _importance_ko(v: str) -> str:
-    return {"high": "높음", "medium": "보통", "low": "낮음"}.get((v or "").lower(), v or "")
 
 def _fmt_price(value) -> str:
     """숫자를 한국어 금액 포맷으로 변환: 500000 → 50만"""

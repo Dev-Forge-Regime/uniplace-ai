@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 from dataclasses import dataclass
 from typing import Optional, Literal
 
+from app.voice import SpeechEngineUnavailable
+
 logger = logging.getLogger(__name__)
 
 # 언어 코드 → MeloTTS language / speaker 매핑
@@ -86,12 +88,8 @@ class MeloTTS:
             self._models[language] = model
             logger.info(f"MeloTTS '{language}' 모델 로드 완료 ✓")
             return model
-        except ImportError:
-            raise ImportError(
-                "MeloTTS가 설치되지 않았습니다.\n"
-                "설치: pip install git+https://github.com/myshell-ai/MeloTTS.git\n"
-                "      python -m unidic download"
-            )
+        except Exception as exc:
+            raise SpeechEngineUnavailable("MeloTTS") from exc
 
     def _resolve_lang(self, lang: Optional[str]) -> dict:
         """언어 코드 → MeloTTS language/speaker 변환"""

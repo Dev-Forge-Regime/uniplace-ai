@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -22,7 +23,7 @@ from app.services.document.payment_excel_loader import load_payment_slots_from_e
 
 logger = logging.getLogger(__name__)
 _SEOUL = ZoneInfo("Asia/Seoul")
-_PAYMENT_STATUS_LABELS = {
+PAYMENT_STATUS_LABELS = {
     "paid": "결제완료", "ready": "결제대기", "pending": "처리중", "cancelled": "취소됨",
     "failed": "결제실패", "disputed": "분쟁중",
 }
@@ -157,8 +158,7 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
         ("결제 요청 금액", _format_amount(amounts.get("requested"), currency)),
         ("실결제금액", _format_amount(amounts.get("captured"), currency)),
     ]
-    if "refunded" in amounts:
-        fields.append(("확정 환불액", _format_amount(amounts["refunded"], currency)))
+    fields.extend(_refund_fields(amounts))
     fields.extend([
         ("공급업체",   payload.get("supplier_name") or "-"),
         ("연락처",     payload.get("supplier_contact") or "-"),
@@ -214,7 +214,7 @@ def _write_summary_xlsx(payload: dict[str, Any], user_id: str = "admin") -> Path
             c.fill = TOTAL_FILL
             c.alignment = CENTER if ci != 2 else LEFT
 
-    for i, w in enumerate([6, 22, 12, 6, 12, 14, 12, 18], 1):
+    for i, w in enumerate([24, 28, 12, 6, 12, 14, 12, 18], 1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.row_dimensions[1].height = 28
     ws.freeze_panes = "A4"
@@ -241,7 +241,7 @@ def _build_payment_document_summary(req: AiRequest) -> tuple[str, dict]:
     payment_source = raw_source if isinstance(raw_source, dict) else None
     paid_at     = str(req.get_slot("paid_at") or "-")
     payment_status = str(req.get_slot("payment_st") or "unknown").strip().lower()
-    status_label = _PAYMENT_STATUS_LABELS.get(payment_status, "미확인")
+    status_label = PAYMENT_STATUS_LABELS.get(payment_status, "미확인")
     target_type = str(req.get_slot("target_type") or "general")
     supplier    = str(req.get_slot("supplier_name") or "")
     items       = req.get_slot("items") or []
@@ -273,7 +273,7 @@ def _format_amount(value: object, currency: object) -> str:
         amount = Decimal(str(value))
     except InvalidOperation:
         return "-"
-    if not amount.is_finite() or not isinstance(currency, str) or len(currency) != 3:
+    if not amount.is_finite() or not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
         return "-"
     formatted = f"{amount:,f}"
     return f"{formatted}원" if currency == "KRW" else f"{formatted} {currency}"
@@ -300,45 +300,112 @@ def _payment_amounts(req: AiRequest, total_price: int | None) -> dict:
             "requested": str(total_price) if total_price is not None else None, "captured": None}
 
 
+def _refund_fields(amounts: dict) -> list[tuple[str, str]]:
+    if "refunded" not in amounts:
+        return []
+    captured, refunded = amounts.get("captured"), amounts["refunded"]
+    currency = amounts.get("currency")
+    net = "-"
+    if amounts.get("unit") == "major" and all(
+        isinstance(value, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value)
+        for value in (captured, refunded)
+    ):
+        # Align both decimal scales without rounding at Decimal's default 28 digits.
+        with localcontext() as context:
+            context.prec = len(captured) + len(refunded)
+            remaining = Decimal(captured) - Decimal(refunded)
+            if remaining >= 0:
+                net = _format_amount(remaining, currency)
+    return [("확정 환불액", _format_amount(refunded, currency)), ("환불 후 결제금액", net)]
+
+
 def _payment_amount_text(amounts: dict) -> str:
     currency = amounts.get("currency")
     requested = _format_amount(amounts.get("requested"), currency)
     captured = _format_amount(amounts.get("captured"), currency)
     text = f"요청 금액: {requested} | 실결제금액: {captured}"
-    if "refunded" in amounts:
-        text += f" | 확정 환불액: {_format_amount(amounts['refunded'], currency)}"
+    for label, value in _refund_fields(amounts):
+        text += f" | {label}: {value}"
     return text
+
+
+def _deadline_text(due: date | None, paid: bool, today: date) -> str:
+    if due is None:
+        return "N/A"
+    if paid:
+        return "납부 완료"
+    days = (due - today).days
+    if days < 0:
+        return f"연체 {-days}일"
+    return "오늘 마감" if days == 0 else f"D-{days}"
+
+
+def _rent_schedule(value: object, today: date) -> list[dict]:
+    # Never turn an incomplete batch into a statement about just the first month.
+    if not isinstance(value, list) or not 1 <= len(value) <= 50:
+        return []
+    rows = []
+    for item in value:
+        if not isinstance(item, dict):
+            return []
+        month = item.get("billingMonth", item.get("billing_month"))
+        deadline = item.get("dueDate", item.get("due_date"))
+        status = str(item.get("chargeStatus", item.get("charge_status"))).upper()
+        due = _to_date(deadline)
+        if (status not in {"PAID", "UNPAID", "OVERDUE"} or due is None
+                or deadline != due.isoformat() or month != deadline[:7]):
+            return []
+        due_text = _deadline_text(due, status == "PAID", today)
+        if status == "OVERDUE" and due >= today:
+            due_text = "연체"
+        rows.append({
+            "billing_month": month, "charge_status": status, "due_date": deadline,
+            "due_text": due_text,
+        })
+    return sorted(rows, key=lambda row: row["due_date"])
 
 
 def _build_payment_status_summary(req: AiRequest) -> tuple[str, dict]:
     billing_month = str(req.get_slot("billing_month") or req.get_slot("month") or "N/A")
-    payment_st    = str(req.get_slot("payment_st") or "UNKNOWN").upper()
+    payment_st = str(req.get_slot("payment_st") or "UNKNOWN").upper()
     charge_status = str(req.get_slot("charge_status") or "UNKNOWN").upper()
-    due_date_raw  = req.get_slot("due_date")
-    due_date = _to_date(due_date_raw)
-    due_text = "N/A"
-    if due_date is not None:
-        days_left = (due_date - datetime.now(_SEOUL).date()).days
-        if payment_st == "PAID" or charge_status == "PAID":
-            due_text = "납부 완료"
-        else:
-            due_text = (f"연체 {-days_left}일" if days_left < 0
-                        else "오늘 마감" if days_left == 0 else f"D-{days_left}")
+    today = datetime.now(_SEOUL).date()
+    schedule = _rent_schedule(req.get_slot("charge_schedule"), today)
+    upcoming = False
+    if schedule:
+        states = {row["charge_status"] for row in schedule}
+        charge_status = schedule[0]["charge_status"] if len(states) == 1 else "UNKNOWN"
+        due_text = schedule[0]["due_text"] if len(schedule) == 1 else "N/A"
+    else:
+        due = _to_date(req.get_slot("due_date"))
+        paid = payment_st == "PAID" or charge_status == "PAID"
+        due_text = _deadline_text(due, paid, today)
+        upcoming = charge_status == "UNPAID" and not paid and due is not None and due > today
 
     paid_at = req.get_slot("paid_at")
     amounts = _payment_amounts(req, _to_int(req.get_slot("total_price")))
     parts = [f"결제 현황 요약: 조회월={billing_month}, 결제상태={payment_st}."]
-    if charge_status != "UNKNOWN":
+    if upcoming:
+        parts.append(f"납부 예정 ({due_text})")
+    elif not schedule and charge_status != "UNKNOWN":
         parts.append(f"연결 청구 상태: {charge_status}")
     paid_at_text = _format_paid_at(paid_at)
     if paid_at_text != "-":
         parts.append(f"결제일: {paid_at_text}")
-    if due_date is not None:
+    if schedule:
+        for row in schedule:
+            status = row["due_text"]
+            if row["charge_status"] == "UNPAID":
+                label = "납부 예정" if date.fromisoformat(row["due_date"]) > today else "미납"
+                status = f"{label} ({status})"
+            parts.append(f'{row["billing_month"]} 월세 · 납부 기한 {row["due_date"]} · {status}')
+    elif not upcoming and due_text != "N/A":
         parts.append(f"납부 마감: {due_text}")
     parts.append(_payment_amount_text(amounts))
     return "\n".join(parts), {
         "billing_month": billing_month, "payment_status": payment_st, "charge_status": charge_status,
         "payment_id": req.get_slot("payment_id"), "paid_at": paid_at, "due_text": due_text,
+        **({"charge_schedule": schedule} if schedule else {}),
         "payment_amounts": amounts, "payment_source": req.get_slot("payment_source"),
     }
 
@@ -364,6 +431,6 @@ def _to_date(value: object) -> date | None:
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text[:10]).date()
+        return datetime.fromisoformat(text).date()
     except ValueError:
         return None

@@ -5,18 +5,21 @@ ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
-        ffmpeg \
-        git \
-        libsndfile1 \
-    && rm -rf /var/lib/apt/lists/*
-
+ARG INSTALL_PROFILE=full
 COPY requirements.txt ./
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt \
-    && python -m unidic download
+COPY requirements/ ./requirements/
+
+RUN case "$INSTALL_PROFILE" in \
+      search) pip install --no-cache-dir -r requirements/search.txt ;; \
+      full) apt-get update \
+        && apt-get install -y --no-install-recommends build-essential ffmpeg git libsndfile1 \
+        && rm -rf /var/lib/apt/lists/* \
+        && pip install --no-cache-dir --upgrade pip \
+        && pip install --no-cache-dir -r requirements.txt \
+        && python -m unidic download ;; \
+      *) echo "INSTALL_PROFILE must be full or search" >&2; exit 2 ;; \
+    esac \
+    && pip check
 
 COPY app ./app
 COPY data ./data
