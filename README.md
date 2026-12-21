@@ -2,7 +2,7 @@
 
 UniPlace's AI service: a FastAPI app for the general and agent chatbots, the voice assistant, RAG search, community
 search and moderation, contract and room recommendations, payment summaries and operations monitoring. It was split out
-of [IBM-1st-Project](https://github.com/Dev-Forge-Group/IBM-1st-Project) (`AI/`) with its history.
+of [IBM-1st-Project](https://github.com/Dev-Forge-Regime/IBM-1st-Project) (`AI/`) with its history.
 
 The UniPlace backend (Spring) is its only caller. The endpoints and the contract version are in
 [docs/AI_API_CONTRACT.md](docs/AI_API_CONTRACT.md), which this repository owns; change it here, together with the
@@ -113,10 +113,11 @@ local fixture workload and will vary with host load.
 
 ## Image
 
-The Image workflow runs REST and search checks on pull requests and pushes to `dev` and `main`.
-To publish an image, run the workflow manually at the verified revision. The workflow tags it
-with the commit SHA and adds the `main` tag when the selected branch is `main`. Select
-**promote to latest** only after verifying the image against the deployed UniPlace backend.
-
-Publishing requires `AWS_ROLE_ARN`, `AWS_REGION` and `AWS_ACCOUNT_ID`. The AWS role must trust
+The Image workflow checks REST and search on pull requests and pushes to `dev` and `main`. It publishes
+`uniplace-ai:<commit>` and `uniplace-ai:main` to Amazon ECR on
+each push to `main`. It needs the `AWS_ROLE_ARN`, `AWS_REGION` and `AWS_ACCOUNT_ID` secrets, and the AWS role must trust
 this repository (`repo:Dev-Forge-Regime/uniplace-ai:*`).
+
+The cluster runs `uniplace-ai:latest` (IBM-1st-Project `deploy/k8s/ai`), which IBM-1st-Project's `dev` pipeline still
+pushes. Move `latest` here only by running the Image workflow by hand with "promote to latest", once the UniPlace
+backend deployed with it matches this service.
