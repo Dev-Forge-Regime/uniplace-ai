@@ -780,3 +780,17 @@ History timestamps without an offset use Asia/Seoul. Values with an offset or a
 trailing Z represent instants and are converted to Seoul time. Date-only records
 from the admin overview use local midnight. The one-hour and 24-hour windows
 include their endpoints and exclude future timestamps.
+
+## Complaint priority
+
+Both values of `LEGACY_EXECUTE_ENABLED` expose a single
+`POST /api/v1/ai/operations/complaint-priority-classification` handler.
+It reads the first nonblank string for each of `comp_title` and `comp_ctnt`,
+including camelCase aliases, from the request body and then from `slots`.
+The result has `importance` (`high`, `medium` or `low`) and `ai_reason`
+(up to 500 characters). Spring keeps both fields for administrators.
+
+Explicit incident reports, such as a suspected gas leak or an active fire,
+can receive immediate high priority without waiting for a model. Routine
+billing and equipment questions keep the standard classification path.
+The label is a review priority. The handler does not dispatch emergency services.

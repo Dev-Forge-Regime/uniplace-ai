@@ -18,11 +18,33 @@ HIGH_KEYWORDS = ["화재", "가스", "폭발", "감전", "긴급", "위험",
                  "쓰러", "의식", "범죄", "폭력", "칼", "자해", "비상", "출동"]
 LOW_KEYWORDS  = ["문의", "건의", "추가", "알려주", "가능한가요", "궁금"]
 
+# 구체적인 사고 징후만 즉시 검토한다. 가스 요금, 경보기 점검 등은 기존 분류를 따른다.
+_IMMEDIATE_DANGER = re.compile(
+    r"가스냄새가?(?:계속)?(?:납|났|난다|나(?:요|고|서|는|네요)|심|진동|느껴|[.!]|$)"
+    r"|가스가?(?:새(?:요|고|는|어|나와)|샙니다|누(?:출|설)이?(?:의심|발생|사고|됐|되고|중|입니다|[.!]|$))"
+    r"|화재가?발생(?!시|대비|예방|훈련|하지않|안|여부)|불이?(?:났|붙었)(?!을때|을경우)"
+    r"|감전(?:됐|되었|당했)|의식이?없(?:어|습|는|고|다)"
+)
+_GAS_TITLE = re.compile(r"가스냄새가?[.!]?$")
+_NO_SMELL = r"(?:안나|안납|나지않|없)"
+_ROUTINE = re.compile(
+    rf"가스(?=냄새가?{_NO_SMELL}|누(?:출|설)경보기점검|비|요금)"
+    r"|화재(?=가?발생(?:시|대비|예방|훈련|하지않|안|여부)|예방교육)"
+)
+
 
 def classify_complain(title: str, content: str) -> dict:
     """
     반환값: {"importance": "high|medium|low", "ai_reason": "한 문장 근거"}
     """
+    heading = "".join(title.split())
+    detail = "".join(content.split())
+    # 제목의 '가스 냄새'를 본문에서 부정해도 다른 사고 징후는 계속 검사한다.
+    if re.match(rf"(?:가스냄새)?가?{_NO_SMELL}", detail):
+        heading = _GAS_TITLE.sub("", heading)
+    if _IMMEDIATE_DANGER.search(heading) or _IMMEDIATE_DANGER.search(detail):
+        return {"importance": "high", "ai_reason": "안전사고 징후가 신고되어 즉시 확인이 필요합니다."}
+
     text = f"{title} {content}"
 
     # 1단계: 키워드 규칙으로 빠르게 판단 (keyword_weight = 0.4)
@@ -37,9 +59,10 @@ def classify_complain(title: str, content: str) -> dict:
     llm_result = _call_llm_with_fallback(title, content)
 
     # 3단계: LLM 실패 시 키워드 결과를 그대로 사용
-    if not llm_result:
+    if not isinstance(llm_result, dict) or not llm_result:
         if keyword_score == 1.0:
-            importance = "high"
+            remaining = _ROUTINE.sub("", f"{heading} {detail}")
+            importance = "high" if any(k in remaining for k in HIGH_KEYWORDS) else "medium"
         elif keyword_score == 0.0:
             importance = "low"
         else:
@@ -48,7 +71,7 @@ def classify_complain(title: str, content: str) -> dict:
 
     # 4단계: 키워드 + LLM 결합
     llm_score = {"high": 1.0, "medium": 0.5, "low": 0.0}.get(
-        llm_result.get("importance", "medium"), 0.5
+        str(llm_result.get("importance", "medium")), 0.5
     )
     final_score = keyword_score * 0.4 + llm_score * 0.6
 
@@ -59,10 +82,10 @@ def classify_complain(title: str, content: str) -> dict:
     else:
         importance = "low"
 
-    return {
-        "importance": importance,
-        "ai_reason": llm_result.get("reason", "AI 분석 완료"),
-    }
+    reason = llm_result.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = "AI 분석 완료"
+    return {"importance": importance, "ai_reason": reason.strip()[:500]}
 
 
 # ── LLM 폴백 체인 ──────────────────────────────────────────────────────────────

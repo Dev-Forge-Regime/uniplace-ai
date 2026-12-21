@@ -5,7 +5,6 @@ AI 라우터 — UNI PLACE FastAPI
 모든 챗봇 요청은 tool_orchestrator로 통합.
 관리자용 분석 기능(anomaly detection 등)만 별도 유지.
 """
-import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Body
@@ -17,7 +16,6 @@ from app.services.anomaly.contract_anomaly import detect_contract_anomaly
 from app.services.rag.retriever import retrieve_context
 from app.services.rag.generator import generate_answer
 
-logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/ai", tags=["ai"])
 
 ERROR_RESPONSES = {400: {"description": "Bad Request"}, 500: {"description": "Internal Server Error"}}
@@ -70,25 +68,3 @@ def contract_anomaly(payload: Dict[str, Any] = Body(...)) -> AiResponse:
     req = _req(payload, "CONTRACT_ANOMALY_DETECTION")
     score, msg, metadata = detect_contract_anomaly(req)
     return AiResponse(answer=msg, confidence=score, metadata=metadata)
-
-
-@router.post("/operations/complaint-priority-classification")
-def complaint_priority(payload: Dict[str, Any] = Body(...)) -> dict:
-    try:
-        from app.services.anomaly.complain_priority_classify import classify_complain
-
-        slots   = payload.get("slots") or {}
-        title   = payload.get("comp_title") or slots.get("comp_title") or ""
-        content = payload.get("comp_ctnt")  or slots.get("comp_ctnt")  or ""
-
-        result = classify_complain(title, content)
-        importance = result.get("importance", "medium")
-        ai_reason  = result.get("ai_reason", "")
-
-        return {
-            "importance": importance,
-            "ai_reason":  ai_reason,
-        }
-    except Exception as e:
-        logger.error("[COMPLAIN_CLASSIFY] Classification failed type=%s", type(e).__name__)
-        return {"importance": "medium", "ai_reason": ""}
