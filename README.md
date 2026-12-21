@@ -5,6 +5,14 @@ UniPlace 본체는 [Dev-Forge-Regime/IBM-1st-Project](https://github.com/Dev-For
 
 > 이 브랜치(`docs/review-guide`)는 코드 리뷰용 안내를 담은 문서 브랜치입니다. 제품 코드는 `main`과 같고, 문서와 이미지만 다릅니다.
 
+## 최신 변경 확인
+
+[AI #19](https://github.com/Dev-Forge-Regime/uniplace-ai/pull/19)와 [본체 #90](https://github.com/Dev-Forge-Regime/IBM-1st-Project/pull/90)을 함께 검증했습니다.
+
+- **계약 이상 탐지** · 위험 점수가 0일 때 그대로 사용합니다. 한국시간과 UTC가 섞인 이력에서도 같은 시각을 기준으로 최근 신청을 집계합니다. [시간대와 경계값 검사](tests/test_contract_anomaly.py)
+- **개인별 조회** · 로그인한 이용자의 정보로 조회하고 내 민원 요약에서 내부 분류와 판단 근거를 제외합니다. [계정 확인 검사](tests/test_personal_lookup_identity.py)
+- **결제와 발주** · 월별 결제 명세서에 환불 내역을 반영하고, 발주 알림이 끊긴 경우 기존 문서를 다시 사용합니다. [명세서 검사](tests/test_monthly_payment_statement.py) · [발주 재시도 검사](tests/test_order_form_retries.py)
+
 ## 1. 하는 일
 
 | 기능 | 설명 |
@@ -144,11 +152,20 @@ docker compose --env-file .env.compose up -d --wait
 
 ### 4-5. 테스트 (확인함)
 
-```bash
-RAG_MANIFEST_PATH=/tmp/rag-manifest.json python -m unittest discover -s tests
-```
+2026년 12월 21일에 `LEGACY_EXECUTE_ENABLED`를 켠 경우와 끈 경우 각각 [FastAPI 테스트 199건](https://github.com/Dev-Forge-Regime/uniplace-ai/actions/runs/50811981922)과 [Spring 연동 테스트 18건](tests/run_spring_wire_contract.py)이 통과했습니다. 두 저장소를 같은 상위 폴더에 두고, Python 가상 환경을 활성화한 뒤 `uniplace-ai` 루트에서 실행합니다. 연동 테스트에는 Java 21이 필요합니다.
 
-120개 테스트가 약 20초에 모두 통과했습니다(Python 3.11, 키 없음, 외부 호출 없음). CI는 `LEGACY_EXECUTE_ENABLED`를 `true`와 `false`로 두 번 돌립니다.
+```bash
+(
+  set -e
+  scratch=$(mktemp -d)
+  for mode in true false; do
+    LEGACY_EXECUTE_ENABLED="$mode" RAG_MANIFEST_PATH="$scratch/$mode.json" \
+      python -m unittest discover -s tests -v
+    LEGACY_EXECUTE_ENABLED="$mode" python tests/run_spring_wire_contract.py \
+      ../IBM-1st-Project/uni-place-backend --max-workers=2
+  done
+)
+```
 
 ### 4-6. 자주 막히는 곳
 
