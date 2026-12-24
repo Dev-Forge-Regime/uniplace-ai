@@ -48,3 +48,13 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         result = response.json()
         self.assertEqual([room["room_id"] for room in result["metadata"]["recommendations"]], [1])
         self.assertIn("총 1개", result["answer"])
+
+    def test_unknown_terms_are_distinct_from_explicit_restrictions(self):
+        rooms = [{"roomId": 1, "parkingCapacity": None, "parking": False},
+                 {"roomId": 2, "parkingCapacity": 0, "petAllowedYn": "N", "roomCapacity": 2},
+                 {"roomId": 3, "parking": True, "petAllowedYn": "Y"}]
+        answer = self.client.post(self.path, json={"items": rooms}).json()["answer"]
+        self.assertIn("정원 미정 | 반려동물 미정 | 주차 미정", answer)
+        self.assertIn("2인 | 반려동물 불가 | 주차 불가", answer)
+        filtered = self.client.post(self.path, json={"items": rooms, "minParkingCapacity": 1}).json()
+        self.assertEqual([r["room_id"] for r in filtered["metadata"]["recommendations"]], [3])

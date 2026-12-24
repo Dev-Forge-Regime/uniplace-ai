@@ -40,8 +40,10 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         item_pet = _to_yes_no(_item_value(room, "pet_allowed_yn", "petAllowedYn"))
         item_status = _item_value(room, "room_st", "roomSt")
         item_parking = _to_int(_item_value(room, "parking_capacity", "parkingCapacity"))
-        if item_parking is None:
-            item_parking = int(_to_bool(room.get("parking")))
+        if "parking_capacity" not in room and "parkingCapacity" not in room:
+            flag = str(room.get("parking")).strip().lower()
+            if flag in {"y", "yes", "true", "1", "n", "no", "false", "0"}:
+                item_parking = int(_to_bool(flag))
 
         if item_status is not None and str(item_status).lower() != "available":
             continue
@@ -65,14 +67,15 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
             continue
         if pet_required and item_pet != pet_required:
             continue
-        if min_parking > 0 and item_parking < min_parking:
+        if min_parking > 0 and (item_parking is None or item_parking < min_parking):
             continue
 
         enriched = dict(room)
         enriched["_rent"] = item_rent
         enriched["_costs"] = costs
         enriched["_popularity"] = _to_int(_item_value(room, "popularity")) or 0
-        enriched["_capacity"] = item_capacity if item_capacity is not None else 0
+        enriched["_capacity"] = item_capacity
+        enriched["_pet"] = item_pet
         enriched["_parking"] = item_parking
         filtered.append(enriched)
 
@@ -105,15 +108,16 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         r_no   = f" {room_no}호" if room_no else ""
         costs  = room["_costs"]
         currency = costs.get("currency")
-        cap    = room["_capacity"]
-        pet    = "가능" if _to_yes_no(_item_value(room, "pet_allowed_yn", "petAllowedYn")) == "Y" else "불가"
-        parking = "가능" if room["_parking"] else "불가"
+        cap = f"{room['_capacity']}인" if room["_capacity"] is not None else "정원 미정"
+        pet = {"Y": "가능", "N": "불가"}.get(room["_pet"], "미정")
+        spaces = room["_parking"]
+        parking = "미정" if spaces is None or spaces < 0 else ("가능" if spaces else "불가")
         rtype  = _item_value(room, "room_type", "roomType") or ""
         parts.append(
             f"{i}. {b_nm}{r_no} | {rtype} | 월세 {_format_cost(costs.get('rent'), currency)}"
             f" | 관리비 {_format_cost(costs.get('managementFee'), currency)}"
             f" | 보증금 {_format_cost(costs.get('refundableDeposit'), currency)}"
-            f" | {cap}인 | 반려동물 {pet} | 주차 {parking}"
+            f" | {cap} | 반려동물 {pet} | 주차 {parking}"
         )
         options.append({"room_id": _item_value(room, "room_id", "roomId"), "rental_costs": costs})
 
