@@ -183,6 +183,25 @@ class OrderFormRetriesTest(unittest.TestCase):
             self.assertEqual(first.result().json()["metadata"]["event_status"]["status"], "sent")
             send.assert_called_once()
 
+    def test_download_denials_are_not_cached_and_aliases_cannot_expose_other_files(self):
+        self.output.mkdir()
+        other = self.output / "other.xlsx"
+        other.write_bytes(b"unrelated")
+        alias = self.output / "purchase_order_alias.xlsx"
+        alias.symlink_to(other)
+        url = f"{self.path}/downloads/"
+        for name, headers, expected in (
+            (alias.name, {}, 401),
+            (alias.name, self.order_headers(), 404),
+            ("purchase_order_bad%00.xlsx", self.order_headers(), 400),
+            ("purchase_order_missing.xlsx", self.order_headers(), 404),
+        ):
+            with self.subTest(name=name, status=expected):
+                response = self.client.get(url + name, headers=headers)
+                self.assertEqual(response.status_code, expected)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                self.assertNotIn(other.read_bytes(), response.content)
+
     def test_order_write_routes_require_the_authenticating_service_and_matching_owner(self):
         suggestion_path = "/api/v1/ai/payments/order-suggestions"
         execute_path = "/api/v1/ai/execute"

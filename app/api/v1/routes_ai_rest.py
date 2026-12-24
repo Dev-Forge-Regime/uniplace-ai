@@ -457,6 +457,8 @@ def _open_order_form(safe_name: str) -> tuple[BinaryIO, int]:
     base_dir = resolve_runtime_path(settings.payment_order_output_dir)
     form = base_dir / safe_name
     _require_active_order_form(form)
+    if form.is_symlink():
+        raise HTTPException(404, "File not found")
     target = form.resolve()
     if target.parent != base_dir.resolve():
         raise HTTPException(404, "File not found")
@@ -464,7 +466,10 @@ def _open_order_form(safe_name: str) -> tuple[BinaryIO, int]:
     # 2. 없으면 백엔드 storage/order_forms에서 찾기
     if not target.exists():
         backend_dir = Path(__file__).resolve().parents[4] / "uni-place-backend" / "storage" / "order_forms"
-        target = (backend_dir / safe_name).resolve()
+        fallback = backend_dir / safe_name
+        if fallback.is_symlink():
+            raise HTTPException(404, "File not found")
+        target = fallback.resolve()
         if target.parent != backend_dir.resolve():
             raise HTTPException(404, "File not found")
 
@@ -487,13 +492,16 @@ def _open_order_form(safe_name: str) -> tuple[BinaryIO, int]:
 def download_payment_order_form(
     file_name: str, x_internal_token: str | None = Header(default=None),
 ) -> StreamingResponse:
-    _require_internal_token(x_internal_token, "Internal document access is unavailable")
-
-    safe_name = Path(file_name).name
-    if safe_name != file_name or not safe_name.lower().startswith("purchase_order_") or not safe_name.lower().endswith(".xlsx"):
-        raise HTTPException(400, "Invalid file name")
     try:
+        _require_internal_token(x_internal_token, "Internal document access is unavailable")
+        safe_name = Path(file_name).name
+        if (safe_name != file_name or "\\" in file_name or any(ord(c) < 32 for c in file_name)
+                or not safe_name.lower().startswith("purchase_order_") or not safe_name.lower().endswith(".xlsx")):
+            raise HTTPException(400, "Invalid file name")
         stream, content_length = _open_order_form(safe_name)
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+        raise
     except OSError:
         raise HTTPException(503, "The stored order form file is unavailable.", headers={"Cache-Control": "no-store"}) from None
 
