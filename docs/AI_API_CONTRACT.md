@@ -127,7 +127,10 @@ Room list and detail responses include `rentalCosts` with `currency: "KRW"`, `un
 FastAPI's dedicated room search copies the supplied components to each recommendation's
 `rental_costs` and returns `rental_costs_source` with the source table and UTC read time.
 The response omits any combined total. A component with a null amount is shown as 미정, and
-an explicit zero is shown as 0원.
+an explicit zero is shown as 0원. The answer includes the supplied floor and room area
+in square metres (㎡). Missing values appear as 층수 미정 and 면적 미정. Rent limits and
+displayed amounts retain fractional values. Send decimal strings when exact precision
+is required. The recommendation metadata keeps the original rental cost values.
 Room availability search accepts `minParkingCapacity`, `minRoomSize`, `maxRoomSize`, `floor`,
 and a rent range. `rentPrice` remains an alias for the upper rent limit. The `option` value
 `주차 가능` or `parking` requires building parking, including when combined with a room option

@@ -3,6 +3,9 @@ from decimal import Decimal, InvalidOperation
 
 from app.schemas.ai_request import AiRequest
 
+_ROOM_TYPE_LABELS = {
+    "SINGLE": "원룸", "DOUBLE": "투룸", "TRIPLE": "쓰리룸", "LOFT": "로프트(복층)", "SHARE": "쉐어",
+}
 _PARKING_OPTIONS = {"parking", "park", "주차", "주차 가능", "주차가능"}
 
 
@@ -10,10 +13,10 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
     building_nm = str(req.get_slot("building_nm") or req.get_slot("buildingNm") or "").strip()
     building_addr = str(req.get_slot("building_addr") or req.get_slot("buildingAddr") or "").strip().lower()
     room_type = _normalize_room_type(req.get_slot("room_type"))
-    max_rent = _to_int(req.get_slot("max_rent_price"))
+    max_rent = _to_decimal(req.get_slot("max_rent_price"))
     if max_rent is None:
-        max_rent = _to_int(req.get_slot("rent_price"))
-    min_rent = _to_int(req.get_slot("min_rent_price"))
+        max_rent = _to_decimal(req.get_slot("rent_price"))
+    min_rent = _to_decimal(req.get_slot("min_rent_price"))
     min_capacity = _to_int(req.get_slot("room_capacity"))
     min_size = _to_decimal(req.get_slot("min_room_size"))
     max_size = _to_decimal(req.get_slot("max_room_size"))
@@ -34,9 +37,12 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         item_addr = str(_item_value(room, "building_addr", "buildingAddr") or "").lower()
         item_room_type = _normalize_room_type(_item_value(room, "room_type", "roomType"))
         costs = _read_costs(room)
-        item_rent = _to_int(costs.get("rent"))
+        item_rent = _to_decimal(costs.get("rent"))
         item_capacity = _to_int(_item_value(room, "room_capacity", "roomCapacity"))
         item_size = _to_decimal(_item_value(room, "room_size", "roomSize"))
+        if item_size is not None and item_size < 0:
+            item_size = None
+        item_floor = _to_int(room.get("floor"))
         item_pet = _to_yes_no(_item_value(room, "pet_allowed_yn", "petAllowedYn"))
         item_status = _item_value(room, "room_st", "roomSt")
         item_parking = _to_int(_item_value(room, "parking_capacity", "parkingCapacity"))
@@ -63,7 +69,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
             continue
         if max_size is not None and (item_size is None or item_size > max_size):
             continue
-        if floor is not None and _to_int(room.get("floor")) != floor:
+        if floor is not None and item_floor != floor:
             continue
         if pet_required and item_pet != pet_required:
             continue
@@ -75,6 +81,9 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         enriched["_costs"] = costs
         enriched["_popularity"] = _to_int(_item_value(room, "popularity")) or 0
         enriched["_capacity"] = item_capacity
+        enriched["_room_type"] = item_room_type
+        enriched["_floor"] = item_floor
+        enriched["_size"] = item_size
         enriched["_pet"] = item_pet
         enriched["_parking"] = item_parking
         filtered.append(enriched)
@@ -82,7 +91,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
     if not filtered:
         cond_parts = []
         if pet_required == "Y": cond_parts.append("반려동물 허용")
-        if max_rent is not None: cond_parts.append(f"월세 {max_rent:,}원 이하")
+        if max_rent is not None: cond_parts.append(f"월세 {_format_decimal(max_rent)}원 이하")
         if building_nm:         cond_parts.append(f"{building_nm}")
         cond_text = ", ".join(cond_parts) if cond_parts else "해당 조건"
         return f"{cond_text}에 맞는 방을 찾지 못했습니다.", []
@@ -92,7 +101,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
 
     cond_parts = []
     if pet_required == "Y": cond_parts.append("반려동물 허용")
-    if max_rent is not None: cond_parts.append(f"월세 {max_rent:,}원 이하")
+    if max_rent is not None: cond_parts.append(f"월세 {_format_decimal(max_rent)}원 이하")
     if building_nm:         cond_parts.append(f"{building_nm}")
     if min_capacity:        cond_parts.append(f"{min_capacity}인 이상")
     cond_text = ", ".join(cond_parts) if cond_parts else "입주 가능"
@@ -112,9 +121,12 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         pet = {"Y": "가능", "N": "불가"}.get(room["_pet"], "미정")
         spaces = room["_parking"]
         parking = "미정" if spaces is None or spaces < 0 else ("가능" if spaces else "불가")
-        rtype  = _item_value(room, "room_type", "roomType") or ""
+        rtype = _ROOM_TYPE_LABELS.get(room["_room_type"], "유형 미정")
+        level = f"{room['_floor']}층" if room["_floor"] is not None else "층수 미정"
+        area = f"{_format_decimal(room['_size'])}㎡" if room["_size"] is not None else "면적 미정"
         parts.append(
-            f"{i}. {b_nm}{r_no} | {rtype} | 월세 {_format_cost(costs.get('rent'), currency)}"
+            f"{i}. {b_nm}{r_no} | {rtype} | {level} | {area}"
+            f" | 월세 {_format_cost(costs.get('rent'), currency)}"
             f" | 관리비 {_format_cost(costs.get('managementFee'), currency)}"
             f" | 보증금 {_format_cost(costs.get('refundableDeposit'), currency)}"
             f" | {cap} | 반려동물 {pet} | 주차 {parking}"
@@ -137,15 +149,21 @@ def _read_costs(room: dict) -> dict:
     }
 
 
+def _format_decimal(amount: Decimal) -> str:
+    text = f"{amount:,f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 def _format_cost(value: object, currency: object) -> str:
-    amount = _to_int(value)
-    if amount is None or not isinstance(currency, str) or len(currency) != 3:
+    amount = _to_decimal(value)
+    if amount is None or not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
         return "미정"
-    return f"{amount:,}원" if currency == "KRW" else f"{amount:,} {currency}"
+    text = _format_decimal(amount)
+    return f"{text}원" if currency == "KRW" else f"{text} {currency}"
 
 
 def _to_int(value: object) -> int | None:
-    if value is None or value == "":
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
         return None
     try:
         return int(value)
@@ -156,7 +174,10 @@ def _to_int(value: object) -> int | None:
 def _to_decimal(value: object) -> Decimal | None:
     try:
         amount = Decimal(str(value))
-        return amount if amount.is_finite() else None
+        # Bound expansion of exponent notation before formatting as fixed point.
+        if amount.is_finite() and abs(amount.as_tuple().exponent) <= 100:
+            return amount
+        return None
     except InvalidOperation:
         return None
 
@@ -170,9 +191,9 @@ def _to_yes_no(value: object) -> str:
     return ""
 
 
-def _rent_distance(rent: int | None, max_rent: int | None) -> int:
+def _rent_distance(rent: Decimal | None, max_rent: Decimal | None) -> Decimal:
     if rent is None or max_rent is None:
-        return 0
+        return Decimal(0)
     return abs(max_rent - rent)
 
 
@@ -198,7 +219,7 @@ def _normalize_room_type(value: object) -> str:
         return "DOUBLE"
     if text in {"THREE_ROOM", "TRIPLE", "THREE", "쓰리룸"}:
         return "TRIPLE"
-    if text == "복층":
+    if text in {"로프트", "복층", "로프트(복층)"}:
         return "LOFT"
     if text == "쉐어":
         return "SHARE"

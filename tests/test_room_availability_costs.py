@@ -48,6 +48,37 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         result = response.json()
         self.assertEqual([room["room_id"] for room in result["metadata"]["recommendations"]], [1])
         self.assertIn("총 1개", result["answer"])
+        self.assertIn("원룸 | 2층 | 22.1㎡", result["answer"])
+
+    def test_compares_floor_and_exact_area_without_guessing_missing_terms(self):
+        rooms = [
+            {"room_id": 1, "floor": -1, "room_size": "22.105000000000000001"},
+            {"roomId": 2, "floor": 0, "roomSize": "0.00"},
+            {"roomId": 3, "floor": False, "roomSize": "NaN"},
+            {"roomId": 4, "floor": 1.5, "roomSize": -12},
+            {"roomId": 5},
+        ]
+        response = self.client.post(self.path, json={"items": rooms})
+        self.assertEqual(response.status_code, 200)
+        answer = response.json()["answer"]
+        self.assertIn("-1층 | 22.105000000000000001㎡", answer)
+        self.assertIn("0층 | 0㎡", answer)
+        self.assertEqual(answer.count("층수 미정 | 면적 미정"), 3)
+
+    def test_fractional_costs_are_checked_against_the_exact_rent_limit(self):
+        costs = {"currency": "KRW", "unit": "major", "rent": "500000.25",
+                 "managementFee": "10000.50", "refundableDeposit": "9007199254740993.01"}
+        rooms = [{"roomId": 1, "rentPrice": 500000.26},
+                 {"roomId": 2, "rentalCosts": costs},
+                 {"roomId": 3, "rentPrice": 400000}]
+        response = self.client.post(self.path, json={"items": rooms, "maxRentPrice": "500000.25"})
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertIn("월세 500,000.25원 이하", data["answer"])
+        self.assertIn("월세 500,000.25원 | 관리비 10,000.5원 | 보증금 9,007,199,254,740,993.01원",
+                      data["answer"])
+        self.assertEqual([r["room_id"] for r in data["metadata"]["recommendations"]], [2, 3])
+        self.assertEqual(data["metadata"]["recommendations"][0]["rental_costs"], costs)
 
     def test_unknown_terms_are_distinct_from_explicit_restrictions(self):
         rooms = [{"roomId": 1, "parkingCapacity": None, "parking": False},
