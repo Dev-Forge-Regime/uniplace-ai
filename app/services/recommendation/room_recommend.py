@@ -6,26 +6,76 @@ from app.schemas.ai_request import AiRequest
 _ROOM_TYPE_LABELS = {
     "SINGLE": "원룸", "DOUBLE": "투룸", "TRIPLE": "쓰리룸", "LOFT": "로프트(복층)", "SHARE": "쉐어",
 }
+_RENT_TYPE_LABELS = {"monthly_rent": "월세", "stay": "단기"}
+_DIRECTION_LABELS = {"n": "북향", "s": "남향", "e": "동향", "w": "서향"}
 _PARKING_OPTIONS = {"parking", "park", "주차", "주차 가능", "주차가능"}
+
+
+def _integer_filter(value: object, label: str, minimum: int | None = None) -> int | None:
+    if value in (None, ""):
+        return None
+    number = _to_int(value)
+    if number is None or not -(2**31) <= number < 2**31:
+        raise ValueError(f"{label} 조건을 정수로 입력해 주세요.")
+    if minimum is not None and number < minimum:
+        raise ValueError(f"{label} 조건을 {minimum} 이상의 정수로 입력해 주세요.")
+    return number
+
+
+def _size_filter(value: object) -> Decimal | None:
+    if value in (None, ""):
+        return None
+    area = _to_decimal(value)
+    if area is None or area < 0:
+        raise ValueError("면적 조건을 0㎡ 이상의 숫자로 입력해 주세요.")
+    return area
 
 
 def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
     building_nm = str(req.get_slot("building_nm") or req.get_slot("buildingNm") or "").strip()
     building_addr = str(req.get_slot("building_addr") or req.get_slot("buildingAddr") or "").strip().lower()
+    try:
+        building_id = _integer_filter(req.get_slot("building_id"), "건물 번호", 1)
+        room_no = _integer_filter(req.get_slot("room_no"), "호수", 1)
+        floor = _integer_filter(req.get_slot("floor"), "층수")
+        min_capacity = _integer_filter(req.get_slot("min_room_capacity"), "최소 정원", 1)
+        if min_capacity is None:
+            min_capacity = _integer_filter(req.get_slot("room_capacity"), "정원", 1)
+        max_capacity = _integer_filter(req.get_slot("max_room_capacity"), "최대 정원", 1)
+        min_parking = _integer_filter(req.get_slot("min_parking_capacity"), "주차 대수", 0)
+        min_size = _size_filter(req.get_slot("min_room_size"))
+        max_size = _size_filter(req.get_slot("max_room_size"))
+    except ValueError as error:
+        return str(error), []
+    if min_capacity is not None and max_capacity is not None and min_capacity > max_capacity:
+        return "최소 정원이 최대 정원보다 큽니다. 인원 범위를 다시 입력해 주세요.", []
+    if min_size is not None and max_size is not None and min_size > max_size:
+        return "최소 면적이 최대 면적보다 큽니다. 면적 범위를 다시 입력해 주세요.", []
+
     room_type = _normalize_room_type(req.get_slot("room_type"))
-    min_capacity = _to_int(req.get_slot("room_capacity"))
-    min_size = _to_decimal(req.get_slot("min_room_size"))
-    max_size = _to_decimal(req.get_slot("max_room_size"))
-    floor = _to_int(req.get_slot("floor"))
-    pet_required = _to_yes_no(req.get_slot("pet_allowed_yn") or req.get_slot("petAllowedYn"))
+    rent_type = _option(req.get_slot("rent_type"))
+    direction = _option(req.get_slot("sun_direction"))
+    pet_value = req.get_slot("pet_allowed_yn")
+    pet_required = _to_yes_no(pet_value)
+    if room_type and room_type not in _ROOM_TYPE_LABELS:
+        return "방 유형을 다시 선택해 주세요.", []
+    if rent_type and rent_type not in _RENT_TYPE_LABELS:
+        return "임대 유형을 월세 또는 단기로 선택해 주세요.", []
+    if direction and direction not in _DIRECTION_LABELS:
+        return "방향을 동향, 서향, 남향, 북향 중에서 선택해 주세요.", []
+    if pet_value not in (None, "") and not pet_required:
+        return "반려동물 허용 여부를 다시 선택해 주세요.", []
     option_text = str(req.get_slot("option") or "").lower()
-    min_parking = _to_int(req.get_slot("min_parking_capacity")) or 0
     if _PARKING_OPTIONS.intersection(re.split(r"\s*[,;/]\s*", option_text.strip())):
-        min_parking = max(min_parking, 1)
+        min_parking = max(min_parking or 0, 1)
 
     cond_parts = []
-    if pet_required == "Y":
-        cond_parts.append("반려동물 허용")
+    if rent_type:
+        cond_parts.append(_RENT_TYPE_LABELS[rent_type])
+    if direction:
+        cond_parts.append(_DIRECTION_LABELS[direction])
+    if pet_required:
+        cond_parts.append("반려동물 허용" if pet_required == "Y" else "반려동물 불가")
     budget = {}
     for slot, component, label in (
         ("rent_price", "rent", "월세"),
@@ -53,8 +103,14 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         cond_parts.append(" ".join(limits))
     if building_nm:
         cond_parts.append(building_nm)
+    if room_no is not None:
+        cond_parts.append(f"{room_no}호")
+    if floor is not None:
+        cond_parts.append(f"{floor}층")
     if min_capacity:
         cond_parts.append(f"{min_capacity}인 이상")
+    if max_capacity:
+        cond_parts.append(f"{max_capacity}인 이하")
     cond_text = ", ".join(cond_parts) if cond_parts else "입주 가능"
 
     source_items = _load_items(req)
@@ -74,14 +130,21 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
             item_size = None
         item_floor = _to_int(room.get("floor"))
         item_pet = _to_yes_no(_item_value(room, "pet_allowed_yn", "petAllowedYn"))
-        item_status = _item_value(room, "room_st", "roomSt")
         item_parking = _to_int(_item_value(room, "parking_capacity", "parkingCapacity"))
         if "parking_capacity" not in room and "parkingCapacity" not in room:
             flag = str(room.get("parking")).strip().lower()
             if flag in {"y", "yes", "true", "1", "n", "no", "false", "0"}:
                 item_parking = int(_to_bool(flag))
 
-        if item_status is not None and str(item_status).lower() != "available":
+        if any(_option(room[key]) != "available" for key in ("room_st", "roomSt") if key in room):
+            continue
+        if building_id is not None and _to_int(_item_value(room, "building_id", "buildingId")) != building_id:
+            continue
+        if room_no is not None and _to_int(_item_value(room, "room_no", "roomNo")) != room_no:
+            continue
+        if rent_type and _option(_item_value(room, "rent_type", "rentType")) != rent_type:
+            continue
+        if direction and _option(_item_value(room, "sun_direction", "sunDirection")) != direction:
             continue
         if building_nm and building_nm.lower() not in item_nm:
             continue
@@ -91,7 +154,9 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
             continue
         if budget and not _within_budget(costs, budget):
             continue
-        if min_capacity and (item_capacity is None or item_capacity < min_capacity):
+        if min_capacity is not None and (item_capacity is None or item_capacity < min_capacity):
+            continue
+        if max_capacity is not None and (item_capacity is None or item_capacity < 1 or item_capacity > max_capacity):
             continue
         if min_size is not None and (item_size is None or item_size < min_size):
             continue
@@ -101,7 +166,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
             continue
         if pet_required and item_pet != pet_required:
             continue
-        if min_parking > 0 and (item_parking is None or item_parking < min_parking):
+        if min_parking is not None and (item_parking is None or item_parking < min_parking):
             continue
 
         enriched = dict(room)
@@ -130,8 +195,8 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
     options = []
     for i, room in enumerate(top, 1):
         b_nm   = _item_value(room, "building_nm", "buildingNm") or "알 수 없음"
-        room_no = _item_value(room, "room_no", "roomNo")
-        r_no   = f" {room_no}호" if room_no else ""
+        number = _item_value(room, "room_no", "roomNo")
+        r_no   = f" {number}호" if number else ""
         costs  = room["_costs"]
         currency = costs.get("currency") if costs.get("unit") == "major" else None
         cap = f"{room['_capacity']}인" if room["_capacity"] is not None else "정원 미정"
@@ -196,6 +261,10 @@ def _format_cost(value: object, currency: object) -> str:
 def _to_int(value: object) -> int | None:
     if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
         return None
+    if isinstance(value, Decimal) and (not value.is_finite() or value != value.to_integral_value()):
+        return None
+    if isinstance(value, str) and not re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        return None
     try:
         return int(value)
     except (TypeError, ValueError, OverflowError):
@@ -214,7 +283,7 @@ def _to_decimal(value: object) -> Decimal | None:
 
 
 def _to_yes_no(value: object) -> str:
-    text = str(value or "").strip().upper()
+    text = str(value).strip().upper()
     if text in {"Y", "YES", "TRUE"}:
         return "Y"
     if text in {"N", "NO", "FALSE"}:
@@ -242,8 +311,12 @@ def _item_value(item: dict, *keys: str) -> object:
     return None
 
 
+def _option(value: object) -> str:
+    return "" if value is None else str(value).strip().lower()
+
+
 def _normalize_room_type(value: object) -> str:
-    text = str(value or "").strip().upper()
+    text = _option(value).upper()
     if text in {"ONE_ROOM", "SINGLE", "ONE", "원룸"}:
         return "SINGLE"
     if text in {"TWO_ROOM", "DOUBLE", "TWO", "투룸"}:

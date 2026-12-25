@@ -137,6 +137,22 @@ and a rent range. `rentPrice` remains an alias for the upper rent limit. The `op
 such as `desk, parking`. Spring ranks available rooms within the budget before taking the first
 page and passes the count of matching rooms. FastAPI shows up to five recommendations.
 
+The structured search matches all filters in the existing `slots` together. Slot names
+and candidate fields may use camelCase or snake_case. `buildingId` and `roomNo` require
+exact positive integers. `buildingNm` matches part of the building name. `floor` accepts
+zero and negative floors. `rentType` accepts `monthly_rent` or `stay`, and `sunDirection`
+accepts `n`, `s`, `e` or `w`. These filters combine with `roomType` and `petAllowedYn`.
+`minRoomCapacity` and `maxRoomCapacity` are inclusive positive occupancy limits.
+`roomCapacity` still supplies the lower bound if `minRoomCapacity` is absent.
+Area and parking limits must be nonnegative. Even a parking limit
+of zero requires a known capacity. Legacy `parking: true` confirms one space when
+the capacity field is absent. A room must have a known value for each requested filter.
+Older candidates may omit `roomSt`. If supplied, it must be `available`. FastAPI returns an explanation
+and an empty list for invalid integer filters or reversed ranges. Spring rejects malformed
+integer filters before querying rooms. The web client includes these filters in budget
+recommendations only when the user selects 검색 조건도 적용. It checks the latest public
+details and shows up to three matches in recommendation order.
+
 In the existing room search `slots`, Spring can also set `minDeposit`, `maxDeposit`,
 `minManageFee` and `maxManageFee` or their snake_case equivalents. Each limit is inclusive
 and applies to its own cost in won. A zero limit is active. Missing limits leave that cost
