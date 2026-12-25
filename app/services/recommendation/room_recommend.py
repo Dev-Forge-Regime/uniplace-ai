@@ -13,10 +13,6 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
     building_nm = str(req.get_slot("building_nm") or req.get_slot("buildingNm") or "").strip()
     building_addr = str(req.get_slot("building_addr") or req.get_slot("buildingAddr") or "").strip().lower()
     room_type = _normalize_room_type(req.get_slot("room_type"))
-    max_rent = _to_decimal(req.get_slot("max_rent_price"))
-    if max_rent is None:
-        max_rent = _to_decimal(req.get_slot("rent_price"))
-    min_rent = _to_decimal(req.get_slot("min_rent_price"))
     min_capacity = _to_int(req.get_slot("room_capacity"))
     min_size = _to_decimal(req.get_slot("min_room_size"))
     max_size = _to_decimal(req.get_slot("max_room_size"))
@@ -27,9 +23,43 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
     if _PARKING_OPTIONS.intersection(re.split(r"\s*[,;/]\s*", option_text.strip())):
         min_parking = max(min_parking, 1)
 
+    cond_parts = []
+    if pet_required == "Y":
+        cond_parts.append("반려동물 허용")
+    budget = {}
+    for slot, component, label in (
+        ("rent_price", "rent", "월세"),
+        ("manage_fee", "managementFee", "관리비"),
+        ("deposit", "refundableDeposit", "보증금"),
+    ):
+        lower = req.get_slot(f"min_{slot}")
+        upper = req.get_slot(f"max_{slot}")
+        if slot == "rent_price" and upper in (None, ""):
+            upper = req.get_slot("rent_price")
+        if lower in (None, "") and upper in (None, ""):
+            continue
+        minimum, maximum = _to_decimal(lower), _to_decimal(upper)
+        if ((lower not in (None, "") and (minimum is None or minimum < 0))
+                or (upper not in (None, "") and (maximum is None or maximum < 0))):
+            return f"{label} 조건을 0원 이상의 금액으로 입력해 주세요.", []
+        if minimum is not None and maximum is not None and minimum > maximum:
+            return f"{label} 최솟값이 최댓값보다 큽니다. 금액 범위를 다시 입력해 주세요.", []
+        budget[component] = (minimum, maximum)
+        limits = [label]
+        if minimum is not None:
+            limits.append(f"{_format_decimal(minimum)}원 이상")
+        if maximum is not None:
+            limits.append(f"{_format_decimal(maximum)}원 이하")
+        cond_parts.append(" ".join(limits))
+    if building_nm:
+        cond_parts.append(building_nm)
+    if min_capacity:
+        cond_parts.append(f"{min_capacity}인 이상")
+    cond_text = ", ".join(cond_parts) if cond_parts else "입주 가능"
+
     source_items = _load_items(req)
     if not source_items:
-        return "현재 조건에서 조회 가능한 방 정보가 없습니다.", []
+        return f"[{cond_text}] 현재 조건에서 조회 가능한 방 정보가 없습니다.", []
 
     filtered = []
     for room in source_items:
@@ -59,9 +89,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
             continue
         if room_type and room_type != item_room_type:
             continue
-        if max_rent is not None and (item_rent is None or item_rent > max_rent):
-            continue
-        if min_rent is not None and (item_rent is None or item_rent < min_rent):
+        if budget and not _within_budget(costs, budget):
             continue
         if min_capacity and (item_capacity is None or item_capacity < min_capacity):
             continue
@@ -89,22 +117,11 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         filtered.append(enriched)
 
     if not filtered:
-        cond_parts = []
-        if pet_required == "Y": cond_parts.append("반려동물 허용")
-        if max_rent is not None: cond_parts.append(f"월세 {_format_decimal(max_rent)}원 이하")
-        if building_nm:         cond_parts.append(f"{building_nm}")
-        cond_text = ", ".join(cond_parts) if cond_parts else "해당 조건"
-        return f"{cond_text}에 맞는 방을 찾지 못했습니다.", []
+        return f"[{cond_text}] 조건에 맞는 방을 찾지 못했습니다.", []
 
+    max_rent = budget.get("rent", (None, None))[1]
     filtered.sort(key=lambda r: (r["_rent"] is None, _rent_distance(r["_rent"], max_rent), -r["_popularity"]))
     top = filtered[:5]
-
-    cond_parts = []
-    if pet_required == "Y": cond_parts.append("반려동물 허용")
-    if max_rent is not None: cond_parts.append(f"월세 {_format_decimal(max_rent)}원 이하")
-    if building_nm:         cond_parts.append(f"{building_nm}")
-    if min_capacity:        cond_parts.append(f"{min_capacity}인 이상")
-    cond_text = ", ".join(cond_parts) if cond_parts else "입주 가능"
 
     matched_count = _to_int(req.get_slot("matched_room_count"))
     if matched_count is None or len(filtered) != len(source_items) or matched_count < len(filtered):
@@ -116,7 +133,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         room_no = _item_value(room, "room_no", "roomNo")
         r_no   = f" {room_no}호" if room_no else ""
         costs  = room["_costs"]
-        currency = costs.get("currency")
+        currency = costs.get("currency") if costs.get("unit") == "major" else None
         cap = f"{room['_capacity']}인" if room["_capacity"] is not None else "정원 미정"
         pet = {"Y": "가능", "N": "불가"}.get(room["_pet"], "미정")
         spaces = room["_parking"]
@@ -141,12 +158,26 @@ def _read_costs(room: dict) -> dict:
     if isinstance(costs, dict):
         return costs
     return {
-        "currency": "KRW",
-        "unit": "major",
+        "currency": room.get("currency", "KRW"),
+        "unit": room.get("unit", "major"),
         "rent": _item_value(room, "rent_price", "rentPrice"),
         "managementFee": _item_value(room, "manage_fee", "manageFee"),
         "refundableDeposit": room.get("deposit"),
     }
+
+
+def _within_budget(costs: dict, budget: dict[str, tuple[Decimal | None, Decimal | None]]) -> bool:
+    if costs.get("currency") != "KRW" or costs.get("unit") != "major":
+        return False
+    for component, (minimum, maximum) in budget.items():
+        value = _to_decimal(costs.get(component))
+        if value is None or value < 0:
+            return False
+        if minimum is not None and value < minimum:
+            return False
+        if maximum is not None and value > maximum:
+            return False
+    return True
 
 
 def _format_decimal(amount: Decimal) -> str:

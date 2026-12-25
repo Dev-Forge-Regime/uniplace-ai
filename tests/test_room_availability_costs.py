@@ -80,6 +80,68 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         self.assertEqual([r["room_id"] for r in data["metadata"]["recommendations"]], [2, 3])
         self.assertEqual(data["metadata"]["recommendations"][0]["rental_costs"], costs)
 
+    def test_all_three_cost_ranges_are_inclusive_and_count_only_verified_matches(self):
+        first = {"currency": "KRW", "unit": "major", "rent": 500000,
+                 "managementFee": "10000.01", "refundableDeposit": "9007199254740993.02"}
+        second = {**first, "managementFee": "10000.02", "refundableDeposit": "9007199254740993.01"}
+        rooms = [{"roomId": 1, "rentalCosts": first, "deposit": 0, "manageFee": 0},
+                 {"room_id": 2, "rental_costs": second}]
+        for number, override in enumerate((
+            {"rent": "500000.01"}, {"managementFee": 10000}, {"managementFee": "10000.021"},
+            {"refundableDeposit": "9007199254740993.009"}, {"refundableDeposit": "9007199254740993.03"},
+            {"refundableDeposit": None}, {"managementFee": None},
+        ), 3):
+            rooms.append({"roomId": number, "rentalCosts": {**first, **override},
+                          "deposit": first["refundableDeposit"], "manageFee": first["managementFee"]})
+        response = self.client.post(self.path, json={"slots": {
+            "maxRentPrice": 500000, "minManageFee": "10000.01", "max_manage_fee": "10000.02",
+            "min_deposit": "9007199254740993.01", "maxDeposit": "9007199254740993.02",
+            "matchedRoomCount": 83, "items": rooms,
+        }})
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["metadata"]["recommendations"], [
+            {"room_id": 1, "rental_costs": first}, {"room_id": 2, "rental_costs": second},
+        ])
+        self.assertIn("총 2개", result["answer"])
+        self.assertIn("관리비 10,000.01원 이상 10,000.02원 이하", result["answer"])
+        self.assertIn("보증금 9,007,199,254,740,993.01원 이상 9,007,199,254,740,993.02원 이하",
+                      result["answer"])
+
+    def test_zero_limits_do_not_constrain_other_missing_costs(self):
+        rooms = [{"roomId": 1, "deposit": 0}, {"roomId": 2, "manageFee": 0},
+                 {"roomId": 3, "manage_fee": 0, "deposit": 0}, {"roomId": 4}]
+        for limits, ids in (({"max_deposit": 0}, [1, 3]), ({"maxManageFee": 0}, [2, 3]),
+                            ({"minDeposit": 0, "min_manage_fee": 0}, [3]), ({"minDeposit": None}, [1, 2, 3, 4])):
+            with self.subTest(limits=limits):
+                result = self.client.post(self.path, json={"slots": {**limits, "items": rooms}}).json()
+                self.assertEqual([r["room_id"] for r in result["metadata"]["recommendations"]], ids)
+
+    def test_won_limits_reject_mismatched_units_and_unverified_amounts(self):
+        costs = {"currency": "KRW", "unit": "major", "managementFee": 0}
+        rooms = [{"roomId": index, "rentalCosts": {**costs, **override}, "manageFee": 0}
+                 for index, override in enumerate((
+                     {"currency": "USD"}, {"unit": "minor"}, {"currency": None}, {"unit": None},
+                     {"managementFee": "NaN"}, {"managementFee": -1}, {"managementFee": False},
+                 ), 1)]
+        result = self.client.post(self.path, json={"slots": {"items": rooms, "maxManageFee": 0}}).json()
+        self.assertEqual(result["metadata"]["recommendations"], [])
+        self.assertIn("관리비 0원 이하", result["answer"])
+        self.assertIn("찾지 못했습니다", result["answer"])
+
+    def test_invalid_limits_request_correction_even_without_candidates(self):
+        for limits, message in (
+            ({"minDeposit": "0.01", "max_deposit": 0}, "보증금 최솟값이 최댓값보다 큽니다"),
+            ({"min_manage_fee": 5, "maxManageFee": 4}, "관리비 최솟값이 최댓값보다 큽니다"),
+            ({"minRentPrice": "1.1", "rentPrice": 1}, "월세 최솟값이 최댓값보다 큽니다"),
+            ({"minDeposit": -1}, "보증금 조건을 0원 이상"),
+            ({"max_manage_fee": "NaN"}, "관리비 조건을 0원 이상"),
+        ):
+            with self.subTest(limits=limits):
+                result = self.client.post(self.path, json={"slots": {**limits, "items": []}}).json()
+                self.assertEqual(result["metadata"]["recommendations"], [])
+                self.assertIn(message, result["answer"])
+
     def test_unknown_terms_are_distinct_from_explicit_restrictions(self):
         rooms = [{"roomId": 1, "parkingCapacity": None, "parking": False},
                  {"roomId": 2, "parkingCapacity": 0, "petAllowedYn": "N", "roomCapacity": 2},

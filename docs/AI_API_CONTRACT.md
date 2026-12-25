@@ -137,6 +137,17 @@ and a rent range. `rentPrice` remains an alias for the upper rent limit. The `op
 such as `desk, parking`. Spring ranks available rooms within the budget before taking the first
 page and passes the count of matching rooms. FastAPI shows up to five recommendations.
 
+In the existing room search `slots`, Spring can also set `minDeposit`, `maxDeposit`,
+`minManageFee` and `maxManageFee` or their snake_case equivalents. Each limit is inclusive
+and applies to its own cost in won. A zero limit is active. Missing limits leave that cost
+unrestricted. A negative or invalid limit, or a minimum above the maximum, returns no
+recommendations and asks the caller to correct the affected range. FastAPI checks
+the requested components in `rental_costs` or `rentalCosts`
+using `currency` KRW and `unit` major. For older rooms without a cost object, the values come
+from `rentPrice`, `manageFee` and `deposit` in won. A room with an unknown amount for a
+requested component cannot satisfy that limit. When FastAPI excludes a supplied candidate,
+it reports the remaining count before selecting up to five rooms.
+
 The payment history and summary expose `paymentAmounts` with `currency`, `unit: "major"`,
 `requested`, and `captured`. Payment amounts are exact decimal strings, and unavailable amounts
 are null. Spring reads the signed-in account's payment and sends `payment_amounts` and
