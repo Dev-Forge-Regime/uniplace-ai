@@ -127,12 +127,42 @@ Room list and detail responses include `rentalCosts` with `currency: "KRW"`, `un
 FastAPI's dedicated room search copies the supplied components to each recommendation's
 `rental_costs` and returns `rental_costs_source` with the source table and UTC read time.
 The response omits any combined total. A component with a null amount is shown as 미정, and
-an explicit zero is shown as 0원.
+an explicit zero is shown as 0원. The answer includes the supplied floor and room area
+in square metres (㎡). Missing values appear as 층수 미정 and 면적 미정. Rent limits and
+displayed amounts retain fractional values. Send decimal strings when exact precision
+is required. The recommendation metadata keeps the original rental cost values.
 Room availability search accepts `minParkingCapacity`, `minRoomSize`, `maxRoomSize`, `floor`,
 and a rent range. `rentPrice` remains an alias for the upper rent limit. The `option` value
 `주차 가능` or `parking` requires building parking, including when combined with a room option
 such as `desk, parking`. Spring ranks available rooms within the budget before taking the first
 page and passes the count of matching rooms. FastAPI shows up to five recommendations.
+
+The structured search matches all filters in the existing `slots` together. Slot names
+and candidate fields may use camelCase or snake_case. `buildingId` and `roomNo` require
+exact positive integers. `buildingNm` matches part of the building name. `floor` accepts
+zero and negative floors. `rentType` accepts `monthly_rent` or `stay`, and `sunDirection`
+accepts `n`, `s`, `e` or `w`. These filters combine with `roomType` and `petAllowedYn`.
+`minRoomCapacity` and `maxRoomCapacity` are inclusive positive occupancy limits.
+`roomCapacity` still supplies the lower bound if `minRoomCapacity` is absent.
+Area and parking limits must be nonnegative. Even a parking limit
+of zero requires a known capacity. Legacy `parking: true` confirms one space when
+the capacity field is absent. A room must have a known value for each requested filter.
+Older candidates may omit `roomSt`. If supplied, it must be `available`. FastAPI returns an explanation
+and an empty list for invalid integer filters or reversed ranges. Spring rejects malformed
+integer filters before querying rooms. The web client includes these filters in budget
+recommendations only when the user selects 검색 조건도 적용. It checks the latest public
+details and shows up to three matches in recommendation order.
+
+In the existing room search `slots`, Spring can also set `minDeposit`, `maxDeposit`,
+`minManageFee` and `maxManageFee` or their snake_case equivalents. Each limit is inclusive
+and applies to its own cost in won. A zero limit is active. Missing limits leave that cost
+unrestricted. A negative or invalid limit, or a minimum above the maximum, returns no
+recommendations and asks the caller to correct the affected range. FastAPI checks
+the requested components in `rental_costs` or `rentalCosts`
+using `currency` KRW and `unit` major. For older rooms without a cost object, the values come
+from `rentPrice`, `manageFee` and `deposit` in won. A room with an unknown amount for a
+requested component cannot satisfy that limit. When FastAPI excludes a supplied candidate,
+it reports the remaining count before selecting up to five rooms.
 
 The payment history and summary expose `paymentAmounts` with `currency`, `unit: "major"`,
 `requested`, and `captured`. Payment amounts are exact decimal strings, and unavailable amounts
