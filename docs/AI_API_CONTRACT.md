@@ -101,6 +101,9 @@ queries when no fixed slot can meet the time criteria. `srStartAt` and `srEndAt`
 or an explicit UTC offset. Spring normalizes offset timestamps to Seoul before checking contract dates.
 FastAPI verifies the candidate date, capacity, and chronological start and end, and checks the duration
 when supplied. Its answer displays Korea time while `metadata.recommendations` preserves supplied times.
+An explicit `available_slots` or `availableSlots` list takes precedence over the item's own times, even
+when empty. Legacy items without either field still use the item's start and end. A full `srStartAt`
+timestamp excludes earlier slots and supplies the Seoul calendar date if `date` is absent.
 The frontend keeps the original criteria with each answer, then opens the booking form with the selected
 building, space, date, slot, and party size. The manual booking link keeps the requested date and party
 size. The form fetches current availability and lets the tenant pick another slot when necessary.

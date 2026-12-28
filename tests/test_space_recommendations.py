@@ -45,6 +45,35 @@ class StructuredSpaceRecommendationTest(unittest.TestCase):
         self.assertEqual([option["start_at"] for option in options], [self.slot["start_at"]])
         self.assertEqual(self.post(items=[{**item, "available_slots": [old]}])["metadata"]["recommendations"], [])
 
+    def test_explicit_slot_lists_override_the_representative_time_in_both_spellings(self):
+        item = {"spaceId": 1, "buildingId": 2, "spaceNm": "회의실",
+                "startAt": self.day + "T09:00", "endAt": self.day + "T10:00"}
+        available = {"startAt": self.slot["start_at"], "endAt": self.slot["end_at"]}
+        for key in ("available_slots", "availableSlots"):
+            with self.subTest(key=key):
+                result = self.post(items=[{**item, key: [available]}])
+                self.assertEqual(result["metadata"]["recommendations"], [
+                    {"space_id": 1, "building_id": 2, "space_name": "회의실", **self.slot}
+                ])
+                for unavailable in ([], None, "invalid"):
+                    empty = self.post(items=[{**item, key: unavailable}])
+                    self.assertEqual(empty["metadata"]["recommendations"], [])
+
+    def test_offset_start_excludes_earlier_slots_and_other_days_without_a_separate_date(self):
+        day = datetime.fromisoformat(self.day)
+        next_day = (day + timedelta(days=1)).date().isoformat()
+        requested = (day - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%MZ")  # 08:30 in Seoul
+        earlier = {"start_at": self.day + "T08:00", "end_at": self.day + "T10:00"}
+        later = {"start_at": next_day + "T10:00", "end_at": next_day + "T12:00"}
+        items = [
+            {"space_id": 1, "building_id": 2, "available_slots": [earlier, self.slot]},
+            {"space_id": 2, "building_id": 2, **later},
+        ]
+        result = self.post(srStartAt=requested, items=items)
+        self.assertEqual(result["metadata"]["recommendations"], [
+            {"space_id": 1, "building_id": 2, "space_name": "공용시설", **self.slot}
+        ])
+
     def test_filters_candidates_by_requested_date_and_headcount(self):
         next_day = (datetime.fromisoformat(self.day).date() + timedelta(days=1)).isoformat()
         wrong_date = {"start_at": next_day + "T10:00", "end_at": next_day + "T12:00"}
