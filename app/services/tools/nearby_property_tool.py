@@ -14,6 +14,7 @@
 
 import json
 import logging
+import math
 import os
 import statistics
 import urllib.error
@@ -21,6 +22,9 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime
+
+from app.core.business_time import SEOUL
+from app.services.tools.market_district import market_district
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +35,8 @@ NEARBY_PROPERTY_TOOL_DEFINITION = {
     "function": {
         "name": "nearby_property_search",
         "description": (
-            "특정 주소 반경 3km 내 외부 부동산 매물을 분석해 "
-            "UNI PLACE 방의 적정 임대료 범위·근거표·유사 매물 사진을 제공합니다. "
+            "주소에 해당하는 시군구의 국토부 실거래 자료를 분석해 "
+            "UNI PLACE 방의 추천 월 임대료 범위·근거표·비교 자료을 제공합니다. "
             "가격 추천, 시세 비교 요청 시 반드시 사용하세요. "
             "먼저 query_database로 방 정보(building_addr, room_size, rent_price, rent_type)를 조회한 뒤 호출하세요. "
             "서버가 국토부 실거래가를 직접 수집하여 즉시 리포트를 반환합니다."
@@ -43,10 +47,11 @@ NEARBY_PROPERTY_TOOL_DEFINITION = {
                 "address":          {"type": "string",  "description": "building 테이블 building_addr 값."},
                 "room_type":        {"type": "string",  "enum": ["one_room","two_room","three_room","loft","share","all"]},
                 "rent_type":        {"type": "string",  "enum": ["monthly_rent","jeonse","all"]},
-                "room_size_sqm":    {"type": "number",  "description": "rooms.room_size(㎡). ±35% 범위 필터."},
+                "room_size_sqm":    {"type": "number",  "description": "rooms.room_size(㎡). ±25% 범위 필터."},
                 "current_price_wan":{"type": "number",  "description": "현재 임대료(만원). 시세 비교 기준."},
+                "deposit_wan":      {"type": "number", "description": "현재 보증금(만원). 미입력은 생략."},
                 "room_id":          {"type": "integer", "description": "rooms.room_id. 리포트 식별용."},
-                "radius_km":        {"type": "number",  "description": "검색 반경(km). 기본 3.", "default": 3},
+                "radius_km":        {"type": "number",  "description": "기존 요청 호환용. 시군구 조회에는 거리 제한을 적용하지 않음.", "default": 3},
             },
             "required": ["address", "room_type", "rent_type"],
         },
@@ -176,68 +181,7 @@ def _geocode_offline(address: str):
 
 # ─── 국토부 실거래가 API ──────────────────────────────────────────────────────
 
-# 법정동코드 매핑 (상위 지역만 — 세부 동은 하위 코드로 자동 커버)
-_LAWD_CD: list[tuple[list[str], str]] = [
-    (["강남구","강남","역삼","선릉","삼성","개포"],    "11680"),
-    (["서초구","서초","방배","반포","잠원"],            "11650"),
-    (["송파구","송파","잠실","가락","문정","위례"],     "11710"),
-    (["강동구","강동","천호","암사","길동"],            "11740"),
-    (["마포구","마포","홍대","합정","상수","망원","연남"],"11440"),
-    (["용산구","용산","이태원","한남","후암","삼각지"],  "11170"),
-    (["종로구","종로","혜화","대학로","경복궁","인사동"],"11110"),
-    (["중구","명동","을지로","충무로","신당"],           "11140"),
-    (["성동구","성수","왕십리","금호","옥수"],           "11200"),
-    (["광진구","건대","뚝섬","구의","자양"],             "11215"),
-    (["동대문구","동대문","신설","청량리","회기"],       "11230"),
-    (["중랑구","중랑","상봉","면목","망우"],             "11260"),
-    (["성북구","성북","길음","돈암","정릉"],             "11290"),
-    (["강북구","강북","수유","미아","번동"],             "11305"),
-    (["도봉구","도봉","창동","방학","쌍문"],             "11320"),
-    (["노원구","노원","공릉","월계","상계","중계"],      "11350"),
-    (["은평구","은평","연신내","불광","응암","녹번"],    "11380"),
-    (["서대문구","서대문","신촌","홍제","이화","북아현"],"11410"),
-    (["양천구","양천","목동","신정","신월"],             "11470"),
-    (["강서구","강서","마곡","화곡","발산","등촌"],      "11500"),
-    (["구로구","구로","신도림","오류","개봉"],           "11530"),
-    (["금천구","금천","독산","시흥","가산"],             "11545"),
-    (["영등포구","영등포","여의도","당산","문래","대림"],"11560"),
-    (["동작구","동작","사당","노량진","흑석","상도"],    "11590"),
-    (["관악구","관악","신림","봉천","낙성대","서원"],    "11620"),
-    # 경기
-    (["수원"],   "41111"),
-    (["성남"],   "41131"),
-    (["안양"],   "41171"),
-    (["부천"],   "41190"),
-    (["고양"],   "41281"),
-    (["용인"],   "41461"),
-    (["화성"],   "41590"),
-    (["의정부"], "41150"),
-    (["광명"],   "41210"),
-    (["남양주"], "41360"),
-    (["하남"],   "41450"),
-    # 인천
-    (["인천","부평","계양","연수","송도","구월"], "28110"),
-    # 광역시
-    (["부산","해운대","서면","남포","동래"],  "26110"),
-    (["대구","수성","중구","달서","북구"],    "27110"),
-    (["대전","유성","둔산","서구"],           "30110"),
-    (["광주","북구","서구","상무"],           "29110"),
-    (["울산","남구","태화"],                  "31110"),
-    (["세종","나성","보람"],                  "36110"),
-]
-
-
-def _get_lawd_cd(address: str) -> str:
-    """주소에서 법정동코드(5자리) 추출."""
-    for keywords, code in _LAWD_CD:
-        if any(kw in address for kw in keywords):
-            return code
-    if any(k in address for k in ["서울", "Seoul"]):
-        return "11110"   # 종로구 기본
-    return "11680"       # 강남구 기본
-
-
-def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all") -> list[dict]:
+def _fetch_molit(lawd_cd: str, rent_type: str, size_sqm, room_type: str = "all") -> list[dict]:
     """국토부 실거래가 API (최근 3개월).
 
     엔드포인트:
@@ -250,9 +194,6 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
     - 아파트:   보증금액, 월세, 전용면적, 층, 법정동, 지번, 아파트
     - 연립:     보증금액, 월세, 전용면적, 층, 법정동, 지번, 연립다세대
     """
-    import os
-    import xml.etree.ElementTree as ET
-
     # ── API 키 로드 (settings → os.environ 순서) ─────────────────────────
     api_key = ""
     try:
@@ -267,8 +208,7 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
         logger.warning("[NearbyTool/국토부] MOLIT_API_KEY 없음 — 조회 불가")
         return []
 
-    lawd_cd = _get_lawd_cd(address)
-    now = datetime.now()
+    now = datetime.now(SEOUL)
     # 최근 3개월
     months = []
     y, m = now.year, now.month
@@ -334,7 +274,7 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
             deal_ymd = f"{year}{month:02d}"
             # serviceKey는 이미 인코딩된 인증키이므로 quote_plus 방지
             # 나머지 파라미터는 일반 urlencode, serviceKey만 따로 append
-            base_url = f"http://apis.data.go.kr/1613000/{ep['url_path']}"
+            base_url = f"https://apis.data.go.kr/1613000/{ep['url_path']}"
             other_params = urllib.parse.urlencode({
                 "LAWD_CD":   lawd_cd,
                 "DEAL_YMD":  deal_ymd,
@@ -368,12 +308,16 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
                     floor_str   = g(ep["tag_floor"]).strip()
 
                     try:
-                        deposit = int(float(deposit_str)) if deposit_str else 0
-                        rent    = int(float(rent_str)) if rent_str else 0
-                        area    = float(area_str) if area_str else 0.0
+                        deposit = int(deposit_str)
+                        rent = int(rent_str)
+                        area = float(area_str) if area_str else 0.0
                     except (ValueError, TypeError):
                         continue
 
+                    if not math.isfinite(area) or area < 0:
+                        continue
+                    if deposit < 0 or rent < 0 or (deposit == 0 and rent == 0):
+                        continue
                     # rent_type 필터
                     if rent_type == "monthly_rent" and rent <= 0:
                         continue
@@ -382,9 +326,8 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
                     # "all" → 데이터 있으면 수집
 
                     # 면적 필터 ±25%
-                    if size_sqm and area > 0:
-                        if not (size_sqm * 0.75 <= area <= size_sqm * 1.25):
-                            continue
+                    if size_sqm and not (size_sqm * 0.75 <= area <= size_sqm * 1.25):
+                        continue
 
                     dong  = g(ep["tag_dong"])
                     jibun = g(ep["tag_jibun"])
@@ -415,7 +358,6 @@ def _fetch_molit(address: str, rent_type: str, size_sqm, room_type: str = "all")
                         "deal_month":       deal_ymd,
                         "distance_m":       None,
                         "building_name":    bldg,
-                        "is_realtime":      True,
                     })
 
             except urllib.error.HTTPError as e:
@@ -455,7 +397,7 @@ _ROOM_TYPE_DISCOUNT = {
 _SHARE_AREA_COEFF = 0.80   # 공유주거 ㎡당 단가 보정 (방법 2용)
 
 
-def _normalize_rent(deposit_wan: int, monthly_wan: int) -> float:
+def _normalize_rent(deposit_wan: float, monthly_wan: float) -> float:
     """보증금 → 월세 환산 (전월세전환율 6%)."""
     return monthly_wan + (deposit_wan * _JEONWOL_RATE / 12)
 
@@ -472,7 +414,7 @@ def _floor_factor(floor_str: str) -> float:
     return 1.0
 
 
-def _age_factor(build_year, current_year: int = 2026) -> float:
+def _age_factor(build_year, current_year: int) -> float:
     """건축연도 보정계수: 신축(5년↓) 1.08 / 중간 1.0 / 노후(20년+) 0.93."""
     if not build_year:
         return 1.0
@@ -516,12 +458,13 @@ def _compute_stats(
         return {}
 
     # ── 보정 환산월세 목록 ────────────────────────────────────────────────
+    current_year = datetime.now(SEOUL).year
     normalized = []
     for p in listings:
         raw_rent    = p.get("monthly_rent_wan", 0) or 0
         raw_deposit = p.get("deposit_wan", 0) or 0
         floor_f     = _floor_factor(p.get("floor", ""))
-        age_f       = _age_factor(p.get("build_year"))
+        age_f       = _age_factor(p.get("build_year"), current_year)
         equiv = _normalize_rent(raw_deposit, raw_rent) * floor_f * age_f
         if equiv > 0:
             normalized.append(round(equiv, 1))
@@ -602,13 +545,17 @@ def _compute_stats(
             "room_type": room_type,
             "note": f"방법1({method1_opt}만) 단독 적용 (면적 정보 없음)",
         }
+    else:
+        return {}
 
     rec_low  = round(opt * 0.93)
     rec_high = round(opt * 1.07)
 
     # ── 현재가 비교 ───────────────────────────────────────────────────────
     _tf = _floor_factor(target_floor) if target_floor else 1.0
-    current_equiv = (_normalize_rent(deposit_wan, current_wan) / _tf) if current_wan else 0
+    current_equiv = 0
+    if current_wan is not None and deposit_wan is not None:
+        current_equiv = _normalize_rent(deposit_wan, current_wan) / _tf
 
     rec = {
         "low": rec_low, "high": rec_high, "optimal": opt,
@@ -653,7 +600,7 @@ def _compute_stats(
 # 분석 근거 텍스트
 # ════════════════════════════════════════════════════════════════════════════
 
-def _build_basis(listings, stats, current_wan, deposit_wan, radius_km, room_type, rent_type, room_capacity=1):
+def _build_basis(listings, stats, current_wan, deposit_wan, district, room_type):
     if not stats:
         return "주변 매물 데이터 부족 — 통계 산출 불가"
     mkt, rec = stats["market"], stats["recommendation"]
@@ -670,25 +617,26 @@ def _build_basis(listings, stats, current_wan, deposit_wan, radius_km, room_type
     sd = rec.get("share_detail", {})
 
     lines = [
-        f"■ 분석 기준: 반경 {radius_km}km 내 인근 월세 실거래 {mkt['sample_count']}건",
+        f"■ 분석 기준: {district} 실거래 표본 {mkt['sample_count']}건 (거리 제한 없음)",
         f"  출처: {', '.join(f'{k} {v}건' for k, v in sources.items())}",
-        f"■ 보정 방식: 보증금→월세 환산(전환율 6%), 층수·건축연도 보정, 상하위 10% 이상치 제거",
-        f"■ 인근 시세(보정 전): {mkt['min']}~{mkt['max']}만원 / 평균 {mkt['avg']}만 / 중위 {mkt['median']}만",
+        "  조회 범위: 이번 달 포함 최근 3개월, 주택 유형별 월 최대 100건 중 조건에 맞는 자료",
+        "■ 보증금을 연 6%로 월세에 환산하고 추천 기준가에 절사평균 적용",
+        f"■ 환산 월세(층수·건축연도 보정 후): {mkt['min']}~{mkt['max']}만원 / 평균 {mkt['avg']}만 / 중위 {mkt['median']}만",
         f"  사분위(25~75%): {mkt['p25']}~{mkt['p75']}만원",
-        f"■ 공유주거 보정 ({tp}, 할인율 {int(discount*100)}%)",
+        f"■ 공유주거 보정 ({tp}, 시세의 {round(discount*100)}% 적용)",
     ]
 
     if sd.get("method1_opt"):
-        lines.append(f"  방법1 (인근시세×{discount}): {sd['method1_opt']}만원")
+        lines.append(f"  방법1 (지역시세×{discount}): {sd['method1_opt']}만원")
     if sd.get("method2_opt"):
         lines.append(f"  방법2 (㎡단가×면적×0.80): {sd['method2_opt']}만원")
     if sd.get("method1_opt") and sd.get("method2_opt"):
-        lines.append(f"  → 두 방법 평균: {mkt['recommended_optimal']}만원")
+        lines.append(f"  → {sd['note']}: {mkt['recommended_optimal']}만원")
     elif sd.get("method1_opt"):
         lines.append(f"  → 방법1 적용: {mkt['recommended_optimal']}만원")
 
-    if current_wan:
-        equiv = rec.get("current_equiv_wan", current_wan)
+    if "current_equiv_wan" in rec:
+        equiv = rec["current_equiv_wan"]
         lines.append(f"■ 현재가: 월세 {current_wan}만 + 보증금 {deposit_wan}만 → 환산 {equiv}만원/월")
         lines.append(f"  → {rec['verdict_label']}")
 
@@ -701,17 +649,29 @@ def _build_basis(listings, stats, current_wan, deposit_wan, radius_km, room_type
 # 메인 실행
 # ════════════════════════════════════════════════════════════════════════════
 
+def _optional_amount(value) -> float | int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not math.isfinite(amount) or amount < 0:
+        return None
+    return int(amount) if amount.is_integer() else amount
+
+
 def execute_nearby_property_search(args: dict) -> dict:
     address        = args.get("address", "")
     room_type      = args.get("room_type", "all")
     rent_type_raw  = args.get("rent_type", "all")
-    size_sqm       = args.get("room_size_sqm")
-    current_wan    = args.get("current_price_wan")
-    deposit_wan    = int(args.get("deposit_wan", 0) or 0)
+    size_sqm       = _optional_amount(args.get("room_size_sqm")) or None
+    current_wan    = _optional_amount(args.get("current_price_wan"))
+    deposit_wan    = _optional_amount(args.get("deposit_wan"))
     room_capacity  = int(args.get("room_capacity", 1) or 1)
     room_id        = args.get("room_id")
     target_floor   = str(args.get("floor") or "")
-    radius_km      = float(args.get("radius_km", 3))
+    radius_km      = _optional_amount(args.get("radius_km", 3))
 
     _rent_type_map = {
         "stay": "monthly_rent", "monthly_rent": "monthly_rent",
@@ -719,18 +679,25 @@ def execute_nearby_property_search(args: dict) -> dict:
     }
     rent_type = _rent_type_map.get(str(rent_type_raw).lower(), "all")
 
-    if not address:
-        return {"__type": "error", "error": "address 필수"}
+    if not isinstance(address, str) or not address.strip():
+        return {"__type": "error", "error": "주소를 입력해 주세요."}
 
+    district = market_district(address)
+    if not district:
+        return {
+            "__type": "error",
+            "error": "조회할 시군구를 확인할 수 없습니다. 건물 주소의 시도와 시군구를 확인해 주세요.",
+        }
+    district_name, lawd_cd = district
     logger.info("[NearbyTool] Starting MOLIT lookup")
-    market_data = _fetch_molit(address, rent_type, size_sqm, room_type)
+    market_data = _fetch_molit(lawd_cd, rent_type, size_sqm, room_type)
     logger.info("[NearbyTool] 국토부 결과: %d건", len(market_data))
 
     if not market_data:
         logger.warning("[NearbyTool] MOLIT returned no rows")
         return {
             "__type": "error",
-            "error": "국토부 실거래가 데이터를 가져오지 못했습니다. MOLIT_API_KEY 환경변수와 apis.data.go.kr 아웃바운드 연결을 확인하세요.",
+            "error": "해당 조건의 국토부 실거래 자료를 확보하지 못했습니다.",
         }
 
     listings = []
@@ -750,7 +717,6 @@ def execute_nearby_property_search(args: dict) -> dict:
             "build_year":       item.get("build_year"),
             "deal_month":       item.get("deal_month", ""),
             "building_name":    item.get("building_name", ""),
-            "is_realtime":      True,
         })
 
     stats = _compute_stats(
@@ -760,7 +726,9 @@ def execute_nearby_property_search(args: dict) -> dict:
         room_capacity=room_capacity,
         size_sqm=size_sqm,
     )
-    basis = _build_basis(listings, stats, current_wan, deposit_wan, radius_km, room_type, rent_type, room_capacity)
+    if not stats:
+        return {"__type": "error", "error": "추천 월 임대료를 계산할 수 있는 실거래 자료가 부족합니다."}
+    basis = _build_basis(listings, stats, current_wan, deposit_wan, district_name, room_type)
 
     return {
         "__type": "price_report",
@@ -806,21 +774,27 @@ def format_nearby_property_result(result: dict) -> str:
     is_share = rec.get("is_share", False)
     sd       = rec.get("share_detail", {})
 
+    def amount(key):
+        value = target.get(key)
+        return f"{value}만" if value is not None else "미확인"
+
+    size = target.get("size_pyeong")
+    area = f" | {size}평" if size else ""
     lines = [
-        f"[가격 리포트] 총 {result.get('total_collected', 0)}건 분석",
-        f"기준: {target.get('address')} | {target.get('size_pyeong')}평 | "
-        f"현재 월세 {target.get('current_price_wan')}만 / 보증금 {target.get('deposit_wan', 0)}만",
+        f"[가격 리포트] 수집 {result.get('total_collected', 0)}건 · 분석 {mkt.get('sample_count', 0)}건",
+        f"기준: {target.get('address')}{area} | "
+        f"현재 월세 {amount('current_price_wan')} / 보증금 {amount('deposit_wan')}",
     ]
 
     if is_share and sd:
-        lines.append(f"공유주거 추정 ({sd.get('room_capacity', 1)}인 기준):")
+        lines.append(f"공유주거 추정 ({target.get('room_capacity', 1)}인 기준):")
         if sd.get("method1_opt"):
-            lines.append(f"  방법1(원룸시세×할인율): {sd['method1_opt']}만원")
+            lines.append(f"  방법1(시세×유형별 계수): {sd['method1_opt']}만원")
         if sd.get("method2_opt"):
             lines.append(f"  방법2(㎡단가×면적): {sd['method2_opt']}만원")
-        lines.append(f"  → 평균 추천가: {rec.get('optimal')}만원")
+        lines.append(f"  → 추천 월 임대료: {rec.get('optimal')}만원")
     else:
-        lines.append(f"인근 시세: 최저 {mkt.get('min')}만 / 최고 {mkt.get('max')}만 / 평균 {mkt.get('avg')}만")
+        lines.append(f"환산 월세: 최저 {mkt.get('min')}만 / 최고 {mkt.get('max')}만 / 평균 {mkt.get('avg')}만")
         lines.append(f"추천 임대가: {rec.get('low')}~{rec.get('high')}만원 (최적 {rec.get('optimal')}만)")
 
     lines.append(f"평가: {rec.get('verdict_label', '')} | 신뢰도: {rec.get('confidence_label', '')}")
