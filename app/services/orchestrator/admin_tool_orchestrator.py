@@ -198,7 +198,7 @@ _ADMIN_SYSTEM_PROMPT_TEMPLATE = """당신은 UNI PLACE 운영팀 전용 AI 어�
 3. classify_complain_priority — 민원 우선순위 분류
 4. web_search           — 외부 인터넷 검색 (부동산 시세, 법령, 뉴스 등)
 5. rag_search           — 내부 문서 검색 (규정, FAQ, 매뉴얼 등)
-6. nearby_property_search — 주변 3km 부동산 매물 수집 → 임대료 추천
+6. nearby_property_search — 시군구별 국토부 실거래 조회 → 월 임대료 추천
 
 [도구 선택 기준]
 - "오늘 예약 몇 건?/예약 현황/예약 몇건" → 반드시 2개 쿼리를 순서대로 실행 (admin_stats 사용 금지):
@@ -298,8 +298,8 @@ _ADMIN_SYSTEM_PROMPT_TEMPLATE = """당신은 UNI PLACE 운영팀 전용 AI 어�
   ★ 건물명만 있고 호실이 없으면: "어떤 호실의 가격을 추천해 드릴까요?" 라고 1번만 질문.
   ★ 추가 정보(현재 월세, 평수 등)를 따로 물어보는 것은 금지 — DB에서 자동 조회.
   ├ Step1: query_database → SELECT r.room_id, r.room_no, r.room_type, r.rent_type, r.room_size, r.rent_price, r.deposit, b.building_addr, b.building_nm FROM rooms r JOIN building b ON r.building_id=b.building_id WHERE r.room_no='[호수]' AND b.building_nm LIKE '%[건물명]%' AND r.delete_yn='N' LIMIT 1
-  ├ Step2: nearby_property_search → address=building_addr, room_type=room_type, rent_type=rent_type(없으면 monthly_rent), room_size_sqm=room_size, current_price_wan=rent_price(만원단위), room_id=room_id
-  └ nearby_property_search는 Python 서버가 직방·MOLIT를 직접 조회해 결과를 반환하므로 그대로 출력.
+  ├ Step2: nearby_property_search → address=building_addr, room_type=room_type, rent_type=rent_type(없으면 monthly_rent), room_size_sqm=room_size, current_price_wan=rent_price(만원단위), deposit_wan=deposit(만원단위, 미입력은 생략), room_id=room_id
+  └ nearby_property_search는 국토부 실거래 자료로 계산한 결과를 반환하므로 그대로 출력.
 - 복잡한 집계/JOIN → query_database로 직접 SQL 작성
 - "재고/룸서비스 재고/상품 재고/재고 현황" → query_database (product_building_stock, 건물별 전체 출력)
 - "[상품명] 재고/재고 몇개/몇 개 남았어" 등 특정 상품 재고 → 반드시 query_database 실행:
@@ -1205,7 +1205,7 @@ def _billing_report_month(prompt: str, today: date) -> str:
 
 def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, slots: dict = None, req: AiRequest = None) -> AiResponse:
     slots = slots or {}
-    # nearby_property_search는 이제 Python 서버 자체에서 직방/MOLIT 호출 → market_data 불필요
+    # nearby_property_search는 시군구 기준으로 국토부 실거래 자료를 조회한다.
     _market_data    = slots.get("market_data")    # 구버전 호환용 (있으면 그대로 사용)
     _nearby_request = slots.get("nearby_request") # 구버전 호환용
     # 가격 추천 요청 여부 (query_database 후 nearby_property_search 강제 실행 판단)
@@ -1406,28 +1406,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                         metadata={"buttons": [{"label": "건물 관리", "url": "/admin/property/buildings", "icon": "🏢"}]},
                     )
                 if _building_addr:
-                    _rent_price_raw = _row.get("rent_price") or 0
-                    try:
-                        _rp = int(float(_rent_price_raw))
-                        _rent_wan = _rp // 10000 if _rp > 1000 else _rp
-                    except Exception:
-                        _rent_wan = 0
-                    _deposit_raw = _row.get("deposit") or 0
-                    try:
-                        _dep = int(float(_deposit_raw))
-                        _deposit_wan = _dep // 10000 if _dep > 1000 else _dep
-                    except Exception:
-                        _deposit_wan = 0
-                    _nearby_args = {
-                        "address":           _building_addr,
-                        "room_type":         _row.get("room_type") or "one_room",
-                        "rent_type":         _row.get("rent_type") or "monthly_rent",
-                        "room_size_sqm":     float(_row.get("room_size") or 0) or None,
-                        "current_price_wan": _rent_wan,
-                        "deposit_wan":       _deposit_wan,
-                        "floor":             str(_row.get("floor") or ""),
-                        "room_id":           _row.get("room_id"),
-                    }
+                    _nearby_args = _market_search_args(_row)
                     _property_result = execute_nearby_property_search(_nearby_args)
                     _formatted = format_nearby_property_result(_property_result)
                     logger.info("[AdminOrchestrator] ★ 가격추천 강제처리 완료 type=%s", _property_result.get("__type"))
@@ -1791,19 +1770,7 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
                         building_addr = row.get("building_addr") or row.get("addr") or ""
                         if building_addr:
                             logger.info("[AdminOrchestrator] 가격추천 강제실행")
-                            rent_price_raw = row.get("rent_price") or 0
-                            try:
-                                rent_wan = int(float(rent_price_raw)) // 10000 if int(float(rent_price_raw)) > 1000 else int(float(rent_price_raw))
-                            except Exception:
-                                rent_wan = 0
-                            nearby_args = {
-                                "address":           building_addr,
-                                "room_type":         row.get("room_type") or "one_room",
-                                "rent_type":         row.get("rent_type") or "monthly_rent",
-                                "room_size_sqm":     float(row.get("room_size") or 0) or None,
-                                "current_price_wan": rent_wan,
-                                "room_id":           row.get("room_id"),
-                            }
+                            nearby_args = _market_search_args(row)
                             if _market_data is not None:
                                 nearby_args["market_data"] = _market_data
                             property_result = execute_nearby_property_search(nearby_args)
@@ -1843,17 +1810,9 @@ def _run_admin(prompt: str, history: list[dict], admin_id: str, provider: str, s
             # ★ 가격추천인데 nearby_property_search를 실행 안 했고 answer가 비어있는 경우
             # → all_context에서 방 정보 추출해 강제 실행
             if _is_price_query and "nearby_property_search" not in all_tool_names:
-                room_info = _extract_room_from_context(all_context)
-                if room_info and room_info.get("building_addr"):
-                    logger.info("[AdminOrchestrator] ★ 최종답변 단계에서 nearby 강제실행")
-                    nearby_args = {
-                        "address":           room_info["building_addr"],
-                        "room_type":         room_info.get("room_type", "one_room"),
-                        "rent_type":         room_info.get("rent_type", "monthly_rent"),
-                        "room_size_sqm":     room_info.get("room_size"),
-                        "current_price_wan": room_info.get("rent_wan"),
-                        "room_id":           room_info.get("room_id"),
-                    }
+                nearby_args = _extract_room_from_context(all_context)
+                if nearby_args:
+                    logger.info("[AdminOrchestrator] Reusing room data for market analysis")
                     if _market_data is not None:
                         nearby_args["market_data"] = _market_data
                     property_result = execute_nearby_property_search(nearby_args)
@@ -2060,6 +2019,31 @@ def _extract_buttons(answer: str) -> tuple[str, list[dict]]:
 
     return answer.strip(), []
 
+
+def _market_search_args(row: dict) -> dict:
+    """방 조회의 원 단위 금액을 시세 도구의 만원 단위로 변환한다."""
+    def amount(key):
+        value = row.get(key)
+        if value is None or value == "":
+            return None
+        try:
+            won = int(value)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return won / 10_000 if won % 10_000 else won // 10_000
+
+    return {
+        "address": row.get("building_addr") or row.get("addr"),
+        "room_type": row.get("room_type") or "one_room",
+        "rent_type": row.get("rent_type") or "monthly_rent",
+        "room_size_sqm": float(row.get("room_size") or 0) or None,
+        "current_price_wan": amount("rent_price"),
+        "deposit_wan": amount("deposit"),
+        "floor": str(row.get("floor") or ""),
+        "room_id": row.get("room_id"),
+    }
+
+
 def _extract_room_from_context(all_context: list[str]) -> dict | None:
     """
     all_context에서 query_database 결과를 파싱해 방 정보(building_addr 등)를 추출.
@@ -2081,20 +2065,7 @@ def _extract_room_from_context(all_context: list[str]) -> dict | None:
             building_addr = row.get("building_addr") or row.get("addr") or ""
             if not building_addr:
                 continue
-            rent_price_raw = row.get("rent_price") or 0
-            try:
-                rp = int(float(rent_price_raw))
-                rent_wan = rp // 10000 if rp > 1000 else rp
-            except Exception:
-                rent_wan = 0
-            return {
-                "building_addr": building_addr,
-                "room_type":     row.get("room_type") or "one_room",
-                "rent_type":     row.get("rent_type") or "monthly_rent",
-                "room_size":     float(row.get("room_size") or 0) or None,
-                "rent_wan":      rent_wan,
-                "room_id":       row.get("room_id"),
-            }
+            return _market_search_args(row)
         except Exception as e:
             logger.debug("[AdminOrchestrator] Room context parsing failed type=%s", type(e).__name__)
     return None
