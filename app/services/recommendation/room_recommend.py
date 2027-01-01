@@ -76,9 +76,13 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         cond_parts.append(_DIRECTION_LABELS[direction])
     if pet_required:
         cond_parts.append("반려동물 허용" if pet_required == "Y" else "반려동물 불가")
+    source_items = _load_items(req)
+    rent_label = _rent_label(rent_type)
+    if not rent_type and any(_lease_type(room) == "stay" for room in source_items):
+        rent_label = "임대료"
     budget = {}
     for slot, component, label in (
-        ("rent_price", "rent", "월세"),
+        ("rent_price", "rent", rent_label),
         ("manage_fee", "managementFee", "관리비"),
         ("deposit", "refundableDeposit", "보증금"),
     ):
@@ -113,7 +117,6 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         cond_parts.append(f"{max_capacity}인 이하")
     cond_text = ", ".join(cond_parts) if cond_parts else "입주 가능"
 
-    source_items = _load_items(req)
     if not source_items:
         return f"[{cond_text}] 현재 조건에서 조회 가능한 방 정보가 없습니다.", []
 
@@ -142,7 +145,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
             continue
         if room_no is not None and _to_int(_item_value(room, "room_no", "roomNo")) != room_no:
             continue
-        if rent_type and _option(_item_value(room, "rent_type", "rentType")) != rent_type:
+        if rent_type and _lease_type(room) != rent_type:
             continue
         if direction and _option(_item_value(room, "sun_direction", "sunDirection")) != direction:
             continue
@@ -208,7 +211,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         area = f"{_format_decimal(room['_size'])}㎡" if room["_size"] is not None else "면적 미정"
         parts.append(
             f"{i}. {b_nm}{r_no} | {rtype} | {level} | {area}"
-            f" | 월세 {_format_cost(costs.get('rent'), currency)}"
+            f" | {_rent_label(_lease_type(room))} {_format_cost(costs.get('rent'), currency)}"
             f" | 관리비 {_format_cost(costs.get('managementFee'), currency)}"
             f" | 보증금 {_format_cost(costs.get('refundableDeposit'), currency)}"
             f" | {cap} | 반려동물 {pet} | 주차 {parking}"
@@ -216,6 +219,17 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         options.append({"room_id": _item_value(room, "room_id", "roomId"), "rental_costs": costs})
 
     return "\n".join(parts), options
+
+
+def _lease_type(room: dict) -> str:
+    return _option(_item_value(room, "rent_type", "rentType"))
+
+
+def _rent_label(lease_type: str) -> str:
+    # Older monthly listings omit the lease type.
+    if lease_type == "stay":
+        return "단기 이용료"
+    return "월세" if lease_type in ("", "monthly_rent") else "임대료"
 
 
 def _read_costs(room: dict) -> dict:

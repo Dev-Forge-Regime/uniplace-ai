@@ -25,6 +25,39 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         self.assertEqual(answer["metadata"]["recommendations"], [{"room_id": 12, "rental_costs": costs}])
         self.assertEqual(answer["metadata"]["rental_costs_source"], source)
 
+    def test_short_stay_budget_and_room_show_the_supplied_fee_without_monthly_conversion(self):
+        costs = {"currency": "KRW", "unit": "major", "rent": "235000.25",
+                 "managementFee": 0, "refundableDeposit": None}
+        room = {"roomId": 3, "rentType": "STAY", "rentalCosts": costs}
+        result = self.client.post(self.path, json={"slots": {
+            "rent_type": "stay", "maxRentPrice": "235000.25", "items": [room],
+        }}).json()
+        self.assertIn("단기 이용료 235,000.25원 이하", result["answer"])
+        self.assertIn("단기 이용료 235,000.25원 | 관리비 0원 | 보증금 미정", result["answer"])
+        self.assertNotIn("월세", result["answer"])
+        self.assertEqual(result["metadata"]["recommendations"], [{"room_id": 3, "rental_costs": costs}])
+
+    def test_mixed_lease_types_label_each_price_and_use_a_neutral_budget(self):
+        rooms = [{"room_id": 1, "rent_type": "stay", "rent_price": 0},
+                 {"room_id": 2, "rentType": "monthly_rent", "rent_price": 500000}]
+        result = self.client.post(self.path, json={"slots": {
+            "max_rent_price": 500000, "items": rooms,
+        }}).json()
+        self.assertIn("임대료 500,000원 이하", result["answer"])
+        self.assertIn("단기 이용료 0원", result["answer"])
+        self.assertIn("월세 500,000원", result["answer"])
+        self.assertEqual([room["room_id"] for room in result["metadata"]["recommendations"]], [2, 1])
+
+    def test_short_stay_budget_error_and_unknown_fee_do_not_claim_monthly_rent(self):
+        for slots, expected in (
+            ({"minRentPrice": 2, "maxRentPrice": 1}, "단기 이용료 최솟값"),
+            ({"items": [{"roomId": 3, "rent_type": "stay"}]}, "단기 이용료 미정"),
+        ):
+            with self.subTest(slots=slots):
+                result = self.client.post(self.path, json={"slots": {"rentType": "stay", **slots}}).json()
+                self.assertIn(expected, result["answer"])
+                self.assertNotIn("월세", result["answer"])
+
     def test_zero_budget_matches_known_zero_from_a_legacy_candidate(self):
         rooms = [{"room_id": 12, "rent_price": 0, "deposit": None},
                  {"room_id": 13, "rent_price": None}, {"room_id": 14, "rent_price": 1}]
