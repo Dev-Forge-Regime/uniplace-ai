@@ -184,6 +184,27 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         self.assertEqual([r["room_id"] for r in data["metadata"]["recommendations"]], [2, 3])
         self.assertEqual(data["metadata"]["recommendations"][0]["rental_costs"], costs)
 
+    def test_large_ceiling_preserves_fractional_rent_order_before_the_five_room_cutoff(self):
+        rooms = [{"roomId": n, "rentPrice": f"500000.{n:020d}", "popularity": 10 - n}
+                 for n in range(1, 7)]
+        result = self.client.post(self.path, json={"items": rooms, "maxRentPrice": 1000000000}).json()
+        recommendations = result["metadata"]["recommendations"]
+        self.assertEqual([room["room_id"] for room in recommendations], [6, 5, 4, 3, 2])
+        self.assertEqual(recommendations[0]["rental_costs"]["rent"], rooms[-1]["rentPrice"])
+        self.assertIn("총 6개", result["answer"])
+
+    def test_popularity_breaks_rent_ties_and_orders_known_rents_without_a_ceiling(self):
+        rooms = [{"roomId": 1, "rentPrice": None, "popularity": 100},
+                 {"roomId": 2, "rentPrice": 0, "popularity": 50},
+                 {"roomId": 3, "rentPrice": "500000.00", "popularity": 5},
+                 {"roomId": 4, "rentPrice": 500000, "popularity": 10},
+                 {"roomId": 5, "rentPrice": 500000, "popularity": 10}]
+        for limits, expected in (({}, [2, 4, 5, 3, 1]), ({"minRentPrice": 0}, [2, 4, 5, 3]),
+                                 ({"rentPrice": 500000}, [4, 5, 3, 2])):
+            with self.subTest(limits=limits):
+                result = self.client.post(self.path, json={"items": rooms, **limits}).json()
+                self.assertEqual([r["room_id"] for r in result["metadata"]["recommendations"]], expected)
+
     def test_all_three_cost_ranges_are_inclusive_and_count_only_verified_matches(self):
         first = {"currency": "KRW", "unit": "major", "rent": 500000,
                  "managementFee": "10000.01", "refundableDeposit": "9007199254740993.02"}

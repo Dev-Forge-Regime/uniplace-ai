@@ -188,7 +188,12 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         return f"[{cond_text}] 조건에 맞는 방을 찾지 못했습니다.", []
 
     max_rent = budget.get("rent", (None, None))[1]
-    filtered.sort(key=lambda r: (r["_rent"] is None, _rent_distance(r["_rent"], max_rent), -r["_popularity"]))
+    if max_rent is not None:
+        # The budget filter guarantees a known rent at or below the ceiling.
+        # Comparing rents directly avoids rounding away small differences during subtraction.
+        filtered.sort(key=lambda r: (r["_rent"], r["_popularity"]), reverse=True)
+    else:
+        filtered.sort(key=lambda r: (r["_rent"] is not None, r["_popularity"]), reverse=True)
     top = filtered[:5]
 
     matched_count = _to_int(req.get_slot("matched_room_count"))
@@ -313,12 +318,6 @@ def _to_yes_no(value: object) -> str:
     if text in {"N", "NO", "FALSE"}:
         return "N"
     return ""
-
-
-def _rent_distance(rent: Decimal | None, max_rent: Decimal | None) -> Decimal:
-    if rent is None or max_rent is None:
-        return Decimal(0)
-    return abs(max_rent - rent)
 
 
 def _load_items(req: AiRequest) -> list[dict]:
