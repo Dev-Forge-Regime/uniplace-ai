@@ -233,6 +233,33 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         self.assertIn("관리비 0원 이하", result["answer"])
         self.assertIn("찾지 못했습니다", result["answer"])
 
+    def test_invalid_costs_are_unknown_even_without_limits_and_keep_the_source_values(self):
+        costs = {"currency": "KRW", "unit": "major", "rent": 500000,
+                 "managementFee": -3000, "refundableDeposit": "-1"}
+        result = self.client.post(self.path, json={"slots": {
+            "maxRentPrice": 500000, "items": [{"roomId": 1, "rentalCosts": costs}],
+        }}).json()
+        self.assertIn("월세 500,000원 | 관리비 미정 | 보증금 미정", result["answer"])
+        self.assertEqual(result["metadata"]["recommendations"], [{"room_id": 1, "rental_costs": costs}])
+
+    def test_invalid_rents_never_outrank_a_known_zero(self):
+        rooms = [{"roomId": 1, "rentType": "stay", "rentPrice": "-1", "popularity": 99},
+                 {"roomId": 2, "rentPrice": "1_0", "popularity": 98},
+                 {"roomId": 3, "rentPrice": 0}]
+        result = self.client.post(self.path, json={"items": rooms}).json()
+        self.assertEqual([r["room_id"] for r in result["metadata"]["recommendations"]], [3, 1, 2])
+        self.assertIn("단기 이용료 미정", result["answer"])
+        self.assertIn("월세 미정", result["answer"])
+        self.assertIn("월세 0원", result["answer"])
+
+    def test_rejects_python_digit_separators_in_room_prices_and_limits(self):
+        rooms = [{"roomId": 1, "manageFee": "1_0"}, {"roomId": 2, "manageFee": 10}]
+        result = self.client.post(self.path, json={"slots": {"items": rooms, "maxManageFee": 10}}).json()
+        self.assertEqual([r["room_id"] for r in result["metadata"]["recommendations"]], [2])
+        invalid = self.client.post(self.path, json={"slots": {"items": rooms, "maxManageFee": "1_0"}}).json()
+        self.assertIn("관리비 조건을 0원 이상", invalid["answer"])
+        self.assertEqual(invalid["metadata"]["recommendations"], [])
+
     def test_invalid_limits_request_correction_even_without_candidates(self):
         for limits, message in (
             ({"minDeposit": "0.01", "max_deposit": 0}, "보증금 최솟값이 최댓값보다 큽니다"),

@@ -92,9 +92,9 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
             upper = req.get_slot("rent_price")
         if lower in (None, "") and upper in (None, ""):
             continue
-        minimum, maximum = _to_decimal(lower), _to_decimal(upper)
-        if ((lower not in (None, "") and (minimum is None or minimum < 0))
-                or (upper not in (None, "") and (maximum is None or maximum < 0))):
+        minimum, maximum = _cost_amount(lower), _cost_amount(upper)
+        if ((lower not in (None, "") and minimum is None)
+                or (upper not in (None, "") and maximum is None)):
             return f"{label} 조건을 0원 이상의 금액으로 입력해 주세요.", []
         if minimum is not None and maximum is not None and minimum > maximum:
             return f"{label} 최솟값이 최댓값보다 큽니다. 금액 범위를 다시 입력해 주세요.", []
@@ -126,7 +126,7 @@ def recommend_rooms(req: AiRequest) -> tuple[str, list[dict]]:
         item_addr = str(_item_value(room, "building_addr", "buildingAddr") or "").lower()
         item_room_type = _normalize_room_type(_item_value(room, "room_type", "roomType"))
         costs = _read_costs(room)
-        item_rent = _to_decimal(costs.get("rent"))
+        item_rent = _cost_amount(costs.get("rent"))
         item_capacity = _to_int(_item_value(room, "room_capacity", "roomCapacity"))
         item_size = _to_decimal(_item_value(room, "room_size", "roomSize"))
         if item_size is not None and item_size < 0:
@@ -245,12 +245,22 @@ def _read_costs(room: dict) -> dict:
     }
 
 
+def _cost_amount(value: object) -> Decimal | None:
+    # Decimal accepts underscores in strings, unlike the room search in Spring.
+    if isinstance(value, str) and "_" in value:
+        return None
+    amount = _to_decimal(value)
+    if amount is None or amount < 0:
+        return None
+    return amount if amount else Decimal(0)
+
+
 def _within_budget(costs: dict, budget: dict[str, tuple[Decimal | None, Decimal | None]]) -> bool:
     if costs.get("currency") != "KRW" or costs.get("unit") != "major":
         return False
     for component, (minimum, maximum) in budget.items():
-        value = _to_decimal(costs.get(component))
-        if value is None or value < 0:
+        value = _cost_amount(costs.get(component))
+        if value is None:
             return False
         if minimum is not None and value < minimum:
             return False
@@ -265,7 +275,7 @@ def _format_decimal(amount: Decimal) -> str:
 
 
 def _format_cost(value: object, currency: object) -> str:
-    amount = _to_decimal(value)
+    amount = _cost_amount(value)
     if amount is None or not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
         return "미정"
     text = _format_decimal(amount)
