@@ -25,6 +25,39 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         self.assertEqual(answer["metadata"]["recommendations"], [{"room_id": 12, "rental_costs": costs}])
         self.assertEqual(answer["metadata"]["rental_costs_source"], source)
 
+    def test_short_stay_budget_and_room_show_the_supplied_fee_without_monthly_conversion(self):
+        costs = {"currency": "KRW", "unit": "major", "rent": "235000.25",
+                 "managementFee": 0, "refundableDeposit": None}
+        room = {"roomId": 3, "rentType": "STAY", "rentalCosts": costs}
+        result = self.client.post(self.path, json={"slots": {
+            "rent_type": "stay", "maxRentPrice": "235000.25", "items": [room],
+        }}).json()
+        self.assertIn("단기 이용료 235,000.25원 이하", result["answer"])
+        self.assertIn("단기 이용료 235,000.25원 | 관리비 0원 | 보증금 미정", result["answer"])
+        self.assertNotIn("월세", result["answer"])
+        self.assertEqual(result["metadata"]["recommendations"], [{"room_id": 3, "rental_costs": costs}])
+
+    def test_mixed_lease_types_label_each_price_and_use_a_neutral_budget(self):
+        rooms = [{"room_id": 1, "rent_type": "stay", "rent_price": 0},
+                 {"room_id": 2, "rentType": "monthly_rent", "rent_price": 500000}]
+        result = self.client.post(self.path, json={"slots": {
+            "max_rent_price": 500000, "items": rooms,
+        }}).json()
+        self.assertIn("임대료 500,000원 이하", result["answer"])
+        self.assertIn("단기 이용료 0원", result["answer"])
+        self.assertIn("월세 500,000원", result["answer"])
+        self.assertEqual([room["room_id"] for room in result["metadata"]["recommendations"]], [2, 1])
+
+    def test_short_stay_budget_error_and_unknown_fee_do_not_claim_monthly_rent(self):
+        for slots, expected in (
+            ({"minRentPrice": 2, "maxRentPrice": 1}, "단기 이용료 최솟값"),
+            ({"items": [{"roomId": 3, "rent_type": "stay"}]}, "단기 이용료 미정"),
+        ):
+            with self.subTest(slots=slots):
+                result = self.client.post(self.path, json={"slots": {"rentType": "stay", **slots}}).json()
+                self.assertIn(expected, result["answer"])
+                self.assertNotIn("월세", result["answer"])
+
     def test_zero_budget_matches_known_zero_from_a_legacy_candidate(self):
         rooms = [{"room_id": 12, "rent_price": 0, "deposit": None},
                  {"room_id": 13, "rent_price": None}, {"room_id": 14, "rent_price": 1}]
@@ -151,6 +184,27 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         self.assertEqual([r["room_id"] for r in data["metadata"]["recommendations"]], [2, 3])
         self.assertEqual(data["metadata"]["recommendations"][0]["rental_costs"], costs)
 
+    def test_large_ceiling_preserves_fractional_rent_order_before_the_five_room_cutoff(self):
+        rooms = [{"roomId": n, "rentPrice": f"500000.{n:020d}", "popularity": 10 - n}
+                 for n in range(1, 7)]
+        result = self.client.post(self.path, json={"items": rooms, "maxRentPrice": 1000000000}).json()
+        recommendations = result["metadata"]["recommendations"]
+        self.assertEqual([room["room_id"] for room in recommendations], [6, 5, 4, 3, 2])
+        self.assertEqual(recommendations[0]["rental_costs"]["rent"], rooms[-1]["rentPrice"])
+        self.assertIn("총 6개", result["answer"])
+
+    def test_popularity_breaks_rent_ties_and_orders_known_rents_without_a_ceiling(self):
+        rooms = [{"roomId": 1, "rentPrice": None, "popularity": 100},
+                 {"roomId": 2, "rentPrice": 0, "popularity": 50},
+                 {"roomId": 3, "rentPrice": "500000.00", "popularity": 5},
+                 {"roomId": 4, "rentPrice": 500000, "popularity": 10},
+                 {"roomId": 5, "rentPrice": 500000, "popularity": 10}]
+        for limits, expected in (({}, [2, 4, 5, 3, 1]), ({"minRentPrice": 0}, [2, 4, 5, 3]),
+                                 ({"rentPrice": 500000}, [4, 5, 3, 2])):
+            with self.subTest(limits=limits):
+                result = self.client.post(self.path, json={"items": rooms, **limits}).json()
+                self.assertEqual([r["room_id"] for r in result["metadata"]["recommendations"]], expected)
+
     def test_all_three_cost_ranges_are_inclusive_and_count_only_verified_matches(self):
         first = {"currency": "KRW", "unit": "major", "rent": 500000,
                  "managementFee": "10000.01", "refundableDeposit": "9007199254740993.02"}
@@ -199,6 +253,33 @@ class RoomAvailabilityCostsTest(unittest.TestCase):
         self.assertEqual(result["metadata"]["recommendations"], [])
         self.assertIn("관리비 0원 이하", result["answer"])
         self.assertIn("찾지 못했습니다", result["answer"])
+
+    def test_invalid_costs_are_unknown_even_without_limits_and_keep_the_source_values(self):
+        costs = {"currency": "KRW", "unit": "major", "rent": 500000,
+                 "managementFee": -3000, "refundableDeposit": "-1"}
+        result = self.client.post(self.path, json={"slots": {
+            "maxRentPrice": 500000, "items": [{"roomId": 1, "rentalCosts": costs}],
+        }}).json()
+        self.assertIn("월세 500,000원 | 관리비 미정 | 보증금 미정", result["answer"])
+        self.assertEqual(result["metadata"]["recommendations"], [{"room_id": 1, "rental_costs": costs}])
+
+    def test_invalid_rents_never_outrank_a_known_zero(self):
+        rooms = [{"roomId": 1, "rentType": "stay", "rentPrice": "-1", "popularity": 99},
+                 {"roomId": 2, "rentPrice": "1_0", "popularity": 98},
+                 {"roomId": 3, "rentPrice": 0}]
+        result = self.client.post(self.path, json={"items": rooms}).json()
+        self.assertEqual([r["room_id"] for r in result["metadata"]["recommendations"]], [3, 1, 2])
+        self.assertIn("단기 이용료 미정", result["answer"])
+        self.assertIn("월세 미정", result["answer"])
+        self.assertIn("월세 0원", result["answer"])
+
+    def test_rejects_python_digit_separators_in_room_prices_and_limits(self):
+        rooms = [{"roomId": 1, "manageFee": "1_0"}, {"roomId": 2, "manageFee": 10}]
+        result = self.client.post(self.path, json={"slots": {"items": rooms, "maxManageFee": 10}}).json()
+        self.assertEqual([r["room_id"] for r in result["metadata"]["recommendations"]], [2])
+        invalid = self.client.post(self.path, json={"slots": {"items": rooms, "maxManageFee": "1_0"}}).json()
+        self.assertIn("관리비 조건을 0원 이상", invalid["answer"])
+        self.assertEqual(invalid["metadata"]["recommendations"], [])
 
     def test_invalid_limits_request_correction_even_without_candidates(self):
         for limits, message in (
