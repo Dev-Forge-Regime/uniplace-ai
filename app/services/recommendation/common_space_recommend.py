@@ -12,11 +12,12 @@ def recommend_common_space(req: AiRequest) -> tuple[str, list[dict]]:
     preferred_space_id = _to_int(req.get_slot("space_id"))
     building_id = _to_int(req.get_slot("building_id"))
     usage_pattern = str(req.get_slot("usage_pattern") or "").lower()
-    requested_start = req.get_slot("sr_start_at")
-    preferred_hour = _extract_hour(requested_start)
-    start_time, end_time = parse_seoul_datetime(requested_start), parse_seoul_datetime(req.get_slot("sr_end_at"))
+    requested_start = str(req.get_slot("sr_start_at") or "").strip()
+    start_time = parse_seoul_datetime(requested_start)
+    end_time = parse_seoul_datetime(str(req.get_slot("sr_end_at") or "").strip())
+    preferred_hour = start_time.hour if start_time else _extract_hour(requested_start)
     requested_duration = end_time - start_time if start_time and end_time and end_time > start_time else None
-    requested_date = req.get_slot("date")
+    requested_date = req.get_slot("date") or (start_time.date().isoformat() if start_time else None)
     people = _to_int(req.get_slot("sr_no_people"))
     source_items = _load_items(req)
 
@@ -36,7 +37,9 @@ def recommend_common_space(req: AiRequest) -> tuple[str, list[dict]]:
         capacity = _to_int(_item_value(slot, "capacity", "spaceCapacity", "space_capacity"))
         if people is not None and capacity is not None and capacity < people:
             continue
-        match = _first_matching_slot(slot.get("available_slots", [slot]), now, requested_date,
+        # Only legacy items without a slot list may use their representative time.
+        times = slot.get("available_slots", slot.get("availableSlots", [slot]))
+        match = _first_matching_slot(times, now, requested_date, start_time,
                                      preferred_hour, usage_pattern, requested_duration)
         if match is None:
             continue
@@ -62,8 +65,9 @@ def recommend_common_space(req: AiRequest) -> tuple[str, list[dict]]:
     return "\n".join(parts), options
 
 
-def _first_matching_slot(times, now: datetime, requested_date, preferred_hour: int | None,
-                         usage_pattern: str, duration: timedelta | None) -> tuple[str, str, datetime, datetime] | None:
+def _first_matching_slot(times, now: datetime, requested_date, requested_start: datetime | None,
+                         preferred_hour: int | None, usage_pattern: str,
+                         duration: timedelta | None) -> tuple[str, str, datetime, datetime] | None:
     if not isinstance(times, list):
         return None
     for slot in times:
@@ -75,6 +79,8 @@ def _first_matching_slot(times, now: datetime, requested_date, preferred_hour: i
         if start is None or end is None or start <= now or end <= start:
             continue
         if requested_date and start.date().isoformat() != requested_date:
+            continue
+        if requested_start is not None and start < requested_start:
             continue
         if duration is not None and end - start < duration:
             continue
@@ -90,13 +96,9 @@ def _to_int(value) -> int | None:
         return None
 
 
-def _extract_hour(value) -> int | None:
-    text = str(value or "").strip()
-    if len(text) > 10 and text[10] in ("T", " "):
-        parsed = parse_seoul_datetime(text)
-        return parsed.hour if parsed else None
+def _extract_hour(text: str) -> int | None:
     try:
-        hour = int(text.split(":", 1)[0][:2])
+        hour = int(text.split(":", 1)[0])
     except ValueError:
         return None
     return hour if 0 <= hour <= 23 else None

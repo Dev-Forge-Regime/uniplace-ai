@@ -99,7 +99,7 @@ repository. The two servers share the same fixtures and alternate first place ea
 
 ```bash
 baseline=$(mktemp -d)
-git archive 30e1997 app data | tar -x -C "$baseline"
+git archive 63696e4 app data | tar -x -C "$baseline"
 python tests/benchmark_http.py --baseline "$baseline" --batch-size 80 > "$baseline/latency.json"
 ```
 
